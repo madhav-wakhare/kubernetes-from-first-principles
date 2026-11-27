@@ -1,0 +1,93 @@
+<svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two rolling updates of 4 replicas, terminating Pods not shown. With maxSurge 1 and maxUnavailable 0, each step adds a fifth Pod, waits for it to become ready and only then removes an old one, so 4 Pods are always ready and the Deployment briefly needs room for 5. With maxSurge 0 and maxUnavailable 1, each step removes an old Pod first and starts a new one in its place, so there are never more than 4 Pods but only 3 are ready while each new Pod starts">
+	<defs>
+		<linearGradient id="ch12-ss-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">REPLICAS 4: SURGE FIRST OR REMOVE FIRST</text>
+
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="87" y="50">t0</text>
+		<text x="199" y="50">t1</text>
+		<text x="311" y="50">t2</text>
+		<text x="423" y="50">t3</text>
+		<text x="535" y="50">t4</text>
+		<text x="647" y="50">t5</text>
+	</g>
+
+	<!-- Panel A -->
+	<text x="20" y="80" font-size="12.5" font-weight="700" fill="var(--dg-ink)">maxSurge: 1, maxUnavailable: 0</text>
+	<g>
+		<rect x="36" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="57" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="78" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="99" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="148" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="169" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="190" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="211" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="232.75" y="90.75" width="16.5" height="16.5" rx="4" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="3 2" />
+		<rect x="260" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="281" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="302" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="323" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="344.75" y="90.75" width="16.5" height="16.5" rx="4" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="3 2" />
+		<rect x="372" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="393" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="414" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="435" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="456.75" y="90.75" width="16.5" height="16.5" rx="4" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="3 2" />
+		<rect x="484" y="90" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="505" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="526" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="547" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="568.75" y="90.75" width="16.5" height="16.5" rx="4" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="3 2" />
+		<rect x="596" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="617" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="638" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="659" y="90" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+	</g>
+	<text x="20" y="130" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Add one, wait until it is ready, then remove one. Always 4 ready; needs room for a 5th Pod.</text>
+
+	<line x1="20" y1="150" x2="700" y2="150" stroke="var(--dg-line)" stroke-width="1" />
+
+	<!-- Panel B -->
+	<text x="20" y="178" font-size="12.5" font-weight="700" fill="var(--dg-ink)">maxSurge: 0, maxUnavailable: 1</text>
+	<g>
+		<rect x="36" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="57" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="78" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="99" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="148" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="169" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="190" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="211.75" y="188.75" width="16.5" height="16.5" rx="4" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="3 2" />
+		<rect x="260" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="281" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="302" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="323.75" y="188.75" width="16.5" height="16.5" rx="4" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="3 2" />
+		<rect x="372" y="188" width="18" height="18" rx="4" fill="var(--dg-info)" opacity="0.85" />
+		<rect x="393" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="414" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="435.75" y="188.75" width="16.5" height="16.5" rx="4" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="3 2" />
+		<rect x="484" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="505" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="526" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="547.75" y="188.75" width="16.5" height="16.5" rx="4" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="3 2" />
+		<rect x="596" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="617" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="638" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+		<rect x="659" y="188" width="18" height="18" rx="4" fill="url(#ch12-ss-grad)" />
+	</g>
+	<text x="20" y="228" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Remove one, then start its replacement. Never more than 4 Pods; only 3 ready at a time.</text>
+
+	<!-- Legend -->
+	<rect x="20" y="256" width="16" height="14" rx="3" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="200" y="256" width="16" height="14" rx="3" fill="url(#ch12-ss-grad)" />
+	<rect x="380" y="256" width="16" height="14" rx="3" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="3 2" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="44" y="267">old, ready</text>
+		<text x="224" y="267">new, ready</text>
+		<text x="404" y="267">new, starting</text>
+	</g>
+	<text x="20" y="290" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Simplified: one new Pod becomes ready per step; terminating Pods are not drawn.</text>
+</svg>

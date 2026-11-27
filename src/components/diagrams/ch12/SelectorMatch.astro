@@ -1,0 +1,64 @@
+<svg viewBox="0 0 720 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A set-based selector tested against five Pods. The selector requires app=shop, env In prod or staging, track NotIn canary, and the key debug DoesNotExist. All rules must hold. Pod 1 with app=shop, env=prod, track=stable matches. Pod 2 with app=shop, env=staging and no track label matches, because NotIn is satisfied when the key is absent. Pod 3 with track=canary does not match. Pod 4 with env=dev does not match. Pod 5 with a debug label does not match">
+	<defs>
+		<linearGradient id="ch12-sm-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE SELECTOR, FIVE PODS</text>
+
+	<!-- Selector -->
+	<rect x="20" y="36" width="290" height="252" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.4" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="36" y="58">selector:</text>
+		<text x="36" y="76">  matchLabels:</text>
+		<text x="36" y="94" fill="var(--dg-accent)">    app: shop</text>
+		<text x="36" y="112">  matchExpressions:</text>
+		<text x="36" y="130">  - key: env</text>
+		<text x="36" y="148" fill="var(--dg-accent)">    operator: In</text>
+		<text x="36" y="166">    values: [prod, staging]</text>
+		<text x="36" y="184">  - key: track</text>
+		<text x="36" y="202" fill="var(--dg-accent)">    operator: NotIn</text>
+		<text x="36" y="220">    values: [canary]</text>
+		<text x="36" y="238">  - key: debug</text>
+		<text x="36" y="256" fill="var(--dg-accent)">    operator: DoesNotExist</text>
+	</g>
+	<text x="165" y="310" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">every rule must hold (logical AND)</text>
+
+	<!-- Pods: matching -->
+	<g fill="var(--dg-surface)" stroke-width="1.3">
+		<rect x="340" y="36" width="360" height="46" rx="8" stroke="var(--dg-accent)" />
+		<rect x="340" y="88" width="360" height="46" rx="8" stroke="var(--dg-accent)" />
+		<rect x="340" y="140" width="360" height="46" rx="8" stroke="var(--dg-line)" />
+		<rect x="340" y="192" width="360" height="46" rx="8" stroke="var(--dg-line)" />
+		<rect x="340" y="244" width="360" height="46" rx="8" stroke="var(--dg-line)" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="354" y="55">app=shop env=prod track=stable</text>
+		<text x="354" y="107">app=shop env=staging</text>
+		<text x="354" y="159">app=shop env=prod track=canary</text>
+		<text x="354" y="211">app=shop env=dev</text>
+		<text x="354" y="263">app=shop env=prod debug=true</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="354" y="72">every rule holds</text>
+		<text x="354" y="124">no track key: NotIn still holds</text>
+		<text x="354" y="176">track is canary: NotIn fails</text>
+		<text x="354" y="228">dev is not in (prod, staging)</text>
+		<text x="354" y="280">debug exists: DoesNotExist fails</text>
+	</g>
+
+	<!-- Badges -->
+	<rect x="618" y="47" width="70" height="24" rx="6" fill="url(#ch12-sm-grad)" />
+	<rect x="618" y="99" width="70" height="24" rx="6" fill="url(#ch12-sm-grad)" />
+	<g fill="none" stroke="var(--dg-line)" stroke-width="1.2">
+		<rect x="618" y="151" width="70" height="24" rx="6" />
+		<rect x="618" y="203" width="70" height="24" rx="6" />
+		<rect x="618" y="255" width="70" height="24" rx="6" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle">
+		<text x="653" y="64" fill="var(--dg-on-accent)">match</text>
+		<text x="653" y="116" fill="var(--dg-on-accent)">match</text>
+		<text x="653" y="168" fill="var(--dg-ink-2)">no</text>
+		<text x="653" y="220" fill="var(--dg-ink-2)">no</text>
+		<text x="653" y="272" fill="var(--dg-ink-2)">no</text>
+	</g>
+</svg>

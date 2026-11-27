@@ -1,24 +1,885 @@
 ---
 title: "ReplicaSets and Deployments"
-summary: "Keeping N copies running, and changing them safely."
+summary: "A first-principles walkthrough of the two objects that run almost every stateless workload: the ReplicaSet, which keeps N identical Pods alive, and the Deployment, which replaces them with a new version without dropping traffic. It covers labels and selectors, the knobs that shape a rolling update, the commands that operate one, the release patterns built on top, and how to read and rescue a rollout that is stuck. Written from the operator's side, so that the controller internals of Chapter 09 turn into decisions you can make on a real cluster."
 chapter: 12
 duration: "2-3 hours"
 part: workloads
-status: outline
 ---
 
-## ReplicaSets and label selectors
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import DeploymentLayers from '../../components/diagrams/ch12/DeploymentLayers.astro';
+import SelectorMatch from '../../components/diagrams/ch12/SelectorMatch.astro';
+import SurgeSettings from '../../components/diagrams/ch12/SurgeSettings.astro';
+import RecreateVsRolling from '../../components/diagrams/ch12/RecreateVsRolling.astro';
+import BlueGreen from '../../components/diagrams/ch12/BlueGreen.astro';
+import CanaryRatio from '../../components/diagrams/ch12/CanaryRatio.astro';
 
-_To be written._
+## Bare Pods Are Not Enough
 
-## Rolling updates: maxSurge and maxUnavailable
+Chapter 11 ended with an uncomfortable experiment: delete a Pod you created by hand, and nothing brings it back. A **bare Pod** is a Pod that no controller owns. The kubelet restarts its containers when they crash, but the Pod itself is tied to one node and one lifetime. If the node dies, if someone deletes it, or if it is evicted, it is gone for good.
 
-_To be written._
+That leaves two separate problems, and Kubernetes solves them with two separate objects.
 
-## Rollback and revision history
+| Problem | Object that solves it | What it stores |
+|---|---|---|
+| **Keep N copies running**, whatever happens to individual Pods | **ReplicaSet** | A count, a selector and one Pod template |
+| **Change the copies** to a new version without an outage, and be able to go back | **Deployment** | A count, a selector, one Pod template, a strategy, and a history of ReplicaSets |
 
-_To be written._
+A **ReplicaSet** keeps a stated number of identical Pods running. It finds "its" Pods with a label selector, counts them, and creates or deletes Pods until the count matches. A **Deployment** manages ReplicaSets. When you change its Pod template, it creates a new ReplicaSet for the new template and moves Pods from the old one to the new one at a pace you control.
 
-## Blue/green and canary patterns
+<Diagram caption="A Deployment owns ReplicaSets, and each ReplicaSet owns Pods; labels and selectors tie the layers together">
+	<DeploymentLayers />
+</Diagram>
 
-_To be written._
+### Why two objects, not one
+
+You could imagine one object that both counts Pods and upgrades them. Kubernetes splits the job because the two halves change at different speeds and follow different rules.
+
+- **One ReplicaSet means one version.** A ReplicaSet has exactly one template, so every Pod it creates is identical. "How many Pods of version X are running?" is answered by one object.
+- **An upgrade is a move between two counts.** Seen this way, a rolling update is just "scale the new ReplicaSet up and the old one down, in small steps". The Deployment never touches a Pod. It only changes two numbers, which Chapter 09, sec 7 traced step by step.
+- **History comes for free.** Old ReplicaSets are kept, scaled to zero. Each one still holds the exact template of an earlier version, so a rollback is "scale that one back up".
+- **Other tools reuse the lower layer.** Progressive-delivery controllers such as Argo Rollouts manage ReplicaSets themselves, with their own rules for moving traffic. The counting layer stays the same.
+
+<p class="analogy">Think of a supermarket with a rule that four tills must always be open. The rule is the ReplicaSet: if a cashier goes home sick, someone else sits down at the till. Moving to a new till system is the Deployment's job: the manager swaps one till at a time, so the shop never closes, and keeps the old machines in the back room in case the new ones fail.</p>
+
+You will almost never write a ReplicaSet yourself. You write Deployments, and they create ReplicaSets. But the ReplicaSet is where the counting happens, and most surprises with Deployments are really surprises about labels and ReplicaSets, so that is where we start.
+
+<Takeaway>
+A bare Pod is never replaced. A ReplicaSet keeps N identical copies of one template alive; a Deployment moves between ReplicaSets to change the template safely, and keeps the old ones as history. Two objects, because counting and changing are different jobs.
+</Takeaway>
+
+## Labels and Selectors
+
+A **label** is a key/value pair in an object's `metadata.labels`, such as `app=web` or `env=prod`. A **label selector** is a query over labels: "every Pod whose `app` is `web` and whose `env` is `prod` or `staging`". Labels say what a thing is; selectors say which things a controller cares about.
+
+This loose coupling is at the heart of Kubernetes. A ReplicaSet does not keep a list of Pod names. A Service does not keep a list of Pod IPs. Both keep a selector and recompute the set every time something changes. Pods come and go; the query stays the same.
+
+A label key has an optional prefix and a name, such as `app.kubernetes.io/name`. The name part is at most 63 characters, and so is the value. Prefixes under `kubernetes.io` and `k8s.io` belong to the Kubernetes project; use your own domain as the prefix for your own keys, apart from the shared recommended labels at the end of this section.
+
+### Equality-based selectors
+
+The simplest selector is a set of required key/value pairs. In YAML it is `matchLabels`:
+
+```yaml
+selector:
+  matchLabels:
+    app: web
+    env: prod
+```
+
+Every pair must match. Extra labels on the Pod do not matter: a Pod labelled `app=web,env=prod,team=payments` matches. Services use only this form; their `spec.selector` is a plain map.
+
+### Set-based selectors
+
+Workload controllers also accept `matchExpressions`, which test a key against a set of values. There are four operators:
+
+| Operator | Matches a Pod when | `values` |
+|---|---|---|
+| `In` | The key exists and its value is in the list | Required, non-empty |
+| `NotIn` | The key is missing, or its value is not in the list | Required, non-empty |
+| `Exists` | The key is present, with any value | Must be empty |
+| `DoesNotExist` | The key is absent | Must be empty |
+
+`matchLabels` and every entry in `matchExpressions` are combined with a logical AND. There is no OR between rules; `In` with several values is the only "or" you get.
+
+<Diagram caption="Every rule must hold; note that NotIn also matches Pods that do not have the key at all">
+	<SelectorMatch />
+</Diagram>
+
+#### NotIn matches missing keys
+
+The second Pod in the diagram has no `track` label at all, and it matches `track NotIn (canary)`. That is by design: the rule says "not a canary", and a Pod with no track is not a canary. If you mean "has a track, and it is not canary", add an `Exists` rule for `track` as well.
+
+### Selecting from the command line
+
+`kubectl` speaks both forms with `-l` (or `--selector`). Quote the expression so the shell does not interpret the brackets or the `!`.
+
+```bash
+kubectl get pods -l app=web                      # equality
+kubectl get pods -l 'app=web,env!=dev'           # AND, with inequality
+kubectl get pods -l 'env in (prod,staging)'      # In
+kubectl get pods -l 'track notin (canary)'       # NotIn (also matches no track)
+kubectl get pods -l 'track'                      # Exists
+kubectl get pods -l '!track'                     # DoesNotExist
+
+kubectl get pods --show-labels                   # every label, in one column
+kubectl get pods -L app,version                  # chosen labels as their own columns
+```
+
+Running the same selector a controller uses is the fastest way to see what that controller sees. If `kubectl get pods -l` with the selector returns something unexpected, so does the controller.
+
+### A Deployment's selector is immutable
+
+In `apps/v1`, a Deployment's `spec.selector` cannot be changed after creation; the API server rejects the update because the field is immutable. Two further rules apply at creation: the selector must not be empty, and the Pod template's labels must satisfy it, or the Deployment is rejected.
+
+The reason is ownership. If you could change the selector, the Pods the Deployment already runs could suddenly fall outside it. They would be released and keep running with no owner, while the controller started a full new set beside them. A fixed selector removes that whole class of accident.
+
+So choose selector labels that will never change for the life of the workload. That rules out anything that varies by release.
+
+<Callout title="Rule of thumb: never put the version in the selector" kind="warn">
+A selector of <code>app=web, version=1.4</code> works until you ship 1.5. You cannot change the selector, and a template labelled <code>version=1.5</code> no longer matches it, so the update is rejected. Select on identity (<code>app.kubernetes.io/name</code>, <code>app.kubernetes.io/instance</code>) and keep version labels in the template only, where they can change freely.
+</Callout>
+
+If you really must change a selector, create a new Deployment under a new name and delete the old one when the new one is ready, or use the orphan-and-recreate trick from Chapter 09, sec 9.
+
+### Overlapping selectors
+
+Nothing stops two controllers in one namespace from having selectors that match the same Pods. Since owner references, a ReplicaSet counts only the Pods it controls, so two ReplicaSets no longer delete each other's Pods outright. Overlap still causes trouble:
+
+- **Orphans go to whoever gets there first.** A Pod with matching labels and no owner, for example one you create by hand, is adopted by whichever controller reconciles first (Chapter 09, sec 6).
+- **Selector-only consumers see both sets.** Services, PodDisruptionBudgets and `kubectl get -l` use selectors without looking at owners. A Service selecting `app=web` sends traffic to every Pod with that label, whichever Deployment created it. Sec 7 uses this on purpose for canaries; by accident it is an outage.
+- **People get confused.** "Which Deployment runs this Pod?" should not need an owner-reference lookup.
+
+Keep selectors unique per Deployment within a namespace, unless you are deliberately sharing a label for a release pattern.
+
+### Adoption and orphaning, briefly
+
+Chapter 09 covered this from the inside; from the outside, three rules are enough. A controller **adopts** a matching Pod that has no controlling owner. It **releases** a Pod it owns once the Pod stops matching its selector, by removing its owner reference. And `kubectl delete --cascade=orphan` deletes an owner while leaving its dependents running with no owner. Sec 3 uses the second rule as a debugging tool.
+
+### Recommended labels
+
+Kubernetes suggests a shared set of label keys so that tools and people can read any workload the same way:
+
+| Label | Meaning | Example |
+|---|---|---|
+| `app.kubernetes.io/name` | The application | `web` |
+| `app.kubernetes.io/instance` | This particular installation of it | `web-eu` |
+| `app.kubernetes.io/version` | The version running | `1.4.2` |
+| `app.kubernetes.io/component` | Its role in the architecture | `frontend` |
+| `app.kubernetes.io/part-of` | The larger system it belongs to | `shop` |
+| `app.kubernetes.io/managed-by` | The tool that manages it | `Helm` |
+
+Use `name` and `instance` in selectors; put the rest in the template and metadata. The short examples in this chapter use `app=web`, which is what `kubectl create deployment` sets, but production manifests should use the recommended keys.
+
+<Takeaway>
+Selectors are live queries over labels, combined with AND, with `NotIn` and `DoesNotExist` matching missing keys. A Deployment's selector is fixed at creation, so it should name identity, never version. Keep selectors from overlapping unless the overlap is the point.
+</Takeaway>
+
+## ReplicaSets: Keeping N Copies
+
+A **ReplicaSet** has three parts that matter: `replicas`, the number of Pods wanted; `selector`, which Pods count; and `template`, the Pod to stamp out when there are too few.
+
+```yaml
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: echo
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: echo
+  template:
+    metadata:
+      labels:
+        app: echo          # must satisfy the selector
+    spec:
+      containers:
+      - name: echo
+        image: nginx:1.27
+```
+
+```bash
+kubectl apply -f echo-rs.yaml
+kubectl get rs echo
+# NAME   DESIRED   CURRENT   READY   AGE
+# echo   3         3         3       20s
+
+kubectl get pods -l app=echo
+# NAME         READY   STATUS    RESTARTS   AGE
+# echo-7kq2x   1/1     Running   0          20s
+# echo-c9vbn   1/1     Running   0          20s
+# echo-tl4md   1/1     Running   0          20s
+```
+
+Pod names are the ReplicaSet's name plus a random suffix. `DESIRED` is `spec.replicas`; `CURRENT` and `READY` come from the ReplicaSet's status.
+
+### Scaling
+
+Changing the count is all scaling is:
+
+```bash
+kubectl scale rs echo --replicas=5
+# replicaset.apps/echo scaled
+kubectl scale rs echo --replicas=3    # and back, for the next steps
+```
+
+When it scales down, the ReplicaSet does not pick victims at random. It prefers Pods that are not yet scheduled, then Pods that are not yet running, then Pods that are not ready, before it touches healthy ones. You can nudge the choice among healthy Pods with the `controller.kubernetes.io/pod-deletion-cost` annotation: Pods with a lower cost go first. It is a hint, not a guarantee.
+
+### Delete a Pod
+
+```bash
+kubectl delete pod echo-7kq2x
+kubectl get pods -l app=echo
+# echo-c9vbn   1/1     Running             0          2m
+# echo-tl4md   1/1     Running             0          2m
+# echo-zx81p   0/1     ContainerCreating   0          1s
+```
+
+This is the bare-Pod problem, fixed. The ReplicaSet saw two matching Pods, wanted three, and created one.
+
+### Relabel a Pod out of the selector
+
+Now change a Pod's label instead of deleting it:
+
+```bash
+kubectl label pod echo-c9vbn app=quarantine --overwrite
+kubectl get pods -L app
+# NAME         READY   STATUS    RESTARTS   AGE   APP
+# echo-c9vbn   1/1     Running   0          3m    quarantine
+# echo-tl4md   1/1     Running   0          3m    echo
+# echo-zx81p   1/1     Running   0          1m    echo
+# echo-8hd4w   1/1     Running   0          2s    echo
+```
+
+The Pod is still running, but it no longer matches `app=echo`. The ReplicaSet released it (its owner reference is gone), counted two, and created `echo-8hd4w`. A Service selecting `app=echo` would also stop sending it traffic.
+
+#### Why relabelling is a debugging tool, not a trick
+
+When one Pod misbehaves, deleting it destroys the evidence. Relabelling it takes it out of traffic and out of the count, a healthy replacement appears, and the broken Pod stays alive for `kubectl exec`, a heap dump or a packet capture. Delete it by hand when you are done; nothing else will, because nothing owns it now.
+
+### Change the template
+
+Change the ReplicaSet's image to `nginx:1.28` and look at the Pods: every existing Pod still runs `nginx:1.27`. A ReplicaSet uses its template only when it **creates** a Pod. It never compares running Pods with the template, and it never replaces a Pod because the template changed.
+
+```bash
+kubectl set image rs/echo echo=nginx:1.28
+kubectl get pods -l app=echo -o 'custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image'
+# NAME         IMAGE
+# echo-tl4md   nginx:1.27
+# echo-zx81p   nginx:1.27
+# echo-8hd4w   nginx:1.27
+```
+
+New Pods would get 1.28, so after a few failures you would have a mix of versions with no plan and no history. That is exactly the gap the Deployment fills, and the reason you rarely create a ReplicaSet directly. Clean up with `kubectl delete rs echo` (its Pods go with it) and `kubectl delete pod echo-c9vbn`, which nothing owns any more.
+
+<Takeaway>
+A ReplicaSet counts the Pods its selector matches and creates or deletes Pods until the count is right. Relabelling a Pod out of the selector releases it and triggers a replacement. A ReplicaSet never updates running Pods when its template changes, which is why you let a Deployment manage it.
+</Takeaway>
+
+## Rolling Updates: maxSurge and maxUnavailable
+
+A **rollout** is the process of replacing a Deployment's Pods with Pods from a new template. The default **strategy**, `RollingUpdate`, does it gradually, inside two limits:
+
+- **`maxSurge`**: how many Pods **above** `replicas` may exist during the rollout.
+- **`maxUnavailable`**: how many Pods **below** `replicas` may be unavailable during the rollout.
+
+Together they define a window. With `replicas: 4`, `maxSurge: 1` and `maxUnavailable: 1`, there are never more than 5 Pods and never fewer than 3 available. Inside that window the controller moves as fast as new Pods become available.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: web
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%          # the default
+      maxUnavailable: 25%    # the default
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: web
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.27
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
+```
+
+### Absolute numbers and percentages
+
+Both fields take either a whole number (`1`) or a percentage of `replicas` (`25%`). Percentages are turned into numbers, and the two fields round in opposite directions: **`maxSurge` rounds up, `maxUnavailable` rounds down**. Each direction is the safe one. Rounding surge up means the rollout can always make progress; rounding unavailable down means you never lose more capacity than you asked for.
+
+| `replicas` | 25% surge, rounded up | 25% unavailable, rounded down | Most Pods at once | Fewest available |
+|---|---|---|---|---|
+| 1 | 0.25 → **1** | 0.25 → **0** | 2 | 1 |
+| 3 | 0.75 → **1** | 0.75 → **0** | 4 | 3 |
+| 4 | 1 → **1** | 1 → **1** | 5 | 3 |
+| 10 | 2.5 → **3** | 2.5 → **2** | 13 | 8 |
+
+Notice that small Deployments under the default settings never go below full capacity: 25% of 3 rounds down to 0 unavailable, so the rollout must surge.
+
+### Three settings for four replicas
+
+The settings change the shape of a rollout, not just its speed. For `replicas: 4`:
+
+| `maxSurge` / `maxUnavailable` | Most Pods | Fewest available | How it moves | Choose it when |
+|---|---|---|---|---|
+| `25%` / `25%` (resolves to 1 / 1) | 5 | 3 | One new Pod starts while one old Pod stops; up to two Pods change at once | The default; fine for most stateless services |
+| `1` / `0` | 5 | 4 | Start one new Pod, wait until it is available, then remove one old Pod | You cannot afford to lose capacity, and the cluster has room for one extra Pod |
+| `0` / `1` | 4 | 3 | Remove one old Pod, then start its replacement | No room for extra Pods (a tight quota, a fixed node pool, licences per Pod) and you can run one short |
+| `100%` / `0` (resolves to 4 / 0) | 8 | 4 | Start a full new set, then remove the old set | Fastest switch with no capacity loss, if you can briefly pay for double |
+
+<Diagram caption="Same Deployment, two settings: surge first keeps full capacity but needs headroom; remove first needs no headroom but runs one short">
+	<SurgeSettings />
+</Diagram>
+
+### What 0 and 0 means
+
+`maxSurge: 0` with `maxUnavailable: 0` would mean "never add a Pod and never remove one", so a rollout could never start. The API server rejects it: `maxUnavailable` may not be 0 when `maxSurge` is 0. Percentages can still round both values to zero on a small Deployment (for example `maxSurge: 0` and `maxUnavailable: 10%` with 4 replicas); in that case the controller treats `maxUnavailable` as 1 so the rollout can move.
+
+### A 4-replica rollout, step by step
+
+Chapter 09 drew the controller's view of the default rollout. Here is the operator's view of a rollout with `maxSurge: 1` and `maxUnavailable: 0`:
+
+<Steps>
+
+1. **You change the template.** For example `kubectl set image deployment/web web=nginx:1.28`. A new ReplicaSet appears with 1 Pod; the old one still has 4. Five Pods exist, four are available.
+2. **The new Pod starts and is probed.** Until its readiness probe passes, it is not ready, and nothing else happens. The window allows no unavailable Pods, so no old Pod may go yet.
+3. **The new Pod becomes available.** The controller scales the old ReplicaSet to 3. One old Pod receives `SIGTERM`, is removed from the Service's endpoints, and shuts down.
+4. **Repeat.** The new ReplicaSet goes to 2, waits, the old goes to 2, and so on. The pace is set entirely by how fast new Pods become available.
+5. **Done.** The new ReplicaSet has 4 available Pods, the old one has 0 and is kept as history. `kubectl rollout status` reports success.
+
+</Steps>
+
+<Takeaway>
+`maxSurge` is the ceiling above `replicas` and rounds up; `maxUnavailable` is the floor below it and rounds down. Surge-first protects capacity but needs headroom, remove-first needs no headroom but costs capacity, and the two cannot both be zero.
+</Takeaway>
+
+## Recreate, Readiness and Deadlines
+
+### The Recreate strategy
+
+The other strategy is **`Recreate`**: scale the old ReplicaSet to zero, wait until all old Pods have terminated, then scale the new one up. There is always a gap with no Pods serving. You accept that gap when old and new versions must never run at the same time.
+
+<Diagram caption="Recreate trades an outage for a clean cut-over; RollingUpdate keeps serving but runs two versions side by side">
+	<RecreateVsRolling />
+</Diagram>
+
+| | `RollingUpdate` | `Recreate` |
+|---|---|---|
+| **Downtime** | None, if readiness is honest | Yes, from the last old Pod stopping to the first new Pod ready |
+| **Two versions at once** | Yes, for the length of the rollout | Never |
+| **Extra capacity needed** | Up to `maxSurge` Pods | None |
+| **Typical use** | Stateless services | Single-writer volumes, incompatible schema or protocol changes, apps that cannot share a lock |
+
+Two real reasons to choose it:
+
+- **ReadWriteOnce volumes.** An `RWO` volume can be attached to one node at a time (Chapter 21). In a rolling update, the new Pod may be scheduled on a different node while the old Pod still holds the volume. It sits in `ContainerCreating` with a `Multi-Attach error` event until the old Pod goes, and with `maxUnavailable: 0` the old Pod never goes. `Recreate` releases the volume first. A workload that owns its storage is often better as a StatefulSet (Chapter 13).
+- **Changes that cannot overlap.** A database migration that old code cannot read, a cache format change, or a singleton that takes a lock. If version 1 and version 2 must not run together, a rolling update is the wrong tool.
+
+```yaml
+spec:
+  strategy:
+    type: Recreate     # no rollingUpdate block allowed
+```
+
+<Callout title="Switching strategy on a live Deployment" kind="warn">
+The API rejects a <code>rollingUpdate</code> block when the type is <code>Recreate</code>. A patch that only sets the type leaves the old block in place, so the update fails. Clear the block in the same patch, as shown below.
+</Callout>
+
+```bash
+kubectl patch deployment web -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+```
+
+### Readiness gates the rollout
+
+The rollout only moves when new Pods become **available**, and a Pod becomes available only after it is **ready**. Readiness comes from the readiness probe (Chapter 24). That makes the probe part of your deployment safety, not just your load balancing:
+
+- **No readiness probe:** a Pod is ready as soon as its containers have started. A version that crashes on its first request, or needs thirty seconds to warm up, is declared ready at once, and the rollout races ahead removing healthy old Pods.
+- **An honest readiness probe:** a version that cannot serve never becomes ready, the rollout stops, and the old Pods keep serving. A broken release becomes a stalled rollout instead of an outage.
+
+### minReadySeconds
+
+`spec.minReadySeconds` (0 by default) is how long a new Pod must stay ready, with none of its containers crashing, before it counts as available. It catches a version that passes its first probe and falls over a few seconds later. Setting it to 10 or 30 slows every rollout a little and gives each new Pod a short trial period.
+
+### progressDeadlineSeconds and ProgressDeadlineExceeded
+
+A rollout can stall for ever: an image that does not exist, a probe that never passes, a Pod that never fits. `spec.progressDeadlineSeconds` (600 by default) is how long the Deployment may go **without progress** before it reports failure. Progress means events such as a ReplicaSet being created or scaled, or new Pods becoming ready or available. It is a stall timer, not a limit on the total length of the rollout. It must be greater than `minReadySeconds`, and it is not checked while the Deployment is paused.
+
+When it expires, the Deployment's `Progressing` condition becomes `False` with reason `ProgressDeadlineExceeded`, and `kubectl rollout status` fails:
+
+```bash
+kubectl rollout status deployment/web
+# Waiting for deployment "web" rollout to finish: 2 out of 4 new replicas have been updated...
+# error: deployment "web" exceeded its progress deadline
+echo $?
+# 1
+```
+
+That is all it does. Kubernetes does **not** roll back for you. Old Pods that are still serving keep serving, the stuck new Pods stay where they are, and the decision is yours or your pipeline's. A CI job that runs `kubectl rollout status` after every deploy, and `kubectl rollout undo` when it fails, is a simple and effective safety net.
+
+<Takeaway>
+`Recreate` stops everything before starting anything, which you need for single-writer volumes and versions that cannot overlap. In a rolling update, readiness is the brake, `minReadySeconds` adds a trial period, and `progressDeadlineSeconds` turns a silent stall into a `ProgressDeadlineExceeded` condition that a person or a pipeline must act on.
+</Takeaway>
+
+## Operating a Rollout
+
+### What starts a rollout, and what does not
+
+A new rollout, and a new revision, happens **only when `spec.template` changes**. The Deployment controller hashes the Pod template; a different hash means a new ReplicaSet. Every other change to a Deployment works on the existing ReplicaSets without replacing a Pod.
+
+| Change | New rollout? |
+|---|---|
+| Image, command, env, resources, probes, volumes | Yes, they are in `spec.template` |
+| Labels or annotations under `spec.template.metadata` | Yes, even though the app sees no difference |
+| `spec.replicas` (scaling, by you or an HPA) | No, the current ReplicaSet is resized |
+| `strategy`, `minReadySeconds`, `progressDeadlineSeconds`, `revisionHistoryLimit` | No, they change how rollouts behave |
+| Labels or annotations on the Deployment's own `metadata` | No |
+| The contents of a ConfigMap or Secret the Pods use | **No.** The template only names the ConfigMap; its contents are not part of the hash |
+| New code pushed under the same image tag | **No.** The template text is identical, so nothing happens |
+
+The last two rows cause the most confusion. Chapter 22 covers how ConfigMap updates reach running Pods; for Deployments, the usual fix is to make the template change whenever the config does:
+
+- **A checksum annotation.** Helm charts commonly put a hash of the rendered ConfigMap in a template annotation such as `checksum/config`. New config, new hash, new rollout.
+- **A name that changes.** Kustomize's `configMapGenerator` appends a hash of the contents to the ConfigMap's name and updates the reference in the template (Chapter 30).
+- **A manual restart.** `kubectl rollout restart deployment/web` writes a `kubectl.kubernetes.io/restartedAt` timestamp annotation into the template, which starts a normal rolling update.
+
+For images, deploy immutable tags or digests (`nginx@sha256:...`), never a moving tag like `latest`. Then "what is running" is visible in the template, and every new version is a real template change.
+
+### The commands
+
+Changing the template is the trigger. There are three common ways to do it:
+
+<CodeTabs labels={['Manifest and apply', 'kubectl set image', 'kubectl patch']}>
+
+```bash
+# The normal path: edit the file in Git, preview, then apply.
+kubectl diff -f web.yaml       # exit code 1 means "there are differences"
+kubectl apply -f web.yaml
+kubectl rollout status deployment/web --timeout=10m
+```
+
+```bash
+# Quick and imperative: <container name>=<new image>.
+kubectl set image deployment/web web=nginx:1.28
+kubectl annotate deployment/web kubernetes.io/change-cause="nginx 1.27 to 1.28" --overwrite
+kubectl rollout status deployment/web
+```
+
+```bash
+# Any field, by strategic merge patch. Containers are matched by name.
+kubectl patch deployment web -p \
+  '{"spec":{"template":{"spec":{"containers":[{"name":"web","image":"nginx:1.28"}]}}}}'
+```
+
+</CodeTabs>
+
+`kubectl diff` sends your file to the API server as a server-side dry run and shows what would change. Run it before every apply to a shared cluster; it catches surprises such as "this apply also resets the replica count" before they happen.
+
+The rest of the `kubectl rollout` family:
+
+| Command | What it does |
+|---|---|
+| `kubectl rollout status deployment/web` | Waits until the rollout finishes; exits non-zero if the progress deadline or the `--timeout` passes first |
+| `kubectl rollout history deployment/web` | Lists revisions with their change cause |
+| `kubectl rollout history deployment/web --revision=3` | Shows the Pod template of one revision |
+| `kubectl rollout undo deployment/web` | Goes back to the previous revision |
+| `kubectl rollout undo deployment/web --to-revision=2` | Goes back to a specific revision |
+| `kubectl rollout pause deployment/web` | Sets `spec.paused`: template changes are saved but not rolled out |
+| `kubectl rollout resume deployment/web` | Clears `spec.paused`; everything changed while paused rolls out as one revision |
+| `kubectl rollout restart deployment/web` | Replaces every Pod with a fresh one from the same template, as a normal rollout |
+
+**Pause and resume** are for batching. Pause, then change the image, the resources and an env var, then resume: you get one rollout and one revision instead of three. Scaling still works while paused. A paused Deployment cannot be rolled back; resume it first.
+
+### Recording why: change-cause
+
+`kubectl rollout history` shows a `CHANGE-CAUSE` column, filled from the `kubernetes.io/change-cause` annotation. The Deployment controller copies the Deployment's annotations onto its current ReplicaSet, and history reads them from there.
+
+```yaml
+metadata:
+  name: web
+  annotations:
+    kubernetes.io/change-cause: "nginx 1.28 for CVE fix (OPS-142)"
+```
+
+Two cautions. First, the annotation stays on the Deployment until you change it, so if you forget to update it with the next release, the old text is copied onto the new revision and the history lies. Setting it in the same manifest as the change avoids that. Second, the old `--record` flag, which stored the kubectl command line in this annotation, is deprecated; do not build on it. In a GitOps setup (Chapter 31), the Git log is the real change history and this annotation is a convenience.
+
+### revisionHistoryLimit
+
+`spec.revisionHistoryLimit` (10 by default) is how many old ReplicaSets the Deployment keeps. Each one costs a small object in etcd and a line in `kubectl get rs`. Lower it if you have many Deployments and never roll back more than a step or two. Do not set it to 0, because then there is nothing to undo to.
+
+### Scaling
+
+```bash
+kubectl scale deployment web --replicas=6
+# deployment.apps/web scaled
+```
+
+Scaling changes `spec.replicas` only, so it never starts a rollout. If you scale in the middle of a rollout, the controller shares the change between the old and new ReplicaSets in proportion to their current sizes, so a rollout that is half done stays roughly half done.
+
+<Takeaway>
+Only a change to `spec.template` creates a revision; scaling, strategy tweaks and ConfigMap edits do not, unless you hash the config into the template or run `rollout restart`. Preview with `kubectl diff`, watch with `rollout status`, record why with `kubernetes.io/change-cause`, batch with `pause` and `resume`, and go back with `rollout undo`.
+</Takeaway>
+
+## Release Patterns: Blue/Green and Canary
+
+A rolling update replaces everything at a fixed pace while you watch. Sometimes you want more control: switch all traffic at a moment you choose, or send a small share of traffic to the new version and compare. You can build both from pieces you already have: Deployments, labels, and a Service (Chapter 17) that selects Pods by label.
+
+### Blue/green
+
+**Blue/green** runs two complete Deployments side by side, `shop-blue` (current) and `shop-green` (new), whose Pods differ in a `version` label. The Service selects one of them. To release, you change the Service's selector.
+
+<Diagram caption="Blue/green: both versions run at full size, and the Service selector decides which one gets traffic">
+	<BlueGreen />
+</Diagram>
+
+<Steps>
+
+1. **Blue is live.** The Service `shop` selects `app=shop, version=blue`. Green does not exist yet, or still runs the previous release.
+2. **Deploy green.** Create or update `shop-green` with the new image and the same replica count. Wait for `kubectl rollout status deployment/shop-green`. Green receives no user traffic yet.
+3. **Test green directly.** Use a second Service that selects `version=green`, or `kubectl port-forward`, to run smoke tests against it.
+4. **Switch.** Patch the Service selector to `version=green`. New connections go to green within seconds, as the Service's endpoints are updated.
+5. **Keep blue for a while.** If green misbehaves, patch the selector back. Rollback is one command and needs no Pod to start.
+6. **Retire blue.** Once you trust green, scale blue to zero. The next release goes to blue, and the roles swap.
+
+</Steps>
+
+The cost is double capacity during the release. The gain is an instant, all-at-once switch and an equally instant way back. Note what the switch does **not** do: connections that are already open stay on the blue Pods until they close, because a Service picks a backend when a connection is made.
+
+### Canary
+
+A **canary** sends a small share of traffic to the new version first. With only Deployments and a Service, the share comes from **Pod counts**. Run `shop-stable` with 9 replicas and `shop-canary` with 1, both labelled `app=shop`, and a Service that selects only `app=shop`. The Service spreads connections across all ten ready Pods, so roughly a tenth reach the canary.
+
+<Diagram caption="A canary by replica ratio: the traffic split is simply the ratio of ready Pods behind the Service">
+	<CanaryRatio />
+</Diagram>
+
+Watch the canary's error rate and latency (Chapter 27). If it looks healthy, move the stable Deployment to the new image and delete the canary; if not, delete the canary, and only a tenth of your traffic was ever exposed. This is the one place where two Deployments' Pods **should** overlap at the Service level, while each Deployment's own selector stays distinct (`track=stable` and `track=canary`).
+
+### The limits of replica ratios
+
+| Limit | Why |
+|---|---|
+| **Coarse percentages** | 1% needs 100 Pods. Small services cannot do fine splits |
+| **Per connection, not per request** | A Service balances connections. Clients that hold long-lived keep-alive or gRPC connections can put far more or far less than 10% of requests on the canary |
+| **No stickiness by user** | One user's requests can land on either version, which hurts if the versions behave differently |
+| **No automatic judgement** | Nothing watches metrics, advances the percentage or aborts. You do, by hand |
+| **Autoscaling breaks the ratio** | An HPA on each Deployment scales them independently, and the ratio drifts |
+
+Each limit has a standard answer, outside the scope of this chapter. **Weighted traffic splitting** belongs in the routing layer: Gateway API `HTTPRoute` rules can split requests between backends by weight, independent of Pod counts (Chapter 19). **Progressive-delivery controllers** such as Argo Rollouts and Flagger automate the whole loop: shift a percentage, query metrics, advance or roll back. And in a GitOps workflow (Chapter 31), each step is a commit that a controller applies.
+
+| Pattern | Built from | Traffic control | Extra capacity | Rollback |
+|---|---|---|---|---|
+| **Rolling update** | One Deployment | Follows the Pods replaced so far | Up to `maxSurge` | `rollout undo`, itself a rollout |
+| **Recreate** | One Deployment | None: off, then on | None | `rollout undo`, with another gap |
+| **Blue/green** | Two Deployments, a Service selector switch | All at once, at a moment you choose | 100% during the release | Switch the selector back: instant |
+| **Canary (replica ratio)** | Two Deployments sharing a Service label | Ratio of Pod counts, per connection | The canary Pods | Delete the canary |
+| **Weighted canary** | Gateway API or a mesh, often driven by Argo Rollouts or Flagger | Exact weights, per request | The canary Pods | Set the weight to 0, often automatically |
+
+<Takeaway>
+Blue/green is two Deployments and a Service selector you switch; canary is two Deployments sharing a Service label, with traffic in proportion to Pod counts. Both need nothing beyond labels, but replica-ratio canaries are coarse, per connection and manual, which is why weighted routing and progressive-delivery tools exist.
+</Takeaway>
+
+## Scaling and Disruptions
+
+### Who owns spec.replicas
+
+`kubectl scale` writes `spec.replicas`. So does a **HorizontalPodAutoscaler**, which changes the count from metrics such as CPU use (Chapter 25). Chapter 06, sec 8 described what happens when two writers own one field: they fight. The classic case is a manifest that says `replicas: 3` and an HPA that has scaled the Deployment to 12. Every `kubectl apply` of the manifest resets the count to 3, Pods are removed, the HPA sees the load and raises the count again, and the cycle repeats on the next deploy.
+
+The fix is to give the field one owner. Once an HPA manages a Deployment, **leave `replicas` out of the manifest** and let the HPA set it; change capacity by editing the HPA's `minReplicas` and `maxReplicas`. Take care when you remove the field from a manifest that used to have it: depending on how you apply, removing a field can reset it to its default of 1 for a moment. Chapter 25 walks through the safe migration.
+
+For the same reason, `kubectl scale` on an HPA-managed Deployment only lasts until the HPA's next pass.
+
+### PodDisruptionBudgets
+
+A rollout is a disruption you start. Others start elsewhere: `kubectl drain` before a node upgrade, a node autoscaler removing an underused node, or Karpenter replacing nodes. These are **voluntary disruptions**, and they go through the **Eviction API**, which respects a **PodDisruptionBudget** (PDB).
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+spec:
+  minAvailable: 3        # or maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: web
+```
+
+With this budget, a drain that would leave fewer than 3 `web` Pods available waits until a replacement is ready elsewhere. Two things a PDB does **not** do: it does not limit your own Deployment rollouts, which are governed by `maxUnavailable` instead, and it does not protect against involuntary failures such as a node crashing. Keep the numbers compatible: a PDB whose `minAvailable` equals `replicas` blocks every drain. Chapter 28 covers PDBs in the context of node upgrades.
+
+<Takeaway>
+`spec.replicas` must have one owner: you, through the manifest, or an HPA, never both. PodDisruptionBudgets protect a Deployment from evictions such as node drains; rollouts are limited by `maxUnavailable` instead.
+</Takeaway>
+
+## Troubleshooting a Stuck Rollout
+
+A **stuck rollout** is one where the new ReplicaSet cannot reach its desired number of available Pods. Because of `maxUnavailable`, the usual symptom is not an outage. It is a Deployment that sits half-way: some old Pods still serving, some new Pods not ready, and `kubectl rollout status` waiting.
+
+### Read the Deployment first
+
+```bash
+kubectl describe deployment web
+```
+
+```text
+Replicas:               4 desired | 2 updated | 5 total | 3 available | 2 unavailable
+StrategyType:           RollingUpdate
+RollingUpdateStrategy:  25% max unavailable, 25% max surge
+...
+Conditions:
+  Type           Status  Reason
+  ----           ------  ------
+  Available      True    MinimumReplicasAvailable
+  Progressing    False   ProgressDeadlineExceeded
+OldReplicaSets:  web-6b8f9d7c4f (3/3 replicas created)
+NewReplicaSet:   web-5d9c8b7f6d (2/2 replicas created)
+```
+
+Read it from top to bottom:
+
+- **The Replicas line** gives the shape. Two updated, none of them available: the new Pods exist but are not passing.
+- **`Available True`** means you still have the minimum. Users are being served by old Pods.
+- **`Progressing False ProgressDeadlineExceeded`** means the stall timer ran out. While the timer is still running, you see `Progressing True` with reason `ReplicaSetUpdated`.
+- **A `ReplicaFailure` condition**, when present, means Pods could not even be created. Look at the new ReplicaSet's events.
+- **`Progressing Unknown` with `DeploymentPaused`** means someone paused it. It is waiting for `kubectl rollout resume`, not broken.
+
+### Then follow the chain downwards
+
+<Steps>
+
+1. **Find the new Pods.** Every Pod carries its ReplicaSet's hash: `kubectl get pods -l app=web,pod-template-hash=5d9c8b7f6d`.
+2. **If there are fewer Pods than the ReplicaSet wants,** run `kubectl describe rs web-5d9c8b7f6d` and look for `FailedCreate` events. An exceeded quota or a rejection by admission control shows up here, on the ReplicaSet, because no Pod was ever created.
+3. **If the Pods exist, read their status.** `kubectl describe pod` shows the events at the bottom, and the status column usually names the cause.
+4. **Decide: fix forward or undo.** If the fix is obvious and quick, apply it, which starts another rollout. If not, `kubectl rollout undo deployment/web` restores the last good template, and you debug without users waiting.
+
+</Steps>
+
+### Causes by symptom
+
+| What you see on the new Pods | Likely cause | Where to look | Fix |
+|---|---|---|---|
+| `ErrImagePull`, then `ImagePullBackOff` | Wrong tag, missing image, or no registry credentials | Pod events: `Failed to pull image` | Correct the image or `imagePullSecrets`, or undo |
+| `Running` but `0/1` ready | Readiness probe failing | Pod events (`Readiness probe failed`), `kubectl logs` | Fix the app or the probe (Chapter 24) |
+| `CrashLoopBackOff` | The new version exits on start | `kubectl logs <pod> --previous` | Fix the config or code (Chapter 11) |
+| `Pending` with no node | Not enough CPU or memory for the extra Pods, or a placement rule that cannot be met | Pod events: `FailedScheduling` (Chapter 10) | Free capacity, lower requests, or use `maxSurge: 0` to stop asking for headroom |
+| No new Pods at all | ResourceQuota exceeded, or an admission policy rejected the Pod | New ReplicaSet events: `FailedCreate` | Raise the quota, or make the Pod spec comply |
+| `ContainerCreating` for minutes | Volume still attached elsewhere (`Multi-Attach error`), or a missing ConfigMap or Secret | Pod events | Use `Recreate` for RWO volumes; create the missing object |
+| Rollout "succeeded" but nothing changed | Same tag pushed again, or only a ConfigMap edited | Compare the template with what you expected | Use immutable tags; see sec 6 for config changes |
+
+#### Why a broken image does not take you down
+
+Take the default settings with 4 replicas: at most 5 Pods, at least 3 available. The controller adds 1 new Pod and removes 1 old one, then adds a second new Pod to use up the surge. Now there are 3 old Pods available and 2 new ones failing. Removing another old Pod would drop below 3 available, so the controller stops and waits. Three-quarters of your capacity keeps serving the old version, indefinitely, until you act. This is the payoff of `maxUnavailable` and honest readiness probes, and you will reproduce it in sec 10.
+
+<Takeaway>
+Start at `kubectl describe deployment`: the Replicas line gives the shape, `Available` tells you whether users are affected, and `Progressing` tells you whether it is moving. Then follow the new ReplicaSet's events and its Pods' events to the cause, and choose between a fix and `rollout undo`.
+</Takeaway>
+
+## Hands-On with kind
+
+You need `kind` and `kubectl`. Everything here is safe on a throwaway cluster.
+
+```bash
+kind create cluster --name ch12
+kubectl create deployment web --image=nginx:1.27 --replicas=4
+kubectl annotate deployment/web kubernetes.io/change-cause="first release: nginx 1.27"
+kubectl rollout status deployment/web
+# deployment "web" successfully rolled out
+```
+
+`kubectl create deployment` labels everything `app=web` and names the container `nginx`, after the image.
+
+### Roll out a new image
+
+Open a second terminal to watch the ReplicaSets, as in Chapter 09, sec 9. In the first, change the image and record why:
+
+```bash
+# Terminal 2
+kubectl get rs -l app=web -w
+
+# Terminal 1
+kubectl set image deployment/web nginx=nginx:1.28
+kubectl annotate deployment/web kubernetes.io/change-cause="upgrade to nginx 1.28" --overwrite
+kubectl rollout status deployment/web
+```
+
+Terminal 2 shows a second ReplicaSet growing to 4 while the first shrinks to 0. Leave it running.
+
+### Break the image
+
+Shorten the deadline so you do not have to wait ten minutes. This is not a template change, so it does not start a rollout. Then deploy a tag that does not exist:
+
+```bash
+kubectl patch deployment web -p '{"spec":{"progressDeadlineSeconds":60}}'
+kubectl set image deployment/web nginx=nginx:no-such-tag
+kubectl annotate deployment/web kubernetes.io/change-cause="bad tag, on purpose" --overwrite
+kubectl rollout status deployment/web
+# Waiting for deployment "web" rollout to finish: 2 out of 4 new replicas have been updated...
+# error: deployment "web" exceeded its progress deadline
+```
+
+Now look at what the controller left behind. Your hashes will differ.
+
+```bash
+kubectl get rs -l app=web
+# NAME             DESIRED   CURRENT   READY   AGE
+# web-5d9c8b7f6d   2         2         0       70s    <- the broken template
+# web-6b8f9d7c4f   3         3         3       3m     <- nginx 1.28, still serving
+# web-7c5ddbdf54   0         0         0       5m     <- nginx 1.27, history
+
+kubectl get pods -l app=web
+# NAME                   READY   STATUS             RESTARTS   AGE
+# web-5d9c8b7f6d-8xk2q   0/1     ImagePullBackOff   0          70s
+# web-5d9c8b7f6d-q7m4z   0/1     ImagePullBackOff   0          65s
+# web-6b8f9d7c4f-2jw9t   1/1     Running            0          3m
+# ...
+```
+
+Three old Pods are still ready: exactly the floor set by `maxUnavailable`. Run `kubectl describe deployment web` and find `Progressing False ProgressDeadlineExceeded` among the conditions, then `kubectl describe pod` on a broken Pod and find the `Failed to pull image` event.
+
+### Undo
+
+```bash
+kubectl rollout history deployment/web
+# REVISION  CHANGE-CAUSE
+# 1         first release: nginx 1.27
+# 2         upgrade to nginx 1.28
+# 3         bad tag, on purpose
+
+kubectl rollout undo deployment/web
+# deployment.apps/web rolled back
+kubectl rollout status deployment/web
+# deployment "web" successfully rolled out
+```
+
+The broken ReplicaSet drops to 0 and the 1.28 ReplicaSet returns to 4. In `rollout history`, revision 2 is gone and reappears as revision 4, as Chapter 09, sec 7 explained. Try `kubectl rollout undo deployment/web --to-revision=1` to go back further, then delete the Deployment before the next part: `kubectl delete deployment web`.
+
+### Blue/green with a Service selector
+
+Save this as `shop.yaml`: two Deployments that differ only in name, version label and image, and one Service.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-blue
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: shop, version: blue}
+  template:
+    metadata:
+      labels: {app: shop, version: blue}
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.27
+        readinessProbe:
+          httpGet: {path: /, port: 80}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-green
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: shop, version: green}
+  template:
+    metadata:
+      labels: {app: shop, version: green}
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.28
+        readinessProbe:
+          httpGet: {path: /, port: 80}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop
+spec:
+  selector: {app: shop, version: blue}
+  ports:
+  - port: 80
+    targetPort: 80
+```
+
+```bash
+kubectl apply -f shop.yaml
+kubectl rollout status deployment/shop-blue
+kubectl rollout status deployment/shop-green
+
+# Ask the Service which nginx answers. The Server header carries the version.
+kubectl run probe --rm -i --restart=Never --image=curlimages/curl -- curl -sI http://shop
+# HTTP/1.1 200 OK
+# Server: nginx/1.27.x       (x is the patch release in the image)
+# ...
+```
+
+Now switch, and check again:
+
+```bash
+kubectl patch service shop -p '{"spec":{"selector":{"app":"shop","version":"green"}}}'
+
+# The ENDPOINTS column now lists the green Pods' IPs; compare with the Pod list.
+kubectl get endpointslices -l kubernetes.io/service-name=shop
+kubectl get pods -l app=shop -L version -o wide
+
+kubectl run probe --rm -i --restart=Never --image=curlimages/curl -- curl -sI http://shop
+# Server: nginx/1.28.x
+```
+
+Rolling back is the same patch with `version` set to `blue`. No Pod started or stopped during either switch; only the Service's selector, and so its endpoints, changed. To turn this into a canary, set the Service's selector to `app: shop` alone and scale the two Deployments to 9 and 1.
+
+When you are done:
+
+```bash
+kind delete cluster --name ch12
+```
+
+<Takeaway>
+On a real cluster you can watch two ReplicaSets trade Pods, see a bad image stall with `ProgressDeadlineExceeded` while the old Pods keep serving, undo it in one command, and switch an entire Service between two Deployments by changing one selector.
+</Takeaway>
+
+## What a Deployment Does Not Give You
+
+Deployments are the right home for most workloads, and the reason is one assumption: every Pod is **interchangeable**. Any Pod can be deleted and replaced by a new one with a new name and a new IP, and nothing is lost. That assumption is what makes surging, rolling back and canaries so simple.
+
+When it does not hold, use a different controller built on the same ideas:
+
+| You need | A Deployment gives you | Use instead |
+|---|---|---|
+| Stable Pod names, storage per Pod, ordered start-up | Random names, no per-Pod storage, any order | StatefulSet (Chapter 13) |
+| Exactly one Pod on every node | N Pods wherever the scheduler puts them | DaemonSet (Chapter 14) |
+| Pods that run to completion and stop | Pods that are replaced for ever | Job or CronJob (Chapter 14) |
+| Exact traffic percentages and automatic analysis | Replica ratios and manual judgement | Gateway API weights (Chapter 19), Argo Rollouts or Flagger |
+| Automatic rollback on failure | A condition that says it failed | A pipeline or progressive-delivery controller that reads it |
+
+<Takeaway>
+A ReplicaSet keeps N interchangeable Pods alive by counting what its selector matches; a Deployment changes them safely by moving Pods between ReplicaSets inside the `maxSurge` and `maxUnavailable` window, gated by readiness, with old ReplicaSets kept for rollback. Labels connect everything, so choose selectors carefully and give every field one owner. When a rollout stalls, read the conditions, follow the new ReplicaSet to its Pods, and fix forward or undo.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Which Pods a selector matches | `kubectl get pods -l '<selector>' --show-labels` |
+| A Deployment's selector | `kubectl get deploy <name> -o jsonpath='{.spec.selector}'` |
+| Whether a rollout finished, or failed | `kubectl rollout status deployment/<name> --timeout=5m` (non-zero exit on failure) |
+| Why a rollout is stuck | `kubectl describe deployment <name>` (Replicas line, `Progressing` and `ReplicaFailure` conditions, events) |
+| Which ReplicaSet is new and which are old | The `OldReplicaSets` and `NewReplicaSet` lines in `kubectl describe deployment <name>` |
+| The Pods of one revision | `kubectl get pods -l <selector>,pod-template-hash=<hash>` |
+| Why Pods were not created | `kubectl describe rs <new-rs>` (look for `FailedCreate`) |
+| Why a new Pod is not ready | `kubectl describe pod <pod>`, then `kubectl logs <pod> --previous` if it restarted |
+| Revisions and what changed | `kubectl rollout history deployment/<name> --revision=<n>` |
+| Go back | `kubectl rollout undo deployment/<name> --to-revision=<n>` |
+| Restart every Pod without changing anything | `kubectl rollout restart deployment/<name>` |
+| What an apply would change | `kubectl diff -f <file>` |
+| Who else writes `spec.replicas` | `kubectl get hpa -A`, and `kubectl get deploy <name> -o yaml --show-managed-fields` |
+| Take one Pod out of service but keep it | `kubectl label pod <pod> app=quarantine --overwrite` (use the selector's key) |
+| Which Pods a Service sends traffic to | `kubectl get endpointslices -l kubernetes.io/service-name=<svc>` |
+
+### Check yourself
+
+1. A Deployment has `replicas: 10` with the default `maxSurge` and `maxUnavailable`. What are the most Pods and the fewest available Pods during a rollout? Why do the two percentages round in opposite directions?
+2. You relabel one Pod of a ReplicaSet so it no longer matches the selector. What happens to that Pod, to the ReplicaSet's count, and to traffic from a Service that uses the same label? Why is this better than deleting a misbehaving Pod?
+3. You edit a ConfigMap that a Deployment's Pods read as environment variables. Does a rollout start? Give two ways to make config changes roll out automatically.
+4. A new image tag does not exist, and the Deployment has 4 replicas with default settings. How many old and new Pods do you expect to see, what does `kubectl describe deployment` say after the progress deadline, and what does Kubernetes do about it?
+5. Why should a version label never be part of a Deployment's selector, and how does blue/green still use a version label safely?
+6. CI runs `kubectl apply` with `replicas: 3` on a Deployment that an HPA has scaled to 12. What happens, and what is the fix?
