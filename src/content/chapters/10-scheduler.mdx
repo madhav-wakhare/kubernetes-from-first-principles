@@ -1,28 +1,1141 @@
 ---
 title: "The Scheduler"
-summary: "How a Pod with no node gets one: filtering, scoring and binding."
+summary: "A first-principles walkthrough of how a Pod with no node gets one: the scheduler as a loop that writes a single field, the requests and allocatable capacity it counts, the framework of filters and scores it runs, and the controls you have over its choice, from taints and affinity to topology spread and preemption. Written so that a Pending Pod stops being a mystery: you can read the scheduler's reasons, predict its decisions and change them on purpose."
 chapter: 10
 duration: "2-3 hours"
 part: control-loop
-status: outline
 ---
 
-## The scheduling cycle and binding cycle
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import SchedulerPlace from '../../components/diagrams/ch10/SchedulerPlace.astro';
+import Allocatable from '../../components/diagrams/ch10/Allocatable.astro';
+import Framework from '../../components/diagrams/ch10/Framework.astro';
+import FilterScore from '../../components/diagrams/ch10/FilterScore.astro';
+import TopologySpread from '../../components/diagrams/ch10/TopologySpread.astro';
+import Preemption from '../../components/diagrams/ch10/Preemption.astro';
 
-_To be written._
+## A Pod with No Node
 
-## Requests, node capacity and allocatable
+Chapter 05 described placement as multi-dimensional bin packing with rules attached, and said it has to be decided by software each time new work appears. This chapter opens up that software. The question it answers is narrow and exact: **a Pod exists in the API, but no node has been chosen for it. How does it get one?**
 
-_To be written._
+The **scheduler** (`kube-scheduler`) is a control loop whose only job is to choose a node for each Pod that does not have one, and to record that choice in the Pod's **`spec.nodeName`** field. That is all it does. It does not pull images, start containers, set up networking or check that the application is healthy. Those are the kubelet's jobs on the chosen node (Chapter 11).
 
-## Affinity, anti-affinity, taints and tolerations
+### The scheduler as a loop
 
-_To be written._
+In the terms of Chapter 06, the scheduler's desired state is simple: every Pod it is responsible for should have a node. Its observation is a watch on the API server (Chapter 07) for Pods whose `spec.nodeName` is empty. Its action is one write. Like the controllers in Chapter 09, it is built on informers and a queue, and it runs as several copies in a highly available control plane with only the leader acting.
 
-## Topology spread constraints
+It also watches the Pods that already have nodes, and the Nodes themselves. It needs those to keep its own picture of every node: what each one offers, and what has already been promised to the Pods on it.
 
-_To be written._
+<Diagram caption="The scheduler writes one field; the kubelet does the rest">
+	<SchedulerPlace />
+</Diagram>
 
-## Preemption and priority classes
+### The Binding subresource
 
-_To be written._
+The scheduler does not edit the Pod with an ordinary update. It creates a **Binding**, a tiny object that names a target node, at the Pod's `binding` subresource, which Chapter 07 listed among the subresources:
+
+```yaml
+# POST /api/v1/namespaces/default/pods/web-1/binding
+apiVersion: v1
+kind: Binding
+metadata:
+  name: web-1
+  namespace: default
+target:
+  apiVersion: v1
+  kind: Node
+  name: node-2
+```
+
+The API server turns this into `spec.nodeName: node-2` on the stored Pod. Two properties make the subresource the right tool. It can be granted on its own in RBAC, so a component can be allowed to bind Pods without being allowed to rewrite them. And it only succeeds once: the API server refuses to bind a Pod that already has a node, so two schedulers that race (the case Chapter 08 used to motivate a consistent store) cannot both win.
+
+<p class="analogy">Think of the person who seats guests at a busy restaurant. They read the booking (a party of six, needs a high chair, would like a window), cross off the tables that cannot take it, pick the best of the rest and write the table number on the booking. They never cook or serve. The kitchen and the waiters read the table number and do everything else.</p>
+
+### What "Pending" means
+
+`Pending` is a Pod **phase**: the cluster has accepted the Pod, but at least one of its containers is not yet running. That covers two very different situations, and confusing them wastes time.
+
+| Situation | `kubectl get pod -o wide` shows | Where to look |
+|---|---|---|
+| **Not yet scheduled** | `STATUS Pending`, `NODE <none>` | Scheduler events and the `PodScheduled` condition (sec 8) |
+| **Scheduled, not yet started** | `STATUS Pending` or `ContainerCreating`, a node name | The kubelet: image pulls, volume mounts, sandbox creation (Chapter 11) |
+
+The tell is the node column. A Pod with a node has left the scheduler's hands.
+
+<Callout title="Rule of thumb: setting nodeName yourself skips the scheduler" kind="warn">
+A Pod created with <code>spec.nodeName</code> already set never enters the scheduler's queue. The kubelet on that node picks it up directly and runs its own admission check, and if the node is short of resources the Pod fails with a reason such as <code>OutOfcpu</code> instead of waiting. For normal workloads, ask for the node you want with the controls in sec 5.
+</Callout>
+
+<Takeaway>
+The scheduler is a control loop that watches for Pods without a node, chooses one, and records the choice by posting a Binding. It never touches a node. A Pending Pod with no node is waiting for the scheduler; a Pending Pod with a node is waiting for the kubelet.
+</Takeaway>
+
+## Requests, Capacity and Allocatable
+
+Bin packing needs two numbers: the size of each item and the size of each bin. In Kubernetes the item size is the Pod's **requests**, and the bin size is the node's **allocatable** resources. The scheduler works only with these declared numbers. It never measures how busy a node really is.
+
+### Requests are what the scheduler counts
+
+Each container can declare **requests** and **limits** for CPU, memory and other resources. From the scheduler's point of view the difference is simple:
+
+- A **request** is a reservation. The scheduler adds up the requests of every Pod on a node and will not place a new Pod there if its requests do not fit in what is left.
+- A **limit** is a ceiling enforced on the node by cgroups (Chapter 01, sec 5). The scheduler ignores limits completely.
+
+A Pod's effective request is roughly the sum of its containers' requests. Init containers run one at a time before the others, so the scheduler takes whichever is larger: the biggest single init container or the sum of the app containers. Sidecar containers, which keep running beside the app (Chapter 11), are counted as running alongside it, and a Pod **overhead** set by its RuntimeClass is added on top. The effect is that the Pod fits during every phase of its life.
+
+```yaml
+resources:
+  requests:
+    cpu: 500m        # half a core, reserved
+    memory: 512Mi
+  limits:
+    memory: 512Mi    # enforced by the kernel, ignored by the scheduler
+```
+
+#### Why the scheduler ignores real usage
+
+Placing Pods on the nodes that are least busy right now sounds smarter. But usage changes from second to second. If the scheduler packed by usage, every quiet moment would invite more Pods, and the next busy moment would find them all competing for the same CPU. Requests are a promise made in advance, so the scheduler can keep its promises without predicting the future. The cost is that requests have to be set honestly, which is the subject of Chapter 23.
+
+### Capacity and allocatable
+
+A node reports two sets of numbers in its `status`. **Capacity** is everything the machine has. **Allocatable** is what is left for Pods after the node keeps some back for itself:
+
+| Reservation | Set in the kubelet's configuration | What it protects |
+|---|---|---|
+| **system-reserved** | `systemReserved` | The operating system: `systemd`, `sshd`, the kernel's own memory |
+| **kube-reserved** | `kubeReserved` | Kubernetes node components: the kubelet and the container runtime |
+| **Hard eviction threshold** | `evictionHard` | A memory and disk margin. When free memory falls below it, the kubelet evicts Pods to protect the node (Chapter 23) |
+
+```text
+allocatable = capacity - system-reserved - kube-reserved - hard eviction threshold
+```
+
+The eviction threshold applies to memory and storage, not CPU. Here is what the settings look like in a `KubeletConfiguration`; managed node images such as the EKS AMIs compute values like these for you, scaled to the instance size.
+
+```yaml
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+systemReserved:
+  cpu: 500m
+  memory: 1Gi
+kubeReserved:
+  cpu: 500m
+  memory: 1Gi
+evictionHard:
+  memory.available: 500Mi
+  nodefs.available: "10%"
+```
+
+<Diagram caption="Capacity, allocatable and requested on one node">
+	<Allocatable />
+</Diagram>
+
+Allocatable also has a `pods` entry: the maximum number of Pods the node will run, set by the kubelet's `maxPods` (110 unless changed). A node can be short of Pod slots while it still has plenty of CPU, and the scheduler reports this as `Too many pods`. Extended resources such as `nvidia.com/gpu`, and `ephemeral-storage`, are counted the same way as CPU and memory.
+
+### A Pod with no requests fits anywhere
+
+If a container sets no requests, its request is zero (unless it sets limits, in which case the requests default to the limits). A Pod of zero-request containers passes the resource check on every node, however full. The scheduler does assume a small nominal size for such Pods when it ranks nodes, so they do not all pile onto one node, but nothing stops a full node from receiving them. These are **BestEffort** Pods, the first to be evicted when a node runs short of memory. Chapter 23 covers the three QoS classes and how limits are enforced.
+
+<Callout title="The trap: a node at 95% CPU that looks empty" kind="warn">
+The scheduler sees requests, and <code>kubectl top node</code> shows usage. If they disagree badly, your requests are wrong. Pods that use far more than they request make nodes look empty to the scheduler while they are overloaded in practice; Pods that request far more than they use leave nodes idle that the scheduler thinks are full. Compare the two with <code>kubectl describe node</code> and <code>kubectl top</code> (sec 8).
+</Callout>
+
+<Takeaway>
+The scheduler packs by declared requests against each node's allocatable capacity, never by measured usage. Allocatable is capacity minus what the node keeps for the OS, for Kubernetes and as an eviction margin. Pods with no requests count as zero, so they fit anywhere.
+</Takeaway>
+
+## The Scheduling Framework
+
+Every placement decision runs through the same pipeline, called the **scheduling framework**. The framework is a fixed sequence of **extension points**, and the actual logic lives in **plugins** registered at those points. Taints, affinity, spreading and resource fit are all plugins. Knowing the extension points is what lets you read the scheduler's messages and configure it.
+
+### The scheduling queue
+
+Pods that need a node wait in the **scheduling queue**, which has three parts:
+
+| Part | What sits there | How a Pod leaves |
+|---|---|---|
+| **activeQ** | Pods ready to be tried now, ordered by priority and then by arrival | The scheduler pops the head and runs one scheduling cycle |
+| **backoffQ** | Pods that failed recently and are waiting out a back-off | The back-off expires and they move to activeQ |
+| **unschedulable** | Pods that fit nowhere on the last attempt | A cluster event that could help them, such as a new node or a deleted Pod |
+
+The back-off starts at one second and doubles on each failure up to a cap of ten seconds by default (`podInitialBackoffSeconds` and `podMaxBackoffSeconds`). The unschedulable set stops a Pod that cannot fit from being retried in a tight loop. Each plugin declares which cluster events could change its answer, and the queue moves a Pod back when one of those events happens, or after some minutes as a safety net.
+
+A Pod can also be held before it enters the queue at all, at a point called **PreEnqueue**. Scheduling gates (sec 9) use it.
+
+### Extension points
+
+| Point | Question it answers | Example plugin |
+|---|---|---|
+| **PreFilter** | Precompute anything the filters need; reject the Pod outright if it can never fit | `PodTopologySpread` counts matching Pods per zone |
+| **Filter** | Can this Pod run on this node? Yes or no, per node | `NodeResourcesFit`, `TaintToleration` |
+| **PostFilter** | No node passed. Can anything be done? | `DefaultPreemption` (sec 7) |
+| **PreScore** | Precompute state for scoring | `InterPodAffinity` |
+| **Score** | How good is each remaining node? A number per node | `NodeResourcesFit`, `ImageLocality` |
+| **NormalizeScore** | Rescale each plugin's scores to the range 0 to 100 | Most score plugins |
+| **Reserve** | Hold the node's resources for this Pod in the scheduler's cache | `VolumeBinding` reserves volumes |
+| **Permit** | Approve, deny or make the Pod wait before binding | Used by gang-scheduling plugins |
+| **PreBind** | Work that must finish before the Pod is bound | `VolumeBinding` binds PersistentVolumeClaims |
+| **Bind** | Write the Binding | `DefaultBinder` |
+| **PostBind** | Clean up after a successful bind | Informational only |
+
+The final score of a node is the sum over all score plugins of the plugin's normalised score times the plugin's **weight**. The node with the highest total wins, and a tie is broken at random.
+
+<Diagram caption="The scheduling cycle runs one Pod at a time; binding runs in parallel">
+	<Framework />
+</Diagram>
+
+### Two cycles: decide serially, write concurrently
+
+The extension points are split into two cycles. The **scheduling cycle**, from PreFilter to Permit, handles **one Pod at a time**. The **binding cycle**, from PreBind to PostBind, runs in the background, and many binding cycles can be in flight at once.
+
+The split exists because binding is slow and deciding is fast. Binding means at least one API round trip, and PreBind may wait for a volume to be provisioned in a cloud. If the scheduler waited for each bind before deciding the next Pod, its throughput would be set by API latency. Instead, at **Reserve** it records the decision in its own cache, a step called **assuming** the Pod. The next scheduling cycle starts at once and sees the node as already holding that Pod's requests. If the bind later fails, **Unreserve** removes the assumption and the Pod goes back to the queue.
+
+#### Why one Pod at a time is a deliberate design, not a detail
+
+Deciding Pods one by one means two decisions never compete for the same free CPU: the second sees the first's reservation. Parallel deciders would need locks on every node, or would double-book nodes and retry. The serial cycle is fast enough because filtering and scoring run across nodes in parallel inside it; only the decisions are serial.
+
+### One Pod through the cycle
+
+<Steps>
+
+1. **Pop.** The scheduler takes the highest-priority Pod from activeQ.
+2. **PreFilter.** Plugins compute what they need once per Pod, such as how many matching Pods each zone holds, and can reject the Pod early.
+3. **Filter.** Every filter plugin runs against each candidate node, in parallel across nodes. A node is out as soon as one filter rejects it, and the scheduler records which plugin rejected it and why.
+4. **PostFilter, if no node passed.** The preemption plugin looks for lower-priority Pods to remove (sec 7). Either way the Pod returns to the queue and this cycle ends.
+5. **PreScore and Score.** Each score plugin gives every remaining node a number.
+6. **NormalizeScore and weights.** Scores are rescaled to 0 to 100, multiplied by each plugin's weight and summed. The best node wins.
+7. **Reserve.** The scheduler assumes the Pod onto that node in its cache.
+8. **Permit.** Plugins can approve, deny or hold the Pod. With the default plugins, everything is approved.
+9. **Binding cycle, in the background.** PreBind binds any volumes, Bind posts the Binding, PostBind runs. The scheduling cycle has already moved on to the next Pod.
+
+</Steps>
+
+### Not every node is checked
+
+In a cluster of thousands of nodes, checking every node for every Pod costs more than it gains. So the scheduler stops filtering once it has found enough feasible nodes and scores only those. The setting is **`percentageOfNodesToScore`** in the scheduler's configuration. Clusters with fewer than 100 nodes are always checked in full, and by default the percentage adapts, shrinking as the cluster grows. Each search starts where the previous one stopped, so every node gets its turn. The practical result: in a very large cluster the chosen node is a good one, not provably the best one.
+
+<Takeaway>
+The scheduling framework is a fixed pipeline of extension points filled by plugins: filters say yes or no per node, scores rank the survivors, and binding records the result. Decisions are made one Pod at a time against a cache that already includes earlier decisions, while the slow writes happen in parallel.
+</Takeaway>
+
+## Filters and Scores in Practice
+
+The default plugins cover almost everything people need. Their names appear in configuration and their reasons appear in events, so it pays to know what each one checks.
+
+### The default filters
+
+| Plugin | Rejects a node when | Reason you see in events |
+|---|---|---|
+| `NodeUnschedulable` | The node is cordoned (`spec.unschedulable: true`) and the Pod does not tolerate that | `node(s) were unschedulable` |
+| `NodeName` | The Pod names a different node in `spec.nodeName` | `node(s) didn't match the requested node name` |
+| `TaintToleration` | The node has a `NoSchedule` or `NoExecute` taint the Pod does not tolerate | `node(s) had untolerated taint ...` |
+| `NodeAffinity` | The node's labels do not satisfy the Pod's `nodeSelector` or required node affinity | `node(s) didn't match Pod's node affinity/selector` |
+| `NodePorts` | A `hostPort` the Pod needs is already taken on the node | `node(s) didn't have free ports for the requested pod ports` |
+| `NodeResourcesFit` | Requests do not fit in allocatable minus requested, or there are no Pod slots | `Insufficient cpu`, `Insufficient memory`, `Too many pods` |
+| `VolumeRestrictions`, `NodeVolumeLimits` | A volume cannot be shared that way, or the node has reached its limit of attached volumes | Volume-specific messages |
+| `VolumeBinding`, `VolumeZone` | A volume the Pod needs exists only in another zone, or cannot be provisioned for this node | `node(s) had volume node affinity conflict` |
+| `PodTopologySpread` | Placing the Pod here would break a `DoNotSchedule` spread constraint | `node(s) didn't match pod topology spread constraints` |
+| `InterPodAffinity` | A required pod affinity or anti-affinity rule fails here | `node(s) didn't match pod affinity rules`, `node(s) didn't match pod anti-affinity rules` |
+
+The volume filters deserve a note, because they cause the most confusing failures. An EBS volume lives in one availability zone. If a PersistentVolumeClaim is bound to a volume in zone `a`, the Pod can only ever run in zone `a`, whatever else you ask for. A StorageClass with `volumeBindingMode: WaitForFirstConsumer` avoids the trap by delaying the volume's creation until the scheduler has chosen a node, so the volume is created where the Pod is going. Chapters 21 and 36 cover this in depth.
+
+<Diagram caption="Filters remove nodes; scores rank what remains">
+	<FilterScore />
+</Diagram>
+
+### The default scores
+
+| Plugin | Prefers nodes that |
+|---|---|
+| `NodeResourcesFit` | Match its **scoring strategy** (below); by default, have the most room left |
+| `NodeResourcesBalancedAllocation` | Would end up with CPU and memory used in similar proportions, so neither runs out while the other sits idle |
+| `ImageLocality` | Already have the Pod's container images, weighted by image size, so the Pod starts sooner |
+| `TaintToleration` | Have fewer `PreferNoSchedule` taints the Pod does not tolerate |
+| `NodeAffinity` | Match more of the Pod's preferred node affinity terms, by their weights |
+| `InterPodAffinity` | Match more of the Pod's preferred pod affinity terms and fewer of its preferred anti-affinity terms |
+| `PodTopologySpread` | Keep `ScheduleAnyway` constraints closest to balanced |
+
+### Scoring strategies: spread or pack
+
+`NodeResourcesFit` decides the basic shape of your cluster through its scoring strategy:
+
+| Strategy | Scores highest | Resulting shape | Use it when |
+|---|---|---|---|
+| **LeastAllocated** (default) | Nodes with the most free resources | Pods spread out; every node partly used | You want headroom on every node and fewer noisy neighbours |
+| **MostAllocated** | Nodes that are already the fullest | Pods packed tight; some nodes left empty | A node autoscaler can remove empty nodes, so packing saves money |
+| **RequestedToCapacityRatio** | Whatever a curve you define says | Anything in between | You need a custom trade-off, such as packing up to 70% and then spreading |
+
+<CodeTabs labels={['LeastAllocated', 'MostAllocated', 'RequestedToCapacityRatio']}>
+
+```yaml
+pluginConfig:
+  - name: NodeResourcesFit
+    args:
+      scoringStrategy:
+        type: LeastAllocated
+        resources:
+          - name: cpu
+            weight: 1
+          - name: memory
+            weight: 1
+```
+
+```yaml
+pluginConfig:
+  - name: NodeResourcesFit
+    args:
+      scoringStrategy:
+        type: MostAllocated
+        resources:
+          - name: cpu
+            weight: 1
+          - name: memory
+            weight: 1
+```
+
+```yaml
+pluginConfig:
+  - name: NodeResourcesFit
+    args:
+      scoringStrategy:
+        type: RequestedToCapacityRatio
+        resources:
+          - name: cpu
+            weight: 1
+          - name: memory
+            weight: 1
+        requestedToCapacityRatio:
+          shape:              # score rises to full at 70% used, then falls
+            - utilization: 0
+              score: 0
+            - utilization: 70
+              score: 10
+            - utilization: 100
+              score: 2
+```
+
+</CodeTabs>
+
+These fragments belong inside a scheduler profile, shown in full in sec 9. The `shape` scores run from 0 to 10, and the scheduler scales them to its usual 0 to 100.
+
+<Takeaway>
+Filters are hard rules, each owned by one plugin, and each produces a short reason you will see in events. Scores are soft preferences combined by weight. The `NodeResourcesFit` scoring strategy sets the overall shape of the cluster: spread by default, packed if you choose `MostAllocated`.
+</Takeaway>
+
+## Steering Pods onto Nodes: Selectors, Affinity and Taints
+
+Most of the time you do not configure the scheduler. You describe the Pod's needs in its spec, and the plugins above turn those needs into filters and scores. There are two directions of control: the **Pod** can ask for certain nodes, and a **node** can push away Pods that have not asked for it.
+
+### nodeSelector
+
+The simplest control is **`nodeSelector`**: a map of labels the node must have, all of them. Nodes carry well-known labels such as `kubernetes.io/hostname`, `kubernetes.io/arch`, `topology.kubernetes.io/zone` and `node.kubernetes.io/instance-type`, plus any you add.
+
+```yaml
+spec:
+  nodeSelector:
+    kubernetes.io/arch: arm64
+    disktype: ssd
+```
+
+Use it for a plain, hard "only these nodes" with exact matches. It cannot say "or", "not" or "if possible".
+
+### Node affinity: required and preferred
+
+**Node affinity** is the full version. A **required** rule is a filter; a **preferred** rule is a score with a weight from 1 to 100.
+
+```yaml
+spec:
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:              # terms are ORed
+          - matchExpressions:           # expressions in one term are ANDed
+              - key: topology.kubernetes.io/zone
+                operator: In
+                values: ["eu-west-1a", "eu-west-1b"]
+              - key: node.kubernetes.io/instance-type
+                operator: NotIn
+                values: ["t3.small"]
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 50
+          preference:
+            matchExpressions:
+              - key: karpenter.sh/capacity-type
+                operator: In
+                values: ["spot"]
+```
+
+Operators are `In`, `NotIn`, `Exists`, `DoesNotExist`, `Gt` and `Lt`. If a Pod has both a `nodeSelector` and required node affinity, a node must satisfy both.
+
+The long field names carry a real meaning. **IgnoredDuringExecution** says the rule is checked only when the Pod is scheduled. If you later remove the label from the node, the Pod keeps running there. No part of the scheduler moves a running Pod.
+
+### Taints and tolerations
+
+Node affinity lets a Pod choose nodes. It cannot stop *other* Pods from landing on a node you want to keep for special work, such as GPU nodes. For that the node needs a way to repel Pods. A **taint** is a mark on a node with a key, an optional value and an **effect**. A **toleration** on a Pod says "I accept that taint". Pods without a matching toleration are kept away.
+
+```bash
+kubectl taint nodes gpu-node-1 dedicated=gpu:NoSchedule
+# node/gpu-node-1 tainted
+
+kubectl taint nodes gpu-node-1 dedicated=gpu:NoSchedule-    # the trailing - removes it
+# node/gpu-node-1 untainted
+```
+
+| Effect | New Pods without a toleration | Running Pods without a toleration |
+|---|---|---|
+| **NoSchedule** | Not placed here (a filter) | Left alone |
+| **PreferNoSchedule** | Placed elsewhere if possible (a score) | Left alone |
+| **NoExecute** | Not placed here | **Evicted**, at once or after `tolerationSeconds` |
+
+```yaml
+spec:
+  tolerations:
+    - key: dedicated
+      operator: Equal          # Equal matches key and value; Exists matches the key alone
+      value: gpu
+      effect: NoSchedule
+```
+
+A toleration lets a Pod onto a tainted node; it does not send it there. To dedicate nodes to a workload you need both halves: a taint so nothing else lands there, and node affinity or a `nodeSelector` so the workload lands nowhere else.
+
+<Callout title="Rule of thumb: taints repel, affinity attracts">
+Taints are set by whoever owns the node and protect the node from Pods. Affinity is set by whoever owns the Pod and steers the Pod to nodes. Dedicated node pools almost always need both.
+</Callout>
+
+### The taints Kubernetes sets for you
+
+The cluster uses taints to describe node health, so the mechanism you use by hand also drives the failure handling from Chapter 05, sec 3.
+
+| Taint | Set when | Effect |
+|---|---|---|
+| `node-role.kubernetes.io/control-plane` | `kubeadm` (and so `kind`) sets it on control plane nodes | `NoSchedule` |
+| `node.kubernetes.io/unschedulable` | The node is cordoned with `kubectl cordon` | `NoSchedule` |
+| `node.kubernetes.io/not-ready` | The node's `Ready` condition is false | `NoSchedule` and `NoExecute` |
+| `node.kubernetes.io/unreachable` | The node stopped reporting, so `Ready` is unknown | `NoSchedule` and `NoExecute` |
+| `node.kubernetes.io/memory-pressure`, `disk-pressure`, `pid-pressure` | The kubelet reports that pressure | `NoSchedule` |
+
+The two `NoExecute` taints are how Pods leave a dead node. An admission plugin adds a toleration for `not-ready` and `unreachable` to every Pod that does not set its own, with **`tolerationSeconds: 300`**. So when a node goes silent, its Pods stay bound to it for five minutes in case it comes back, and are then evicted so their controllers can replace them elsewhere. You can shorten that for a stateless service that should fail over quickly:
+
+```yaml
+spec:
+  tolerations:
+    - key: node.kubernetes.io/unreachable
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 30
+    - key: node.kubernetes.io/not-ready
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 30
+```
+
+DaemonSet Pods (Chapter 14) get tolerations for these taints with no time limit, because a node agent should stay on its node whatever happens.
+
+<Takeaway>
+Pods choose nodes with `nodeSelector` and node affinity, required or preferred. Nodes repel Pods with taints, and Pods accept them with tolerations. `NoExecute` taints also evict running Pods, which is how Kubernetes moves work off a node that has stopped responding.
+</Takeaway>
+
+## Placing Pods Relative to Each Other
+
+Node labels answer "which kind of node". Many real rules are about other Pods instead: keep the two database replicas apart, put the cache next to the app, spread the web tier across zones. Kubernetes expresses these with **topology domains**. A **topology key** is a node label, and every node with the same value for that label is in the same domain. `kubernetes.io/hostname` makes each node its own domain; `topology.kubernetes.io/zone` groups nodes by zone.
+
+### Pod affinity and anti-affinity
+
+**Pod affinity** says "place me in a domain that already runs Pods matching this selector". **Pod anti-affinity** says "place me in a domain that does not". Both come in required and preferred forms.
+
+```yaml
+spec:
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app: postgres
+          topologyKey: kubernetes.io/hostname     # never two on one node
+    podAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                app: cache
+            topologyKey: topology.kubernetes.io/zone   # same zone as the cache, if possible
+```
+
+By default the selector matches Pods in the Pod's own namespace; `namespaces` or `namespaceSelector` widen it. Two cautions. Required anti-affinity on `hostname` caps the number of replicas at the number of nodes, and the next replica waits in Pending. And inter-pod rules are the most expensive filters in the scheduler, because each check looks at the Pods in every domain. They work well in clusters of tens or hundreds of nodes and can slow scheduling noticeably in very large ones.
+
+### Topology spread constraints
+
+Anti-affinity can say "at most one per node". It cannot say "spread evenly", which is what most services want: six replicas across three zones should be two, two and two, not three in one zone because it happened to have room. **Topology spread constraints** express exactly that.
+
+The key idea is **skew**: the difference between the number of matching Pods in one domain and in the domain with the fewest. A constraint sets the largest skew it will accept.
+
+```yaml
+spec:
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule      # hard: a filter
+      minDomains: 3
+      labelSelector:
+        matchLabels:
+          app: web
+      matchLabelKeys:
+        - pod-template-hash                 # count only Pods of the same rollout
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway     # soft: a score
+      labelSelector:
+        matchLabels:
+          app: web
+```
+
+| Field | Meaning |
+|---|---|
+| `maxSkew` | How uneven the domains may become. `1` means as even as possible |
+| `topologyKey` | The node label that defines the domains |
+| `whenUnsatisfiable` | `DoNotSchedule` makes the constraint a filter, so the Pod waits rather than break it; `ScheduleAnyway` makes it a score, so the scheduler only prefers to keep it |
+| `labelSelector` | Which Pods count. Usually the workload's own label |
+| `minDomains` | With `DoNotSchedule` only: the number of domains you expect. If fewer eligible domains exist, the minimum count is treated as zero, so Pods cannot all crowd into the domains that happen to exist |
+| `matchLabelKeys` | Label keys whose values are copied from the incoming Pod into the selector. With `pod-template-hash`, a Deployment's new version is spread on its own, not skewed by the old version's Pods |
+
+<Diagram caption="A zone constraint with maxSkew 1 leaves exactly one zone legal">
+	<TopologySpread />
+</Diagram>
+
+Even without any constraint, the scheduler applies a soft default spread across nodes and zones for Pods that belong to a Service, ReplicaSet, StatefulSet or similar owner. That is why replicas tend to spread on their own. The default is only a score; when spreading matters, write the constraint.
+
+<Callout title="The trap: minDomains and a missing zone" kind="warn">
+Without <code>minDomains</code>, the scheduler only knows about zones where it can see nodes. If a node pool exists only in two of your three zones, a zone spread constraint happily balances across two, and you discover the missing zone during an outage. Setting <code>minDomains: 3</code> makes the scheduler refuse to over-fill the zones it can see, which leaves Pods Pending and gives a node autoscaler the signal to add nodes in the missing zone.
+</Callout>
+
+### How the controls combine
+
+Every control becomes a filter, a score or both, and they combine in one simple way: **a node must pass every filter, and among the nodes that do, the weighted scores decide.**
+
+| Control | Required form (filter) | Preferred form (score) |
+|---|---|---|
+| Node labels | `nodeSelector`, required node affinity | Preferred node affinity |
+| Node taints | `NoSchedule`, `NoExecute` | `PreferNoSchedule` |
+| Other Pods | Required pod affinity and anti-affinity | Preferred pod affinity and anti-affinity |
+| Spreading | `DoNotSchedule` | `ScheduleAnyway` |
+| Resources | `NodeResourcesFit` | Scoring strategy, balanced allocation |
+
+Because required rules are ANDed, it is easy to write a set that no node can satisfy: a zone affinity for `eu-west-1a`, a spread constraint asking for three zones, and a volume that lives in `eu-west-1b`. The scheduler will not warn you when you apply it. It will tell you, per node, which rule failed, which is the subject of sec 8.
+
+<Takeaway>
+Topology keys group nodes into domains. Pod affinity and anti-affinity place Pods near or away from other Pods; topology spread constraints keep counts even across domains. Every rule is either a filter or a score, and a node must pass all filters before any score counts.
+</Takeaway>
+
+## Priority and Preemption
+
+So far a Pod that fits nowhere simply waits. That is the right answer for most work, but not for all of it. If a batch job has filled the cluster, the Pod that serves your checkout should not wait behind it. **Priority** says which Pods matter more, and **preemption** lets the scheduler remove less important Pods to make room for more important ones.
+
+### PriorityClass
+
+A **PriorityClass** is a cluster-scoped object that maps a name to an integer. Higher numbers mean more important. Pods refer to it by name, and admission copies the number into the Pod's `spec.priority`.
+
+```yaml
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: business-critical
+value: 100000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority     # the default
+description: "Customer-facing services. May preempt batch work."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: batch-low
+value: 100
+preemptionPolicy: Never                    # wait in the queue; never evict anyone
+description: "Batch jobs that can wait for capacity."
+```
+
+```yaml
+spec:
+  priorityClassName: business-critical
+```
+
+Priority has two effects. In the scheduling queue, higher-priority Pods are tried first. When no node fits, a higher-priority Pod may preempt lower-priority ones. A Pod with no class gets the value of the class marked `globalDefault: true`, or zero if there is none.
+
+Two classes exist in every cluster: **`system-cluster-critical`** and **`system-node-critical`**, with values above the range allowed for user-defined classes. They are for components the cluster cannot work without: CoreDNS typically uses the first, and per-node agents such as kube-proxy and the CNI agent the second, which is the higher of the two. Do not use them for your own applications. If everything is critical, priority stops meaning anything.
+
+`preemptionPolicy: Never` gives a Pod queue priority without the power to evict. It is the right setting for important batch work that should go first when capacity frees up, but should not kill anyone to get it.
+
+### How preemption chooses
+
+Preemption runs in the PostFilter step, only after every node has failed the filters.
+
+<Diagram caption="Preemption chooses the node whose victims cost the least">
+	<Preemption />
+</Diagram>
+
+<Steps>
+
+1. **Check that preemption can help.** If a node failed for a reason that removing Pods cannot fix, such as a taint, a node affinity rule or a `nodeSelector`, it is skipped. The event says `Preemption is not helpful for scheduling` for those nodes.
+2. **Find victims on each candidate node.** The scheduler pretends to remove every Pod with lower priority than the incoming Pod, checks that the Pod would then fit, and adds Pods back, most important first, as long as it still fits. What is left is the smallest set of low-priority victims for that node.
+3. **Respect PodDisruptionBudgets where it can.** It prefers victims whose removal does not break a **PodDisruptionBudget** (Chapter 28). If the only way to make room breaks a budget, it does so anyway. Budgets are honoured on a best-effort basis, not guaranteed.
+4. **Pick a node.** Among the candidates, it prefers in order: the fewest budget violations, then the lowest priority among the victims, then the smallest total victim priority, then the fewest victims, and further tie-breakers after that.
+5. **Nominate and evict.** The scheduler writes the chosen node into the incoming Pod's `status.nominatedNodeName` and deletes the victims. Each victim gets its normal graceful termination period.
+6. **Schedule again.** The preempting Pod goes back to the queue. When the victims have gone, a later cycle places it, normally on the nominated node. If another node frees up first, it may go there instead.
+
+</Steps>
+
+Preemption does not bind the Pod at once, does not skip graceful shutdown, and never removes Pods of equal or higher priority. It does cross namespaces, which is why who may use which PriorityClass is a policy question, often answered with a ResourceQuota scoped to priority classes.
+
+<Callout title="Rule of thumb: few classes, wide gaps">
+Most clusters need three or four classes: platform components, customer-facing services, internal services, and batch work with <code>preemptionPolicy: Never</code> or a low value. Leave wide gaps between values so you can add a class later without renumbering. Set a <code>globalDefault</code> so Pods without a class land somewhere sensible.
+</Callout>
+
+<Takeaway>
+PriorityClasses order the scheduling queue and allow important Pods to evict less important ones when nothing fits. Preemption picks the node whose victims cost least, honours PodDisruptionBudgets only on a best-effort basis, nominates a node, and lets the victims terminate gracefully before the Pod is placed.
+</Takeaway>
+
+## Debugging an Unschedulable Pod
+
+When a Pod is stuck with no node, the scheduler has already written down why. The work is reading it.
+
+### Read the event
+
+Start with `kubectl describe pod`. The events at the bottom include the scheduler's verdict:
+
+```text
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  14s   default-scheduler  0/3 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 2 Insufficient cpu. preemption: 0/3 nodes are available: 1 Preemption is not helpful for scheduling, 2 No preemption victims found for incoming pod.
+```
+
+The message has a fixed grammar, and once you can parse it, most problems take seconds:
+
+| Part | Meaning |
+|---|---|
+| `0/3 nodes are available` | Of 3 nodes considered, none passed every filter |
+| `1 node(s) had untolerated taint {...}` | One node was rejected by `TaintToleration`. The taint's key and value are in the braces; here it is the control plane |
+| `2 Insufficient cpu` | Two nodes were rejected by `NodeResourcesFit`: the CPU requests do not fit in what is left |
+| `preemption: ...` | What PostFilter found. `not helpful` means removing Pods could not fix that node; `No preemption victims found` means there are no lower-priority Pods whose removal would make room |
+
+Each node is counted under the **first** filter that rejected it, so the counts add up to the number of nodes. A node that fails two rules only shows one of them. Fix the reason you see and you may uncover the next.
+
+The same text is stored on the Pod as its `PodScheduled` condition, which is handy in scripts:
+
+```bash
+kubectl get pod web-1 -o jsonpath='{.status.conditions[?(@.type=="PodScheduled")].message}'
+```
+
+### Find all of them
+
+```bash
+# Every Pod not yet running, in every namespace
+kubectl get pods -A --field-selector=status.phase=Pending
+
+# Every scheduling failure, newest last
+kubectl get events -A --field-selector reason=FailedScheduling --sort-by=.lastTimestamp
+```
+
+Events expire, by default after an hour, so for an old Pending Pod the condition is more reliable than the event list.
+
+### Compare requests with allocatable
+
+For `Insufficient` messages, look at the node the way the scheduler does:
+
+```bash
+kubectl describe node node-2
+```
+
+The parts that matter are `Allocatable` and `Allocated resources`. Trimmed:
+
+```text
+Allocatable:
+  cpu:                3920m
+  memory:             15147100Ki
+  pods:               110
+...
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests      Limits
+  --------           --------      ------
+  cpu                3650m (93%)   6 (153%)
+  memory             9604Mi (64%)  12Gi (83%)
+```
+
+This node has 270 millicores of CPU left to promise, so a Pod requesting `500m` does not fit, however idle the node is in reality. Limits over 100% are allowed and do not affect scheduling. To see the real usage next to this, run `kubectl top node` (it needs metrics-server).
+
+### A checklist by message
+
+| Message fragment | Likely cause | First thing to check |
+|---|---|---|
+| `Insufficient cpu` / `memory` | Requests too large, or the cluster is full | `kubectl describe node`, the Pod's requests, whether an autoscaler is running |
+| `Too many pods` | The node's Pod limit is reached | Allocatable `pods`; on EKS, the per-instance limit from the VPC CNI (Chapter 33) |
+| `untolerated taint` | A dedicated or unhealthy node | `kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints[*].key` |
+| `didn't match Pod's node affinity/selector` | Labels do not match, often a typo or a missing label | `kubectl get nodes --show-labels` |
+| `didn't match pod anti-affinity rules` | More replicas than allowed domains | Replica count against node or zone count |
+| `didn't match pod topology spread constraints` | A domain is full or missing | `kubectl get nodes -L topology.kubernetes.io/zone` |
+| `volume node affinity conflict` | The volume is in another zone | The PV's `nodeAffinity`; the StorageClass binding mode |
+| `unbound immediate PersistentVolumeClaims` | The PVC itself is not bound | `kubectl describe pvc` |
+| No event at all | No scheduler is serving the Pod, or it is gated | `spec.schedulerName` and `spec.schedulingGates` (sec 9) |
+
+<Callout title="Where this matters for you">
+When nothing in the event explains the problem, read the scheduler's own log. On a self-managed or kind cluster it is a static Pod: <code>kubectl -n kube-system logs kube-scheduler-&lt;control-plane-node&gt;</code>. On managed services such as EKS you enable the scheduler log stream in the control plane logging settings (Chapter 43).
+</Callout>
+
+<Takeaway>
+An unschedulable Pod carries its explanation in the `FailedScheduling` event and the `PodScheduled` condition: one reason per node, counted by the first filter that failed, plus what preemption found. Compare requests with allocatable on the node, not with real usage, and remember that fixing one reason may reveal the next.
+</Takeaway>
+
+## Beyond the Default Scheduler
+
+The default scheduler suits most clusters as it is. When it does not, you can change its configuration, run a second scheduler beside it, hold Pods back from it, or add components that work around it.
+
+### Profiles and KubeSchedulerConfiguration
+
+The scheduler reads a **`KubeSchedulerConfiguration`** file passed with its `--config` flag. Inside it, a **profile** is a named set of plugins with their weights and arguments. One scheduler process can serve several profiles, and each Pod chooses one by name.
+
+```yaml
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+profiles:
+  - schedulerName: default-scheduler        # the normal behaviour, unchanged
+  - schedulerName: bin-packing
+    plugins:
+      score:
+        disabled:
+          - name: NodeResourcesBalancedAllocation
+        enabled:
+          - name: NodeResourcesFit
+            weight: 5                       # make packing dominate the score
+    pluginConfig:
+      - name: NodeResourcesFit
+        args:
+          scoringStrategy:
+            type: MostAllocated
+            resources:
+              - name: cpu
+                weight: 1
+              - name: memory
+                weight: 1
+```
+
+Each extension point has `enabled` and `disabled` lists; anything you do not mention keeps its default. A Pod opts into the second profile with `spec.schedulerName: bin-packing`. Profiles share one queue, so they must all use the same queue-sort plugin, and one process means the profiles never double-book a node.
+
+On managed control planes, including EKS, you usually cannot change the default scheduler's configuration. There, the way to get a custom profile is to run your own scheduler.
+
+### Multiple schedulers and spec.schedulerName
+
+You can deploy a second scheduler as an ordinary Deployment, either `kube-scheduler` itself with a different configuration, or a different program altogether, such as a batch scheduler that places groups of Pods together. Each Pod names its scheduler in **`spec.schedulerName`**, which defaults to `default-scheduler`, and every scheduler ignores Pods that are not addressed to it.
+
+Two schedulers sharing the same nodes can double-book them, because neither sees the other's reservations until the Pods are bound. The kubelet then rejects whichever Pod does not fit. Prefer profiles in one process when you can.
+
+<Callout title="The trap: a typo in schedulerName" kind="warn">
+If <code>spec.schedulerName</code> names a scheduler that does not exist, no component claims the Pod, and it stays Pending forever with <strong>no events at all</strong>. The missing <code>FailedScheduling</code> event is itself the clue.
+</Callout>
+
+### Scheduling gates
+
+Sometimes a Pod should exist but must not be scheduled yet: a quota system has not approved it, or a job queue wants to start a whole group at once. A **scheduling gate** says so directly:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gated
+spec:
+  schedulingGates:
+    - name: example.com/quota-approved
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.10
+```
+
+```bash
+kubectl get pod gated
+# NAME    READY   STATUS            RESTARTS   AGE
+# gated   0/1     SchedulingGated   0          5s
+
+kubectl patch pod gated --type=json -p '[{"op":"remove","path":"/spec/schedulingGates"}]'
+```
+
+Gates are checked at PreEnqueue, so a gated Pod never enters the queue, never produces failure events and never triggers an autoscaler. Gates can be removed after creation but not added. Whatever set the gate is responsible for removing it; projects such as Kueue use this to admit batch work only when there is quota for it.
+
+### Node autoscalers: the scheduler never creates nodes
+
+The scheduler only chooses among nodes that exist. When nothing fits and preemption does not help, the Pod waits with `PodScheduled` set to `False` and the reason `Unschedulable`. That state is the signal the node autoscalers watch for, the hand-off from Pod scaling to machine scaling that Chapter 05, sec 6 described.
+
+- **Cluster Autoscaler** simulates the scheduler's filters against each node group's template, and grows a group whose new node would let Pending Pods fit. Chapter 25 covers it.
+- **Karpenter** reads the Pending Pods' requests and constraints and launches instances chosen to fit them, without fixed node groups. Chapter 37 covers it.
+
+Both depend on everything in this chapter. A constraint no new node could satisfy leaves Pods Pending however much capacity you allow, and honest requests are what let them choose the right size of machine.
+
+### The descheduler
+
+The scheduler decides once. Afterwards new nodes join empty, labels change and spreads drift, and nothing in Kubernetes itself moves running Pods to fix it. The **descheduler**, a separate project from Kubernetes SIGs, runs policies such as "evict Pods that violate their topology spread" or "evict from over-used nodes so they land on under-used ones". It only evicts, through the eviction API so PodDisruptionBudgets apply, and lets the controllers recreate the Pods and the scheduler place them again.
+
+<Takeaway>
+Profiles change the default scheduler's plugins and weights; `spec.schedulerName` picks a profile or a different scheduler; scheduling gates hold Pods out of the queue until something removes them. The scheduler never creates nodes and never moves running Pods: node autoscalers react to its Pending Pods, and the descheduler evicts Pods so it can place them again.
+</Takeaway>
+
+## Hands-On: Scheduling in a kind Cluster
+
+Now make the scheduler show its work. You need Docker, `kind` and `kubectl`. Save this as `sched.yaml`:
+
+```yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: sched
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+  - role: worker
+```
+
+```bash
+kind create cluster --config sched.yaml
+kubectl get nodes -o name
+# node/sched-control-plane
+# node/sched-worker
+# node/sched-worker2
+# node/sched-worker3
+
+kubectl get nodes -o custom-columns=NAME:.metadata.name,CPU:.status.allocatable.cpu,TAINTS:.spec.taints[*].key
+```
+
+The control plane carries the `node-role.kubernetes.io/control-plane` taint; the workers have none. Every node reports the same allocatable CPU, because kind nodes are containers on one machine and each kubelet reports that whole machine. The four nodes promise the same CPU four times over, which is fine for learning.
+
+### 1. A Pod that fits and one that does not
+
+```yaml
+# fit.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: small
+spec:
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.10
+      resources:
+        requests:
+          cpu: 100m
+          memory: 64Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: huge
+spec:
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.10
+      resources:
+        requests:
+          cpu: "1000"
+          memory: 64Mi
+```
+
+```bash
+kubectl apply -f fit.yaml
+kubectl get pods -o wide
+```
+
+`small` is `Running` on one of the workers. `huge` is `Pending` with `NODE <none>`, because no machine you own has a thousand cores. Read why:
+
+```bash
+kubectl describe pod huge | tail -3
+# Warning  FailedScheduling  ...  default-scheduler  0/4 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 3 Insufficient cpu. preemption: 0/4 nodes are available: 1 Preemption is not helpful for scheduling, 3 No preemption victims found for incoming pod.
+
+kubectl delete pod huge
+```
+
+The control plane failed `TaintToleration`, the three workers failed `NodeResourcesFit`, and no preemption could free a thousand cores.
+
+### 2. Be the scheduler yourself
+
+A Pod addressed to a scheduler that does not exist is ignored by everyone. That makes it a clean way to do the scheduler's job by hand.
+
+```yaml
+# manual.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: manual
+spec:
+  schedulerName: nobody
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.10
+```
+
+```bash
+kubectl apply -f manual.yaml
+kubectl describe pod manual | tail -2
+# Events:            <none>      <- no scheduler claims it, so no event
+
+kubectl proxy --port=8001 &
+curl -s -X POST http://127.0.0.1:8001/api/v1/namespaces/default/pods/manual/binding \
+  -H 'Content-Type: application/json' \
+  -d '{"apiVersion":"v1","kind":"Binding","metadata":{"name":"manual"},"target":{"apiVersion":"v1","kind":"Node","name":"sched-worker3"}}'
+
+kubectl get pod manual -o wide
+# manual is now Running on sched-worker3
+```
+
+The response to the POST is a `Status` object reporting success. Send the same request again and the API server refuses with a `409 Conflict`, because the Pod is already assigned. That is the whole of a scheduler's output. Stop the proxy (`kill %1`) and delete both Pods with `kubectl delete pod manual small`.
+
+### 3. Taint a node
+
+```bash
+kubectl taint nodes sched-worker3 dedicated=batch:NoSchedule
+kubectl create deployment filler --image=registry.k8s.io/pause:3.10 --replicas=6
+kubectl get pods -l app=filler -o custom-columns=NODE:.spec.nodeName --no-headers | sort | uniq -c
+#   3 sched-worker
+#   3 sched-worker2      <- your split may differ, but sched-worker3 never appears
+```
+
+Nothing landed on `sched-worker3`. Now a Pod that both tolerates the taint and asks for that node:
+
+```yaml
+# batch.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: batch
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: sched-worker3
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: batch
+      effect: NoSchedule
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.10
+```
+
+```bash
+kubectl apply -f batch.yaml
+kubectl get pod batch -o wide        # Running on sched-worker3
+```
+
+Now see `NoExecute`. Tainting `sched-worker2` evicts the `filler` Pods running there, and the ReplicaSet replaces them on the only node they are still allowed on:
+
+```bash
+kubectl taint nodes sched-worker2 maintenance=now:NoExecute
+kubectl get pods -l app=filler -o custom-columns=NODE:.spec.nodeName --no-headers | sort | uniq -c
+#   6 sched-worker
+
+kubectl taint nodes sched-worker2 maintenance=now:NoExecute-
+kubectl taint nodes sched-worker3 dedicated=batch:NoSchedule-
+kubectl delete deployment filler
+kubectl delete pod batch
+```
+
+### 4. Zones and topology spread
+
+Give the workers zones: two nodes in `zone-a`, one in `zone-b`.
+
+```bash
+kubectl label node sched-worker  topology.kubernetes.io/zone=zone-a
+kubectl label node sched-worker2 topology.kubernetes.io/zone=zone-a
+kubectl label node sched-worker3 topology.kubernetes.io/zone=zone-b
+kubectl get nodes -L topology.kubernetes.io/zone
+```
+
+```yaml
+# web.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 6
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: web
+      containers:
+        - name: app
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 50m
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl get pods -l app=web -o custom-columns=NODE:.spec.nodeName --no-headers | sort | uniq -c
+```
+
+`sched-worker3` holds 3 Pods on its own, and the two `zone-a` nodes share the other 3 between them. The constraint balances **zones**, not nodes: one node in `zone-b` carries as much as two in `zone-a`.
+
+Now block `zone-b` and grow the Deployment:
+
+```bash
+kubectl cordon sched-worker3
+kubectl scale deployment web --replicas=8
+kubectl get pods -l app=web
+```
+
+The seventh Pod goes to `zone-a` (4 against 3 is a skew of 1). The eighth would make it 5 against 3, so it waits:
+
+```text
+0/4 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 1 node(s) were unschedulable, 2 node(s) didn't match pod topology spread constraints. ...
+```
+
+`DoNotSchedule` would rather wait than break the spread. Uncordon the node and the Pending Pod lands in `zone-b` within seconds, because the node change moves it out of the unschedulable set:
+
+```bash
+kubectl uncordon sched-worker3
+kubectl get pods -l app=web -o wide
+kubectl delete deployment web
+```
+
+### 5. Preemption
+
+Fill every worker with low-priority Pods, then create one high-priority Pod. First work out a request of 60% of a node's CPU (kind reports a whole number of CPUs):
+
+```bash
+CPU=$(kubectl get node sched-worker -o jsonpath='{.status.allocatable.cpu}')
+REQ="$(( CPU * 600 ))m"
+echo "$REQ"
+```
+
+```bash
+cat <<EOF | kubectl apply -f -
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: low
+value: 100
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: high
+value: 100000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: low
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: low
+  template:
+    metadata:
+      labels:
+        app: low
+    spec:
+      priorityClassName: low
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: low
+      containers:
+        - name: app
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: $REQ
+EOF
+```
+
+Each worker now has one `low` Pod holding 60% of its CPU. Another 60% fits nowhere. In a second terminal, watch: `kubectl get pods -o wide -w`. Then:
+
+```bash
+cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: important
+spec:
+  priorityClassName: high
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.10
+      resources:
+        requests:
+          cpu: $REQ
+EOF
+```
+
+In the watch you see `important` appear as `Pending`, one `low` Pod go to `Terminating`, then `important` start on the node that Pod left. If you are quick, `kubectl get pod important -o jsonpath='{.status.nominatedNodeName}'` shows the nominated node before the bind. Afterwards:
+
+```bash
+kubectl get events --field-selector reason=Preempted
+kubectl get pods -l app=low
+```
+
+The ReplicaSet has replaced the evicted `low` Pod, and the replacement is `Pending`. Read its event: it cannot fit, and preemption finds no victims, because the only Pod in its way has a higher priority than its own. Preemption only ever flows downhill.
+
+Clean up the whole cluster:
+
+```bash
+kind delete cluster --name sched
+```
+
+<Takeaway>
+On a laptop you can watch every part of this chapter: a fit and a non-fit, a Binding written by hand, taints that repel and evict, a spread that would rather wait than skew, and a high-priority Pod evicting a low one. The scheduler always writes down its reasons; the skill is reading them.
+</Takeaway>
+
+## The Control Loop, End to End
+
+This chapter closes Part II. Chapter 06 began with an idea: store what you want, and run loops that keep making it true. Chapter 07 gave that idea one front door, the API server, which checks every write and streams every change to anyone watching. Chapter 08 put a consistent memory behind it in etcd, so that there is one goal and one order of writes. Chapter 09 showed the loops themselves, controllers built from informers and work queues that turn a Deployment into ReplicaSets and Pods. And this chapter followed the last decision before a Pod can run: a loop that reads Pods without a node and writes one field. None of these components calls another. Each one watches the API, compares and writes, and the cluster's behaviour is what emerges from all of them running at once. Part III starts where the scheduler stops, on the node, with the kubelet turning a bound Pod into running containers.
+
+<Takeaway>
+The scheduler is the control loop that solves Chapter 05's placement problem. It turns each unbound Pod into a Binding by filtering out nodes that break a hard rule, scoring the rest by weighted preferences, and writing the winner through the API, one decision at a time. Everything it knows comes from declared data: requests against allocatable, labels and taints, affinity and spread, and priority. Set those honestly and its choices become predictable; when a Pod waits, the scheduler has already written down why.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Whether a Pod has been scheduled at all | `kubectl get pod <name> -o wide` (a `NODE` of `<none>` means not yet) |
+| Why a Pod has no node | `kubectl describe pod <name>` (the `FailedScheduling` event) |
+| The same reason, for scripts | `kubectl get pod <name> -o jsonpath='{.status.conditions[?(@.type=="PodScheduled")].message}'` |
+| Every scheduling failure in the cluster | `kubectl get events -A --field-selector reason=FailedScheduling --sort-by=.lastTimestamp` |
+| Every Pending Pod | `kubectl get pods -A --field-selector=status.phase=Pending` |
+| What a node has promised against what it offers | `kubectl describe node <name>` (`Allocatable` and `Allocated resources`) |
+| Real usage, to compare with requests | `kubectl top node` and `kubectl top pod` (needs metrics-server) |
+| Every node's taints | `kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints[*].key` |
+| Every node's zone | `kubectl get nodes -L topology.kubernetes.io/zone` |
+| How a Deployment's Pods are spread | `kubectl get pods -l app=<label> -o custom-columns=NODE:.spec.nodeName --no-headers \| sort \| uniq -c` |
+| Which scheduler a Pod is waiting for, and whether it is gated | `kubectl get pod <name> -o jsonpath='{.spec.schedulerName} {.spec.schedulingGates}'` |
+| A Pod's priority and nominated node | `kubectl get pod <name> -o jsonpath='{.spec.priority} {.status.nominatedNodeName}'` |
+| The priority classes in the cluster | `kubectl get priorityclass` |
+| Recent preemptions | `kubectl get events -A --field-selector reason=Preempted` |
+| Which budgets could block evictions | `kubectl get pdb -A` |
+| The scheduler's own log | `kubectl -n kube-system logs kube-scheduler-<control-plane-node>` |
+
+### Check yourself
+
+1. A Pod shows `STATUS Pending`. What single field tells you whether to investigate the scheduler or the kubelet, and why does the scheduler use a Binding subresource rather than an ordinary update to set it?
+2. A node has 4 CPUs of allocatable capacity, its Pods request 3.6 CPUs in total, and `kubectl top node` shows it 20% busy. Will a Pod requesting `500m` be placed there? Explain, and say what you would change.
+3. Read this message and say what you would do about each part: `0/5 nodes are available: 2 node(s) didn't match Pod's node affinity/selector, 3 Insufficient memory. preemption: 0/5 nodes are available: 2 Preemption is not helpful for scheduling, 3 No preemption victims found for incoming pod.`
+4. You want GPU nodes used only by GPU workloads, and GPU workloads to run only on GPU nodes. Which two mechanisms do you need, and what goes wrong if you use only one of them?
+5. Six replicas with a zone spread of `maxSkew: 1` and `DoNotSchedule` run across three zones. One zone's nodes all fail. What happens to the replacement Pods, and how would `minDomains` and `ScheduleAnyway` each change that?
+6. A high-priority Pod preempts a low-priority one. List what happens, in order, from the failed filter to the Pod running, and explain why the evicted Pod's replacement cannot preempt it back.

@@ -1,0 +1,96 @@
+<svg viewBox="0 0 720 438" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The scheduling queue holds Pods in activeQ, backoffQ and an unschedulable set. The scheduler pops one Pod from activeQ and runs the scheduling cycle, one Pod at a time: PreFilter, Filter, PreScore, Score, NormalizeScore, Reserve and Permit. If Filter finds no node, PostFilter tries preemption and the Pod is requeued. After Permit, the binding cycle runs concurrently for many Pods: PreBind, Bind and PostBind. Any failure after Reserve calls Unreserve and sends the Pod back to the queue">
+	<defs>
+		<linearGradient id="ch10-fw" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch10-fw-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+		<marker id="ch10-fw-arrow-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-warn)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE POD THROUGH THE SCHEDULING FRAMEWORK</text>
+
+	<!-- Queue -->
+	<text x="20" y="60" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink)">scheduling queue</text>
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="190" y="40" width="110" height="32" rx="8" stroke="var(--dg-accent)" stroke-width="1.4" />
+		<rect x="320" y="40" width="110" height="32" rx="8" />
+		<rect x="450" y="40" width="130" height="32" rx="8" />
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle">
+		<text x="245" y="60" fill="var(--dg-accent)" font-weight="700">activeQ</text>
+		<text x="375" y="60" fill="var(--dg-ink)">backoffQ</text>
+		<text x="515" y="60" fill="var(--dg-ink)">unschedulable</text>
+	</g>
+	<line x1="318" y1="56" x2="303" y2="56" stroke="var(--dg-accent)" stroke-width="1.3" marker-end="url(#ch10-fw-arrow)" />
+	<line x1="448" y1="56" x2="433" y2="56" stroke="var(--dg-accent)" stroke-width="1.3" marker-end="url(#ch10-fw-arrow)" />
+	<text x="592" y="60" class="mono" font-size="10.5" fill="var(--dg-ink-2)">retry later</text>
+
+	<!-- Pop to PreFilter -->
+	<path d="M245 74 V88 H78 V132" fill="none" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch10-fw-arrow)" />
+	<text x="255" y="86" class="mono" font-size="10.5" fill="var(--dg-ink-2)">pop the highest-priority Pod</text>
+
+	<!-- Scheduling cycle -->
+	<rect x="20" y="100" width="680" height="150" rx="10" fill="none" stroke="var(--dg-line)" stroke-dasharray="5 4" />
+	<text x="684" y="120" text-anchor="end" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-accent)">SCHEDULING CYCLE · serial, one Pod at a time</text>
+
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="40" y="136" width="76" height="36" rx="8" />
+		<rect x="212" y="136" width="70" height="36" rx="8" />
+		<rect x="374" y="136" width="108" height="36" rx="8" />
+		<rect x="502" y="136" width="64" height="36" rx="8" />
+		<rect x="586" y="136" width="56" height="36" rx="8" />
+	</g>
+	<rect x="136" y="136" width="56" height="36" rx="8" fill="url(#ch10-fw)" />
+	<rect x="302" y="136" width="52" height="36" rx="8" fill="url(#ch10-fw)" />
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="78" y="158">PreFilter</text>
+		<text x="247" y="158">PreScore</text>
+		<text x="428" y="158">NormalizeScore</text>
+		<text x="534" y="158">Reserve</text>
+		<text x="614" y="158">Permit</text>
+	</g>
+	<g class="mono" font-size="10.5" font-weight="700" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="164" y="158">Filter</text>
+		<text x="328" y="158">Score</text>
+	</g>
+	<g stroke="var(--dg-accent)" stroke-width="1.3" marker-end="url(#ch10-fw-arrow)">
+		<line x1="118" y1="154" x2="133" y2="154" />
+		<line x1="194" y1="154" x2="209" y2="154" />
+		<line x1="284" y1="154" x2="299" y2="154" />
+		<line x1="356" y1="154" x2="371" y2="154" />
+		<line x1="484" y1="154" x2="499" y2="154" />
+		<line x1="568" y1="154" x2="583" y2="154" />
+	</g>
+
+	<!-- PostFilter branch -->
+	<line x1="164" y1="174" x2="164" y2="198" stroke="var(--dg-warn)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#ch10-fw-arrow-warn)" />
+	<rect x="122" y="200" width="84" height="32" rx="8" fill="none" stroke="var(--dg-warn)" stroke-dasharray="4 3" />
+	<text x="164" y="220" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-warn)">PostFilter</text>
+	<text x="218" y="220" class="mono" font-size="10.5" fill="var(--dg-warn)">no node fits: try preemption, then requeue</text>
+
+	<!-- Permit to binding cycle -->
+	<path d="M614 174 V262 H455 V302" fill="none" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch10-fw-arrow)" />
+
+	<!-- Binding cycle -->
+	<rect x="20" y="272" width="680" height="90" rx="10" fill="none" stroke="var(--dg-line)" stroke-dasharray="5 4" />
+	<text x="36" y="294" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-accent)">BINDING CYCLE · concurrent, many Pods at once</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="36" y="322">PreBind: e.g. bind volumes</text>
+		<text x="36" y="342">Bind: POST the Binding</text>
+	</g>
+	<rect x="420" y="304" width="70" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="510" y="304" width="52" height="36" rx="8" fill="url(#ch10-fw)" />
+	<rect x="582" y="304" width="76" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g class="mono" font-size="10.5" text-anchor="middle">
+		<text x="455" y="326" fill="var(--dg-ink)">PreBind</text>
+		<text x="536" y="326" fill="var(--dg-on-accent)" font-weight="700">Bind</text>
+		<text x="620" y="326" fill="var(--dg-ink)">PostBind</text>
+	</g>
+	<g stroke="var(--dg-accent)" stroke-width="1.3" marker-end="url(#ch10-fw-arrow)">
+		<line x1="492" y1="322" x2="507" y2="322" />
+		<line x1="564" y1="322" x2="579" y2="322" />
+	</g>
+
+	<text x="20" y="384" class="mono" font-size="10.5" fill="var(--dg-warn)">any failure after Reserve: Unreserve, then the Pod goes back to the queue</text>
+
+	<rect x="20" y="396" width="680" height="34" rx="9" fill="url(#ch10-fw)" />
+	<text x="360" y="418" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">Decide one Pod at a time; write the results in parallel.</text>
+</svg>

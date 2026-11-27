@@ -1,0 +1,59 @@
+<svg viewBox="0 0 720 356" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Five nodes go through the filters. node-1 fails TaintToleration, node-2 fails NodeResourcesFit because it lacks CPU, and node-4 fails NodeAffinity. node-3 and node-5 pass. Only those two are scored: node-3 gets 212 and node-5 gets 268, so node-5 is chosen">
+	<defs>
+		<linearGradient id="ch10-fs" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">FILTER, THEN SCORE</text>
+
+	<g class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">
+		<text x="20" y="48">node</text>
+		<text x="146" y="48">Filter: can the Pod run here?</text>
+		<text x="440" y="48">Score: weighted sum</text>
+	</g>
+	<line x1="20" y1="56" x2="700" y2="56" stroke="var(--dg-line)" />
+
+	<!-- Node chips -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="66" width="106" height="40" rx="8" opacity="0.55" />
+		<rect x="20" y="114" width="106" height="40" rx="8" opacity="0.55" />
+		<rect x="20" y="162" width="106" height="40" rx="8" />
+		<rect x="20" y="210" width="106" height="40" rx="8" opacity="0.55" />
+	</g>
+	<rect x="20" y="258" width="106" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.6" />
+	<g font-size="12.5" font-weight="700" text-anchor="middle">
+		<text x="73" y="91" fill="var(--dg-ink-2)">node-1</text>
+		<text x="73" y="139" fill="var(--dg-ink-2)">node-2</text>
+		<text x="73" y="187" fill="var(--dg-ink)">node-3</text>
+		<text x="73" y="235" fill="var(--dg-ink-2)">node-4</text>
+		<text x="73" y="283" fill="var(--dg-ink)">node-5</text>
+	</g>
+
+	<!-- Filter results -->
+	<g class="mono" font-size="10.5">
+		<text x="146" y="90" fill="var(--dg-warn)" font-weight="700">fail</text>
+		<text x="186" y="90" fill="var(--dg-ink-2)">TaintToleration: untolerated taint</text>
+		<text x="146" y="138" fill="var(--dg-warn)" font-weight="700">fail</text>
+		<text x="186" y="138" fill="var(--dg-ink-2)">NodeResourcesFit: Insufficient cpu</text>
+		<text x="146" y="186" fill="var(--dg-ok)" font-weight="700">pass</text>
+		<text x="186" y="186" fill="var(--dg-ink-2)">every filter</text>
+		<text x="146" y="234" fill="var(--dg-warn)" font-weight="700">fail</text>
+		<text x="186" y="234" fill="var(--dg-ink-2)">NodeAffinity: wrong zone</text>
+		<text x="146" y="282" fill="var(--dg-ok)" font-weight="700">pass</text>
+		<text x="186" y="282" fill="var(--dg-ink-2)">every filter</text>
+	</g>
+
+	<!-- Scores -->
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="440" y="90">not scored</text>
+		<text x="440" y="138">not scored</text>
+		<text x="440" y="234">not scored</text>
+	</g>
+	<rect x="440" y="168" width="184" height="28" rx="7" fill="var(--dg-info)" opacity="0.85" />
+	<text x="452" y="187" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-on-accent)">212</text>
+	<rect x="440" y="264" width="232" height="28" rx="7" fill="url(#ch10-fs)" />
+	<text x="452" y="283" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-on-accent)">268</text>
+	<text x="660" y="283" text-anchor="end" font-size="12" font-weight="700" fill="var(--dg-on-accent)">chosen</text>
+
+	<rect x="20" y="314" width="680" height="34" rx="9" fill="url(#ch10-fs)" />
+	<text x="360" y="336" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">Filters remove nodes. Scores rank the nodes that are left.</text>
+</svg>

@@ -1,0 +1,51 @@
+<svg viewBox="0 0 720 396" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A Pod called report with priority 1000 needs 2 CPU, and both 4-CPU nodes are full. On node-1, making room means evicting api-1, priority 500, which would break the api PodDisruptionBudget. On node-2, making room means evicting two batch jobs with priority 0 and no budget. The scheduler picks node-2 because it breaks no budget and its victims have the lowest priority, even though it evicts two Pods instead of one">
+	<defs>
+		<linearGradient id="ch10-pe" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">PREEMPTION PICKS THE CHEAPEST VICTIMS</text>
+
+	<!-- Incoming Pod -->
+	<rect x="20" y="36" width="300" height="56" rx="9" fill="url(#ch10-pe)" />
+	<text x="36" y="60" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">Pod report</text>
+	<text x="36" y="80" class="mono" font-size="10.5" fill="var(--dg-on-accent)">priority 1000 · requests 2 CPU</text>
+	<text x="340" y="60" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Filter found no node with 2 free CPU.</text>
+	<text x="340" y="80" class="mono" font-size="10.5" fill="var(--dg-ink-2)">PostFilter asks: who could be removed?</text>
+
+	<!-- Node 1 -->
+	<rect x="20" y="112" width="330" height="170" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="36" y="136" font-size="12.5" font-weight="700" fill="var(--dg-ink)">node-1</text>
+	<text x="334" y="136" text-anchor="end" class="mono" font-size="10.5" fill="var(--dg-ink-2)">4 CPU, full</text>
+	<rect x="36" y="152" width="298" height="50" rx="7" fill="none" stroke="var(--dg-warn)" stroke-width="1.4" stroke-dasharray="5 4" />
+	<rect x="36" y="210" width="298" height="50" rx="7" fill="var(--dg-info)" opacity="0.85" />
+	<g class="mono" font-size="10.5">
+		<text x="50" y="174" fill="var(--dg-ink)" font-weight="700">api-1 · priority 500 · 2 CPU</text>
+		<text x="50" y="192" fill="var(--dg-warn)">PDB api: minAvailable 2</text>
+		<text x="50" y="232" fill="var(--dg-on-accent)" font-weight="700">api-2 · priority 500 · 2 CPU</text>
+		<text x="50" y="250" fill="var(--dg-on-accent)">PDB api: minAvailable 2</text>
+	</g>
+
+	<!-- Node 2 -->
+	<rect x="370" y="112" width="330" height="170" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.6" />
+	<text x="386" y="136" font-size="12.5" font-weight="700" fill="var(--dg-ink)">node-2</text>
+	<text x="684" y="136" text-anchor="end" class="mono" font-size="10.5" fill="var(--dg-ink-2)">4 CPU, full</text>
+	<rect x="386" y="152" width="298" height="30" rx="7" fill="none" stroke="var(--dg-warn)" stroke-width="1.4" stroke-dasharray="5 4" />
+	<rect x="386" y="188" width="298" height="30" rx="7" fill="none" stroke="var(--dg-warn)" stroke-width="1.4" stroke-dasharray="5 4" />
+	<rect x="386" y="224" width="298" height="42" rx="7" fill="var(--dg-info)" opacity="0.85" />
+	<g class="mono" font-size="10.5">
+		<text x="400" y="171" fill="var(--dg-ink)" font-weight="700">job-7 · priority 0 · 1 CPU</text>
+		<text x="400" y="207" fill="var(--dg-ink)" font-weight="700">job-8 · priority 0 · 1 CPU</text>
+		<text x="400" y="249" fill="var(--dg-on-accent)" font-weight="700">web-3 · priority 500 · 2 CPU</text>
+	</g>
+
+	<!-- Verdicts -->
+	<g class="mono" font-size="10.5">
+		<text x="20" y="304" fill="var(--dg-ink)">victims: api-1 (priority 500)</text>
+		<text x="20" y="322" fill="var(--dg-warn)">breaks 1 PodDisruptionBudget</text>
+		<text x="370" y="304" fill="var(--dg-ink)">victims: job-7, job-8 (priority 0)</text>
+		<text x="370" y="322" fill="var(--dg-ok)" font-weight="700">breaks no budget: chosen</text>
+	</g>
+
+	<rect x="20" y="346" width="680" height="34" rx="9" fill="url(#ch10-pe)" />
+	<text x="360" y="368" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">Fewest budget violations first, then the lowest-priority victims.</text>
+</svg>

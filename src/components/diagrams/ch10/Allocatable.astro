@@ -1,0 +1,54 @@
+<svg viewBox="0 0 720 362" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A node with 16 GiB of memory. 2.5 GiB is reserved for the operating system, the kubelet and the eviction threshold, leaving 13.5 GiB allocatable. Three Pods request 4, 3 and 2.5 GiB, so 4 GiB is still free. A new Pod requesting 5 GiB does not fit, even though the Pods are really using only about 5 GiB in total, because the scheduler counts requests, not usage">
+	<defs>
+		<linearGradient id="ch10-al" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE NODE'S MEMORY, AS THE SCHEDULER SEES IT</text>
+
+	<!-- Row labels -->
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="62">capacity</text>
+		<text x="20" y="110">allocatable</text>
+		<text x="20" y="158">requested</text>
+		<text x="20" y="212">new Pod</text>
+		<text x="20" y="260">real use</text>
+	</g>
+
+	<!-- Capacity -->
+	<rect x="150" y="40" width="550" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="425" y="63" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">capacity 16 GiB</text>
+
+	<!-- Reserved + allocatable -->
+	<rect x="150" y="88" width="82" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-dasharray="4 3" />
+	<text x="191" y="110" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">reserved</text>
+	<rect x="236" y="88" width="464" height="36" rx="8" fill="url(#ch10-al)" />
+	<text x="468" y="111" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">allocatable 13.5 GiB</text>
+
+	<!-- Requested -->
+	<rect x="236" y="136" width="134" height="36" rx="8" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="374" y="136" width="100" height="36" rx="8" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="478" y="136" width="82" height="36" rx="8" fill="var(--dg-info)" opacity="0.85" />
+	<g font-size="12" font-weight="700" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="303" y="159">pod-a 4 GiB</text>
+		<text x="424" y="159">pod-b 3 GiB</text>
+		<text x="519" y="159">pod-c 2.5</text>
+	</g>
+	<rect x="564" y="136" width="136" height="36" rx="8" fill="none" stroke="var(--dg-ok)" stroke-dasharray="4 3" />
+	<text x="632" y="159" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ok)">free 4 GiB</text>
+
+	<!-- New Pod -->
+	<rect x="528" y="190" width="172" height="36" rx="8" fill="none" stroke="var(--dg-warn)" stroke-width="1.6" stroke-dasharray="5 4" />
+	<text x="614" y="213" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-warn)">new Pod 5 GiB</text>
+	<text x="518" y="213" text-anchor="end" class="mono" font-size="10.5" fill="var(--dg-warn)">1 GiB short, does not fit</text>
+	<line x1="564" y1="182" x2="564" y2="232" stroke="var(--dg-warn)" stroke-width="1.2" />
+
+	<!-- Real use -->
+	<rect x="236" y="246" width="172" height="20" rx="6" fill="var(--dg-ink-2)" opacity="0.3" />
+	<text x="420" y="260" class="mono" font-size="10.5" fill="var(--dg-ink-2)">about 5 GiB: the scheduler never looks</text>
+
+	<!-- Note -->
+	<text x="20" y="300" class="mono" font-size="10.5" fill="var(--dg-ink)">reserved = system-reserved 1 GiB + kube-reserved 1 GiB + eviction threshold 0.5 GiB</text>
+
+	<rect x="20" y="318" width="680" height="34" rx="9" fill="url(#ch10-al)" />
+	<text x="360" y="340" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">A Pod fits if its requests fit in allocatable minus what is already requested.</text>
+</svg>
