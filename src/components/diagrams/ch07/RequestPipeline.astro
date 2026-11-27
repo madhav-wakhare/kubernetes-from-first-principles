@@ -1,0 +1,87 @@
+<svg viewBox="0 0 720 312" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The stages a write passes through in the API server. First row: TLS, authentication, flow control, authorization, decoding with conversion and defaulting. Second row: mutating admission, schema validation, validating admission, the write to etcd, and the response. Each stage can stop the request with its own error">
+	<defs>
+		<linearGradient id="ch07-rq" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch07-rq-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<g class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">
+		<text x="20" y="24">1. WHO IS ASKING, AND MAY THEY?</text>
+		<text x="20" y="156">2. IS THE OBJECT ACCEPTABLE? THEN STORE IT</text>
+	</g>
+
+	<!-- Row 1 boxes -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="36" width="124" height="80" rx="9" />
+		<rect x="159" y="36" width="124" height="80" rx="9" />
+		<rect x="298" y="36" width="124" height="80" rx="9" />
+		<rect x="437" y="36" width="124" height="80" rx="9" />
+		<rect x="576" y="36" width="124" height="80" rx="9" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="82" y="60">TLS</text>
+		<text x="221" y="60">authenticate</text>
+		<text x="360" y="60">flow control</text>
+		<text x="499" y="60">authorize</text>
+		<text x="638" y="60">decode</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="82" y="80">handshake</text>
+		<text x="221" y="80">who are you?</text>
+		<text x="360" y="80">APF queues</text>
+		<text x="499" y="80">may you do it?</text>
+		<text x="638" y="80">convert, default</text>
+	</g>
+	<g class="mono" font-size="10" text-anchor="middle" fill="var(--dg-warn)">
+		<text x="82" y="102">fails: no HTTP</text>
+		<text x="221" y="102">fails: 401</text>
+		<text x="360" y="102">fails: 429</text>
+		<text x="499" y="102">fails: 403</text>
+		<text x="638" y="102">fails: 400</text>
+	</g>
+
+	<!-- Row 2 boxes, right to left -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="576" y="168" width="124" height="80" rx="9" />
+		<rect x="437" y="168" width="124" height="80" rx="9" />
+		<rect x="298" y="168" width="124" height="80" rx="9" />
+		<rect x="20" y="168" width="124" height="80" rx="9" stroke="var(--dg-ok)" />
+	</g>
+	<rect x="159" y="168" width="124" height="80" rx="9" fill="url(#ch07-rq)" />
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="638" y="192">mutate</text>
+		<text x="499" y="192">validate</text>
+		<text x="360" y="192">validate</text>
+		<text x="221" y="192" fill="var(--dg-on-accent)">persist</text>
+		<text x="82" y="192">respond</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="638" y="212">admission</text>
+		<text x="499" y="212">schema</text>
+		<text x="360" y="212">admission</text>
+		<text x="221" y="212" fill="var(--dg-on-accent)">write to etcd</text>
+		<text x="82" y="212">201 Created</text>
+	</g>
+	<g class="mono" font-size="10" text-anchor="middle" fill="var(--dg-warn)">
+		<text x="638" y="234">fails: denied</text>
+		<text x="499" y="234">fails: 422</text>
+		<text x="360" y="234">fails: denied</text>
+		<text x="221" y="234" fill="var(--dg-on-accent)">fails: 409</text>
+		<text x="82" y="234" fill="var(--dg-ok)">to the client</text>
+	</g>
+
+	<!-- Arrows -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch07-rq-arrow)">
+		<line x1="145" y1="76" x2="157" y2="76" />
+		<line x1="284" y1="76" x2="296" y2="76" />
+		<line x1="423" y1="76" x2="435" y2="76" />
+		<line x1="562" y1="76" x2="574" y2="76" />
+		<line x1="638" y1="117" x2="638" y2="166" />
+		<line x1="575" y1="208" x2="563" y2="208" />
+		<line x1="436" y1="208" x2="424" y2="208" />
+		<line x1="297" y1="208" x2="285" y2="208" />
+		<line x1="158" y1="208" x2="146" y2="208" />
+	</g>
+
+	<rect x="20" y="264" width="680" height="36" rx="9" fill="url(#ch07-rq)" />
+	<text x="360" y="287" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">Any stage can stop the request. Nothing reaches etcd until every stage says yes.</text>
+</svg>

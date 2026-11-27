@@ -1,28 +1,748 @@
 ---
 title: "The API Server"
-summary: "The front door: every read and write in the cluster goes through it."
+summary: "A first-principles walkthrough of the Kubernetes API server, the one front door that every person and every component uses to read and change the cluster. It follows a single kubectl apply through authentication, authorization, admission, validation and storage, then covers resource versions, watches and server-side apply, and has you talk to the API with nothing but curl. Written so that every controller, operator and kubectl command in the rest of the course reads as an ordinary client of one HTTP API."
 chapter: 7
 duration: "3-4 hours"
 part: control-loop
-status: outline
 ---
 
-## Resources, kinds, groups and versions
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import OneFrontDoor from '../../components/diagrams/ch07/OneFrontDoor.astro';
+import RestPath from '../../components/diagrams/ch07/RestPath.astro';
+import RequestPipeline from '../../components/diagrams/ch07/RequestPipeline.astro';
+import StaleWrite from '../../components/diagrams/ch07/StaleWrite.astro';
+import ListWatch from '../../components/diagrams/ch07/ListWatch.astro';
+import FieldOwners from '../../components/diagrams/ch07/FieldOwners.astro';
 
-_To be written._
+## One Front Door
 
-## What happens on kubectl apply: authn, authz, admission, validation, storage
+Chapter 06 ended with a cluster full of control loops that never call each other. Each one read a shared record, compared it with what it wanted, and wrote its result back. This chapter is about the thing that holds that record and stands between it and everyone who wants to touch it.
 
-_To be written._
+The **API server** (`kube-apiserver`) is an HTTP server that exposes every object in the cluster as a **resource** with a URL. It is the only component that reads or writes the cluster's stored state, which lives in **etcd** (Chapter 08). Everything else is a **client** of the API server: `kubectl`, your CI pipeline, the controller manager, the scheduler, the kubelet on every node, kube-proxy, and every operator you will ever install.
 
-## Watches and resourceVersion
+<Diagram caption="Every component talks only to the API server; only the API server talks to etcd">
+	<OneFrontDoor />
+</Diagram>
 
-_To be written._
+### Why not let components talk to each other?
 
-## Server-side apply and field managers
+Imagine the alternative. The scheduler calls the kubelet on node-2 and says "run this Pod". The ReplicaSet controller writes straight into etcd, and so does `kubectl`. Every one of these paths needs its own answer to the same questions: who is this caller, may they do this, is the data well formed, and who else needs to hear about the change? Routing every request through one server answers those questions once, in one place:
 
-_To be written._
+- **Identity and permission.** Every request is authenticated and authorized by the same code and the same RBAC rules (Chapter 26). There is no back door that skips the check.
+- **Validation.** A malformed object is refused before it is stored, so no reader has to defend itself against garbage written by another component.
+- **Audit.** The API server can log every request with who made it and what it changed.
+- **A versioned contract.** Clients speak a published, versioned API, and the storage behind it can change between releases without breaking them (sec 3).
+- **A change feed.** Because every write passes through it, the API server can tell anyone who asks about every change as it happens. This is the **watch** (sec 7), and it is what lets the loops from Chapter 06 react quickly without polling.
 
-## Talk to the API with curl
+<p class="analogy">Think of a hospital's records office. Doctors, nurses and the pharmacy do not pass notes to each other about a patient. Each of them reads and writes the one chart, and the office checks who you are before it lets you open it. Nobody needs to know who else is treating the patient; they only need to read the chart.</p>
 
-_To be written._
+### What it costs
+
+- **Every request goes through one service.** A badly written controller that lists every Pod in a large cluster once a second slows the API server for everyone. API Priority and Fairness (sec 4) exists to contain that.
+- **Anything in the path can block writes.** If an admission webhook (sec 5) goes down, the writes it covers can fail for the whole cluster.
+- **When the API server is down, nothing can change.** Running containers keep running, because each kubelet keeps what it already has, but there are no deploys, no scaling and no healing until it is back.
+
+### Stateless, so it can scale
+
+The API server keeps no state of its own that matters. Everything it knows comes from etcd, and everything it changes goes back to etcd before it answers. Two API server processes pointed at the same etcd are interchangeable, so production clusters run several behind a load balancer. A managed control plane such as Amazon EKS runs several across availability zones for you (Chapter 32). Keeping one consistent copy of the data is etcd's problem, and Chapter 08 is about how it solves it.
+
+#### The one exception to "clients only"
+
+A few calls go the other way. For `kubectl logs`, `kubectl exec` and `kubectl port-forward`, the API server opens a connection **to the kubelet** on the Pod's node and relays the stream to you. It also calls admission webhooks (sec 5) and extension API servers (sec 11). In every case the API server makes the call after it has checked who you are. Components still never call each other.
+
+<Takeaway>
+The API server is the only door into the cluster's state. Every component is a client of it, which gives one place for authentication, authorization, validation, audit and change notification. It is stateless and runs as several copies; the state itself lives in etcd.
+</Takeaway>
+
+## The Resource Model
+
+The API server does not expose functions like `scaleDeployment()`. It exposes **resources**: collections of objects, each object at its own URL, all handled with the same few HTTP methods. This is the REST style, and once you can read one Kubernetes URL, you can read them all.
+
+### Anatomy of a path
+
+<Diagram caption="Every object has an address built from the same parts">
+	<RestPath />
+</Diagram>
+
+| Part | Example | What it means |
+|---|---|---|
+| **Prefix** | `/api` or `/apis` | `/api` is the **core group**, the original kinds; `/apis` holds every named group |
+| **API group** | `apps`, `batch`, `networking.k8s.io` | A family of kinds versioned together. The core group's name is empty (`""` in RBAC rules) |
+| **Version** | `v1`, `v1beta1`, `v2` | Which version of the group's schema you read and write (sec 3) |
+| **Namespace** | `namespaces/default` | Present only for namespaced resources |
+| **Resource** | `deployments`, `pods` | The lowercase plural name of the collection |
+| **Name** | `web` | One object. Leave it off to mean the whole collection |
+| **Subresource** | `status`, `scale`, `log` | A separate endpoint attached to one object |
+
+The HTTP method says what to do. `GET` on a collection lists it and `GET` on a name reads one object. `POST` to a collection creates an object, `PUT` replaces one, `PATCH` changes part of one, and `DELETE` removes one. `?watch=1` on a `GET` turns it into a stream of changes (sec 7). Every `kubectl` command ends as some combination of these.
+
+### Kinds and resources
+
+- A **kind** is the type of an object, as written in its body: `kind: Deployment`. It is singular and CamelCase.
+- A **resource** is the URL collection that serves those objects: `.../deployments`. It is lowercase and plural.
+
+Usually there is one resource per kind and the mapping is obvious. The difference shows at the edges: the `scale` subresource of a Deployment returns an object of kind `Scale` from the `autoscaling` group. Client libraries keep a table from kinds to resources, built from discovery (sec 3), to know where to send each object.
+
+### Namespaced and cluster-scoped
+
+A **namespaced** resource lives inside a namespace, and its name is unique only within it: Pods, Deployments, Services, Secrets. A **cluster-scoped** resource has one set of names for the whole cluster: Nodes, Namespaces, PersistentVolumes, ClusterRoles, CustomResourceDefinitions. Cluster-scoped paths have no `namespaces/...` part. Dropping the namespace from a namespaced path lists across all namespaces, which is what `kubectl get pods -A` does.
+
+### Subresources
+
+A **subresource** is an extra endpoint on one object, used when part of the object needs different permissions or behaviour from the whole.
+
+| Subresource | Example | What it is for |
+|---|---|---|
+| `status` | `deployments/web/status` | Writes `status` only; writes to the main object ignore it (Chapter 06, sec 6) |
+| `scale` | `deployments/web/scale` | Reads and sets the replica count through a small `Scale` object; used by `kubectl scale` and the HPA |
+| `log` | `pods/web-1/log` | Streams a container's logs, fetched from the kubelet |
+| `exec`, `portforward` | `pods/web-1/exec` | Upgrades the connection to a stream relayed to the kubelet |
+| `eviction` | `pods/web-1/eviction` | Removes a Pod only if its PodDisruptionBudget allows; used by `kubectl drain` |
+| `binding` | `pods/web-1/binding` | How the scheduler assigns a Pod to a node (Chapter 10) |
+
+Because each subresource is its own endpoint, RBAC can grant it separately: `get` on `pods/log` without `create` on `pods/exec` is the difference between reading output and running a shell.
+
+<Takeaway>
+Every object lives at a URL built from a group, a version, an optional namespace, a resource and a name. The kind names the type in the body; the resource names the collection in the URL. Subresources split off the parts of an object that need their own permissions or behaviour.
+</Takeaway>
+
+## Discovery and API Versions
+
+Clusters differ. One has the metrics API, another has a hundred custom resources, a third was just upgraded and no longer serves an old version. So the API server describes itself. **Discovery** is the set of endpoints that list the groups, versions and resources this server offers, and the **OpenAPI** documents describe each one's schema.
+
+<CodeTabs labels={['kubectl', 'Raw discovery']}>
+
+```bash
+# Every resource, with its group/version, scope and kind.
+kubectl api-resources
+# NAME          SHORTNAMES   APIVERSION   NAMESPACED   KIND
+# configmaps    cm           v1           true         ConfigMap
+# nodes         no           v1           false        Node
+# pods          po           v1           true         Pod
+# deployments   deploy       apps/v1      true         Deployment
+# cronjobs      cj           batch/v1     true         CronJob
+# ...
+
+kubectl api-resources --namespaced=false    # only cluster-scoped
+kubectl api-resources --api-group=apps      # only one group
+
+# Every group/version the server offers.
+kubectl api-versions
+# apps/v1
+# autoscaling/v1
+# autoscaling/v2
+# batch/v1
+# ...
+# v1
+
+# The schema of one field, from the OpenAPI document.
+kubectl explain deployment.spec.replicas
+```
+
+```bash
+kubectl get --raw /api               # the core group's versions
+kubectl get --raw /apis              # every named group
+kubectl get --raw /apis/apps/v1      # the resources in apps/v1, with their verbs
+
+# OpenAPI v3: an index first, then one document per group/version.
+# The index has the shape {"paths": {"apis/apps/v1": {"serverRelativeURL": "…"}, …}}
+kubectl get --raw /openapi/v3
+kubectl get --raw /openapi/v3/apis/apps/v1 > apps-v1.json
+```
+
+</CodeTabs>
+
+`kubectl` caches discovery under `~/.kube/cache`. If it briefly claims not to know a kind from a CRD you just installed, a stale cache is the usual reason.
+
+### What a version promises
+
+| Level | Example | Enabled by default | Promise |
+|---|---|---|---|
+| **Alpha** | `v1alpha1` | No; needs a feature gate | None. It may change or disappear in any release |
+| **Beta** | `v1beta1` | Not for new beta APIs since Kubernetes 1.24 | Mostly settled. Deprecated before removal, with several releases to migrate |
+| **Stable (GA)** | `v1`, `v2` | Yes | Not removed within the current major version |
+
+A version that is going away is first **deprecated**: the API server keeps serving it but adds a `Warning` header to every response, which `kubectl` prints:
+
+```text
+Warning: policy/v1beta1 PodDisruptionBudget is deprecated in v1.21+, unavailable in v1.25+; use policy/v1 PodDisruptionBudget
+```
+
+In a later release it is **removed**, and requests to it get `404 Not Found`. This has broken many upgrades: Ingress under `extensions/v1beta1` stopped working in 1.22, and PodSecurityPolicy was removed entirely in 1.25. Manifests, charts and operators must move to the new version before you upgrade. Chapters 28 and 39 show how to find what still uses an old one.
+
+### One stored version, many served versions
+
+When a group serves `v1beta1` and `v1` of the same kind, the API server does not keep two copies of each object. It stores every object of that resource in one **storage version** and **converts** on the way in and out, so a `v1beta1` client and a `v1` client see the same object in the shape each asked for.
+
+#### Why conversion is a deliberate design, not a detail
+
+Conversion lets Kubernetes change its API without a flag day: old clients keep working while new ones move on, against the same objects. The catch is that objects in etcd stay in the version they were written in until something rewrites them. Before a release that can no longer read an old storage version, every object must be rewritten. For your own CRDs that is your job, and Chapter 29 shows how `status.storedVersions` tells you what is still on disk.
+
+<Takeaway>
+Discovery lets clients ask a cluster what it serves instead of assuming. Alpha can vanish at any time, beta is deprecated before it is removed, and GA stays. Each resource has one storage version in etcd and is converted to whichever served version a client asks for.
+</Takeaway>
+
+## The Life of a Request
+
+Now follow one request from start to finish. You run `kubectl apply -f web.yaml` (the Deployment from Chapter 06) and `web` does not exist yet. `kubectl` reads your kubeconfig for the server URL and credentials, uses discovery to learn that `Deployment` in `apps/v1` is served as `deployments`, finds that `web` is missing, and sends a `POST` to `/apis/apps/v1/namespaces/default/deployments`. This is what happens inside the API server before you see `deployment.apps/web created`.
+
+<Diagram caption="The stages of a write, and the error each one returns when it says no">
+	<RequestPipeline />
+</Diagram>
+
+<Steps>
+
+1. **TLS.** The connection is HTTPS, usually on port 6443 for clusters you build yourself. Your kubeconfig holds the cluster's CA certificate, so `kubectl` can check it is talking to the real API server.
+2. **Authentication: who are you?** The API server tries each configured **authenticator** until one recognises the request. The result is a **user name** and a list of **groups**. If none accepts it, the answer is `401 Unauthorized`.
+3. **API Priority and Fairness.** The request is sorted into a **flow** by who sent it and what it is, and waits its turn in the queues of its **priority level**. If those are full, it is rejected with `429 Too Many Requests` and a `Retry-After` header.
+4. **Authorization: may you do this?** The **authorizers** (normally `Node` and `RBAC`) are asked whether this user may perform this verb on this resource in this namespace. If none says yes, the answer is `403 Forbidden`.
+5. **Decode, convert and default.** The body is parsed from JSON, YAML or protobuf (a malformed body is `400 Bad Request`), converted to the server's internal form, and **defaults** are filled in: `strategy`, `revisionHistoryLimit`, `imagePullPolicy` and the other fields you did not write.
+6. **Mutating admission.** Built-in admission plugins and **mutating webhooks** may change the object, for example to inject a sidecar or set a default storage class. They may also refuse it.
+7. **Schema validation.** The server fills in system fields such as `uid`, `creationTimestamp` and `generation`, then checks the object against the rules for its kind. A failure is `422 Unprocessable Entity`, listing every invalid field.
+8. **Validating admission.** Built-in plugins, **ValidatingAdmissionPolicies** and **validating webhooks** give a final yes or no on the finished object. They cannot change it.
+9. **Persist.** The object is converted to its storage version and written to etcd, which gives it its `resourceVersion`. An update only succeeds if the object has not changed since the client read it; otherwise it is `409 Conflict` (sec 6).
+10. **Respond.** The API server returns `201 Created` (or `200 OK` for an update) with the object exactly as stored, defaults and all. Watchers are told about it, and the Deployment controller wakes up.
+
+</Steps>
+
+The order matters. Identity comes first, so every later decision can depend on it. Authorization runs before the body is examined, so an unauthorized caller learns nothing about their object. Mutation runs before validation, so whatever a webhook adds is validated too. And nothing touches etcd until every stage has agreed.
+
+### Authentication
+
+Kubernetes has no user database and no `kubectl create user`. A **user** is a name that some authenticator vouched for.
+
+| Method | What the client sends | Typical use |
+|---|---|---|
+| **X.509 client certificate** | A certificate signed by the cluster CA. The CN becomes the user name; each O becomes a group | Admin kubeconfigs from `kubeadm` and `kind`; control plane components |
+| **ServiceAccount token** | A signed JWT in `Authorization: Bearer …`, bound to one Pod and a short lifetime | Programs running in Pods (sec 9) |
+| **OIDC token** | An ID token from an identity provider such as Okta, Entra ID or Dex | People using company single sign-on |
+| **Webhook token** | Any bearer token, which the API server asks an external service to check | Custom identity systems, including EKS |
+
+ServiceAccounts are the one identity Kubernetes manages itself. The `default` ServiceAccount in namespace `default` authenticates as `system:serviceaccount:default:default`. Every authenticated caller is also in the group `system:authenticated`.
+
+On **Amazon EKS**, people and pipelines authenticate with AWS IAM. The kubeconfig tells `kubectl` to run `aws eks get-token`, which produces a token that is really a pre-signed request to AWS STS `GetCallerIdentity`. An authenticator built on the `aws-iam-authenticator` design sends that request to STS, learns which IAM role signed it, and maps the role to a Kubernetes user and groups through EKS access entries (or, in older clusters, the `aws-auth` ConfigMap). Chapter 32 walks through it.
+
+```bash
+kubectl auth whoami
+# ATTRIBUTE   VALUE
+# Username    kubernetes-admin
+# Groups      [kubeadm:cluster-admins system:authenticated]
+```
+
+### Authorization
+
+The API server describes each request by **user and groups, verb, API group, resource, subresource, namespace and name**. The verb comes from the method: `GET` is `get` on one object, `list` on a collection and `watch` with `?watch=1`; `POST` is `create`, `PUT` is `update`, `PATCH` is `patch`. **RBAC** allows the request if a Role or ClusterRole bound to the user or one of their groups grants that verb on that resource. Chapter 26 covers it in depth. The tool to know now asks the question without making the request:
+
+```bash
+kubectl auth can-i create deployments --namespace default
+# yes
+kubectl auth can-i get pods --subresource=log
+# yes
+kubectl auth can-i list secrets --as=system:serviceaccount:default:default
+# no
+kubectl auth can-i --list --namespace default
+```
+
+A real denial names everything you need: the user, the verb, the resource, the group (empty for core) and the namespace.
+
+```text
+Error from server (Forbidden): pods is forbidden: User "jane" cannot list resource "pods" in API group "" in the namespace "default"
+```
+
+### API Priority and Fairness
+
+**API Priority and Fairness (APF)** stops one noisy client from starving the rest. A **FlowSchema** matches requests by user, verb and resource and sends them to a **PriorityLevelConfiguration**, which gets a share of the server's capacity. Within a level, different flows (for example, different users) are queued fairly. The defaults put control plane components and kubelets ahead of ordinary workloads. A `429`, or a rising `apiserver_flowcontrol_rejected_requests_total` metric, means a level is full. `kubectl get flowschemas,prioritylevelconfigurations` shows the configuration.
+
+<Takeaway>
+A write passes through TLS, authentication, flow control, authorization, decoding and defaulting, mutating admission, schema validation and validating admission before it is stored in etcd. The status code tells you which stage refused you: 401 is identity, 403 is permission or policy, 422 is the object, 429 is load, and 409 is a stale write.
+</Takeaway>
+
+## Admission and Validation
+
+Authentication and authorization are about the **caller**. Admission and validation are about the **object**. RBAC can say "Jane may create Deployments in `payments`". It cannot say "but only with images from our registry". That is the job of **admission control**: code that sees each write after authorization and can change it, refuse it, or both.
+
+### Built-in plugins and webhooks
+
+Much everyday behaviour is admission plugins compiled into the API server. `NamespaceLifecycle` refuses objects in a namespace that is being deleted. `ServiceAccount` gives a Pod the `default` ServiceAccount and its token if it names none. `LimitRanger` applies a namespace's default requests and limits. `ResourceQuota` refuses objects that would exceed a quota. `PodSecurity` is covered below.
+
+For your own rules, a **MutatingWebhookConfiguration** or **ValidatingWebhookConfiguration** tells the API server to send matching requests to your HTTPS service as an `AdmissionReview`. The service answers allowed or denied, and a mutating webhook can return a patch. Service meshes inject sidecars this way, and policy engines such as Kyverno and OPA Gatekeeper enforce rules this way.
+
+Webhooks put a network call to someone else's code in the path of writes. Each has a `timeoutSeconds` (10 seconds by default) and a `failurePolicy`: with `Fail`, a webhook that is down makes every matching write fail; with `Ignore`, those writes go through unchecked.
+
+<Callout title="A classic outage" kind="warn">
+A webhook with <code>failurePolicy: Fail</code> that matches Pods in every namespace, including its own, is a trap. If its Pods die, their replacements cannot be created, because creating them needs the webhook that is down. Exclude <code>kube-system</code> and the webhook's own namespace with a <code>namespaceSelector</code>. When a cluster suddenly refuses writes, check <code>kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations</code> first.
+</Callout>
+
+### ValidatingAdmissionPolicy: rules without a server
+
+**ValidatingAdmissionPolicy**, GA since Kubernetes 1.30, checks objects inside the API server with rules written in **CEL**, the Common Expression Language. There is no server to run and no network hop. A policy says what to check; a binding says where it applies and what to do on failure.
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: replica-limit
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "deployments/scale"]
+  validations:
+    - expression: "object.spec.replicas <= 5"
+      message: "replicas must be 5 or fewer"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: replica-limit
+spec:
+  policyName: replica-limit
+  validationActions: ["Deny"]
+```
+
+```bash
+kubectl scale deployment web --replicas=8
+# Output trimmed:
+# … ValidatingAdmissionPolicy 'replica-limit' with binding 'replica-limit'
+#   denied request: replicas must be 5 or fewer
+```
+
+Look at the `resources` line. `kubectl scale` writes to `deployments/scale`, and admission treats that as a separate resource carrying a `Scale` object. A policy listing only `deployments` would never see the request. This one works for both because `Scale` also has `spec.replicas`. Forgotten subresources are a common way for rules to be bypassed. To roll out a new rule safely, start with `validationActions: ["Warn"]` or `["Audit"]` and watch what it would have refused.
+
+### Pod Security admission
+
+The **PodSecurity** plugin checks Pods against three profiles: `privileged` (no restrictions), `baseline` (blocks known escalations such as host namespaces and privileged containers) and `restricted` (also requires non-root, dropped capabilities and a seccomp profile). You set a profile per namespace with labels, in `enforce`, `warn` or `audit` mode. Chapter 26 returns to it.
+
+```bash
+kubectl label namespace payments pod-security.kubernetes.io/enforce=baseline
+```
+
+### Schema validation and dry run
+
+Between the two admission phases sits the kind's own validation: built-in code for built-in kinds, the CRD's OpenAPI schema for custom ones (Chapter 29). By default `kubectl` asks for **strict field validation**, so a typo such as `replica: 3` is an error instead of a silently dropped field:
+
+```text
+Error from server (BadRequest): error when creating "web.yaml": Deployment in version "v1" cannot be handled as a Deployment: strict decoding error: unknown field "spec.replica"
+```
+
+Every write also accepts `?dryRun=All`. The request runs through every stage, defaulting, webhooks and policies included, and the server returns the object it would have stored, but nothing reaches etcd. `kubectl` calls this `--dry-run=server`, not to be confused with `--dry-run=client`, which checks nothing on the server. Webhooks must declare `sideEffects: None` or `NoneOnDryRun`, or dry-run requests they match are rejected.
+
+```bash
+kubectl apply -f web.yaml --dry-run=server
+# deployment.apps/web configured (server dry run)
+kubectl apply -f web.yaml --dry-run=server -o yaml   # see defaults and mutations
+```
+
+<Takeaway>
+Admission control decides what may be stored, after RBAC has decided who may ask. Mutating admission changes objects, schema validation checks their shape, and validating admission gives the final yes or no. Prefer ValidatingAdmissionPolicy over webhooks for simple rules, list subresources deliberately, and use `--dry-run=server` to test the whole pipeline without storing anything.
+</Takeaway>
+
+## Optimistic Concurrency
+
+Chapter 06 left a problem open. A controller reads an object, decides what to do, and writes. In between, someone else may have changed the object. If the second write simply replaced it, the first change would vanish. This is the **lost update**, and every shared database has to deal with it.
+
+The textbook answer is a lock. Locks fit a distributed system with thousands of clients badly: a client that crashes while holding one blocks everyone until a timeout, waiting clients pile up, and most writes never collide anyway. Kubernetes uses **optimistic concurrency** instead. Every object carries a **`metadata.resourceVersion`** that changes on every write. An update sends back the `resourceVersion` it read, and the API server, with etcd's help, performs the write only if the stored object still has that version. If not, the write is refused with **`409 Conflict`**, and the client must read again, redo its change and retry.
+
+<Diagram caption="Both writers read version 100; the first write wins, the second is refused and retries">
+	<StaleWrite />
+</Diagram>
+
+### See a conflict
+
+```bash
+# 1. Save the live object, including its current resourceVersion.
+kubectl get deploy web -o yaml > web-live.yaml
+grep resourceVersion web-live.yaml
+#   resourceVersion: "48213"
+
+# 2. Change the object, which gives it a new resourceVersion.
+kubectl scale deploy web --replicas=4
+
+# 3. Write back the old copy. replace sends a PUT that quotes the old version.
+kubectl replace -f web-live.yaml
+# Error from server (Conflict): error when replacing "web-live.yaml": Operation cannot be
+# fulfilled on deployments.apps "web": the object has been modified; please apply your
+# changes to the latest version and try again
+```
+
+Without the check, step 3 would silently have undone step 2. Controllers meet these conflicts all the time and treat them as normal: read again and reconcile again, which a level-triggered loop does anyway. Go's client library ships a helper for it, `retry.RetryOnConflict`.
+
+#### When you do not see conflicts
+
+A `PATCH` usually does not quote a `resourceVersion`, so the server applies it to whatever is current. `kubectl apply`, `kubectl label` and `kubectl annotate` all send patches, which is why they rarely return `409`. That is safe because a patch names only the fields it changes. Reading a whole object, changing it in your program and sending it back with `PUT` but without its `resourceVersion` is not safe: you may overwrite changes made in between.
+
+### resourceVersion is not generation
+
+| | `metadata.resourceVersion` | `metadata.generation` |
+|---|---|---|
+| **Changes when** | Anything is written: spec, status, labels, annotations | The desired state (`spec`) changes |
+| **Used for** | Detecting stale writes; resuming watches (sec 7) | Comparing with `status.observedGeneration` (Chapter 06) |
+| **Format** | An opaque string; compare only for equality | An integer that goes up by one |
+
+```bash
+kubectl get deploy web -o jsonpath='{.metadata.resourceVersion} {.metadata.generation}{"\n"}'
+# 48301 3
+kubectl annotate deploy web owner=team-web
+kubectl get deploy web -o jsonpath='{.metadata.resourceVersion} {.metadata.generation}{"\n"}'
+# 48344 3     <- new resourceVersion, same generation
+```
+
+<Callout title="Treat resourceVersion as opaque">
+A <code>resourceVersion</code> looks like a number because it currently comes from etcd's revision counter. Do not do arithmetic on it. Pass it back exactly as you received it, and compare two values only to ask "is this the same version?".
+</Callout>
+
+<Takeaway>
+Kubernetes has no locks. Every object carries a `resourceVersion`, a full update must quote the version it read, and a stale update gets `409 Conflict`, after which the client reads and retries. `resourceVersion` changes on every write; `generation` changes only when the spec does.
+</Takeaway>
+
+## Watches
+
+Chapter 06 promised a replacement for polling. A **watch** is a `GET` on a collection with `?watch=1`. The API server keeps the connection open and sends a line of JSON for every change in the collection: `ADDED`, `MODIFIED` or `DELETED`, followed by the full object as it now is.
+
+### List, then watch
+
+A watch only reports changes. To build a correct picture you also need the starting point, and the two must line up with no gap and no overlap. `resourceVersion` makes that possible, used here as a **cursor**.
+
+<Steps>
+
+1. **List.** `GET /api/v1/namespaces/default/pods` returns every Pod plus a `resourceVersion` for the list, say `500`. That is your snapshot.
+2. **Watch from there.** `GET /api/v1/namespaces/default/pods?watch=1&resourceVersion=500` streams every change after 500, in order. Apply each to the snapshot and it stays current.
+3. **Keep the cursor.** Each event carries the object's new `resourceVersion`. Remember the latest one you processed.
+4. **Reconnect from the cursor.** Watches end: servers close them after a timeout, load balancers drop idle connections, API servers restart. A new watch from the last version you saw resumes where you left off.
+
+</Steps>
+
+<Diagram caption="One list for the starting state, one stream for every change after it">
+	<ListWatch />
+</Diagram>
+
+### 410 Gone and the relist
+
+etcd keeps old revisions only until they are **compacted**, which the API server requests periodically (every five minutes by default). A client that reconnects with a `resourceVersion` older than the remaining history gets `410 Gone`, as the HTTP status or as an `ERROR` event:
+
+```json
+{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","status":"Failure","message":"too old resource version: 500 (48123)","reason":"Expired","code":410}}
+```
+
+The only correct response is to **relist**: list again for a fresh snapshot and version, then watch from there. Nothing that matters is lost, because the new list shows the current state of everything; only the steps in between are skipped. This is the level-triggered idea from Chapter 06 built into the protocol: events are the fast path, and the full state is always there to fall back on.
+
+**Bookmarks** reduce how often that happens. A controller watching a quiet namespace sees no events for an hour, so its cursor ages while history elsewhere is compacted. With `allowWatchBookmarks=true`, the server occasionally sends a `BOOKMARK` event carrying no change, only a fresh `resourceVersion`, so the cursor stays recent and a reconnect stays cheap.
+
+### The watch cache
+
+If every watch went to etcd, thousands of watchers would mean thousands of etcd watches. Instead, the API server keeps a **watch cache**: it watches etcd once per resource, holds the current objects and a window of recent events in memory, and fans events out to all its watchers. It answers many list requests from the cache too; a list with `resourceVersion=0` means "whatever your cache has is fine".
+
+Put this together with Chapter 06. A controller lists once, keeps the objects in memory, keeps them current from one watch, and reconciles against its own copy at no cost to the API server. When the watch breaks it resumes from its cursor, and when the cursor is too old it relists and reconciles everything, which is exactly what a level-triggered loop should do after missing events. Client libraries package this as an **informer**, and Chapter 09 builds one.
+
+```bash
+kubectl get pods -l app=web --watch --output-watch-events
+# EVENT      NAME                   READY   STATUS        RESTARTS   AGE
+# ADDED      web-7c5ddbdf54-9tq7m   1/1     Running       0          12m
+# ADDED      web-7c5ddbdf54-kz8wd   1/1     Running       0          12m
+# MODIFIED   web-7c5ddbdf54-kz8wd   1/1     Terminating   0          12m
+# ...
+```
+
+The first `ADDED` lines are the current Pods presented as events; everything after them is the live stream.
+
+<Takeaway>
+A watch is a long `GET` that streams every change to a collection. Clients list once, watch from the list's `resourceVersion`, and reconnect from the last version they saw. If that version has been compacted, the server answers `410 Gone` and the client relists. Bookmarks keep quiet cursors fresh, and the watch cache lets one etcd watch serve thousands of clients.
+</Takeaway>
+
+## Apply: Who Owns Which Field
+
+Chapter 06, sec 9 introduced the two forms of `kubectl apply`. Now we can see what each does on the wire, and why the newer one fixes fights between writers.
+
+### Client-side apply
+
+Plain `kubectl apply` is **client-side apply**. `kubectl` sends a `GET`; on `404` it sends a `POST`, storing your whole file in the `kubectl.kubernetes.io/last-applied-configuration` annotation. If the object exists, `kubectl` computes a **three-way merge** on your machine from your new file, the old file in the annotation and the live object, and sends the result as a `PATCH` with `Content-Type: application/strategic-merge-patch+json`.
+
+That works with one writer per object. But the annotation can be overwritten or missing, it remembers only one applier, and the server has no idea any of it is happening.
+
+### Server-side apply
+
+**Server-side apply** (`kubectl apply --server-side`) moves the merge into the API server. The client sends its file unchanged as a `PATCH` with `Content-Type: application/apply-patch+yaml` and a `fieldManager` name. The file is a statement of intent: these are the fields I care about, with these values. The server merges it and records ownership in **`metadata.managedFields`**: for each **field manager**, the operation (`Apply` for server-side apply, `Update` for every other write) and the fields it last set.
+
+```bash
+kubectl get deploy web --show-managed-fields -o yaml
+```
+
+```yaml
+# Trimmed.
+metadata:
+  managedFields:
+  - apiVersion: apps/v1
+    fieldsType: FieldsV1
+    fieldsV1:
+      f:spec:
+        f:replicas: {}
+        f:selector: {}
+        f:template:
+          f:spec:
+            f:containers:
+              k:{"name":"nginx"}:
+                .: {}
+                f:image: {}
+                f:name: {}
+    manager: ci-pipeline
+    operation: Apply
+  - apiVersion: apps/v1
+    fieldsType: FieldsV1
+    fieldsV1:
+      f:status:
+        f:availableReplicas: {}
+        f:conditions: {}
+        f:readyReplicas: {}
+    manager: kube-controller-manager
+    operation: Update
+    subresource: status
+```
+
+Read `f:` as "the field named" and `k:` as "the list item with this key". Containers are matched by `name`, not position, so two managers can each own a different container.
+
+<Diagram caption="Server-side apply records an owner for every field, and refuses to move ownership silently">
+	<FieldOwners />
+</Diagram>
+
+### Conflicts
+
+If an `Apply` sets a field to a **different value** and **another manager** owns it, the API server refuses the whole request with `409 Conflict`:
+
+```bash
+kubectl apply --server-side --field-manager=team-b -f web-replicas-5.yaml
+# error: Apply failed with 1 conflict: conflict with "ci-pipeline": .spec.replicas
+# …
+```
+
+You have three honest options. **Drop the field**, because it is not yours. **Set the same value**, and both managers own it together. Or **take it** with `--force-conflicts`, which is right when you really mean to move ownership, say from an old pipeline to a new one. Removing a field from your file deletes it only if you were its sole owner; otherwise you just stop owning it.
+
+Only `Apply` operations check ownership. An ordinary write such as `kubectl edit`, `kubectl scale` or a controller's `PUT` always succeeds and takes ownership of what it changed.
+
+### How this fixes the fights from Chapter 06
+
+Chapter 06, sec 8 showed a pipeline applying `replicas: 3` while an HPA set 6, forever and silently. Under server-side apply, the HPA's write through the `scale` subresource takes ownership of `spec.replicas`, so the pipeline's next apply of `replicas: 3` gets a conflict instead of silently resetting the count. The error forces the decision that should have been made at the start: remove `replicas` from the manifest and let the autoscaler own it.
+
+<Callout title="Moving to server-side apply" kind="ok">
+Running <code>kubectl apply --server-side</code> on an object managed with client-side apply moves the fields recorded under the <code>kubectl-client-side-apply</code> manager to the new one. Give each pipeline or tool a stable <code>--field-manager</code> name so that <code>managedFields</code> tells you who is who, and have controllers you write use server-side apply for the fields they own.
+</Callout>
+
+<Takeaway>
+Client-side apply merges on your machine from a last-applied annotation and knows of only one applier. Server-side apply merges in the API server and records in `managedFields` which manager owns each field. Changing a field someone else applied is a `409 Conflict` until you drop it, share it or force it, which turns silent fights into visible decisions.
+</Takeaway>
+
+## Talking to the API by Hand
+
+Everything so far has been HTTPS and JSON. Seeing the raw requests once makes every later chapter easier to debug.
+
+### Watch kubectl's own requests
+
+`-v=6` makes `kubectl` print each request's method, URL and status; `-v=8` adds headers and the start of each body.
+
+```bash
+kubectl delete deploy web
+kubectl apply -f web.yaml -v=6 2>&1 | grep -E 'GET|POST|PATCH'
+```
+
+Trimmed, the important lines look like this (the log layout differs between `kubectl` versions):
+
+```text
+GET  https://127.0.0.1:6443/apis/apps/v1/namespaces/default/deployments/web   404 Not Found
+POST https://127.0.0.1:6443/apis/apps/v1/namespaces/default/deployments?fieldManager=kubectl-client-side-apply&…   201 Created
+```
+
+A read, a `404` and a create, as sec 8 described. Apply again and the `POST` becomes a `PATCH`. Add `--server-side` and you see a single `PATCH` with no read, because the server does the merge.
+
+### Three ways to read the same object
+
+<CodeTabs labels={['kubectl', 'curl via kubectl proxy', 'curl from a Pod']}>
+
+```bash
+# --raw sends a GET to any path with your kubeconfig's credentials.
+kubectl get --raw /apis/apps/v1/namespaces/default/deployments/web
+
+# Subresources work too.
+kubectl get --raw /apis/apps/v1/namespaces/default/deployments/web/scale
+# {"kind":"Scale","apiVersion":"autoscaling/v1","metadata":{"name":"web",…},
+#  "spec":{"replicas":3},"status":{"replicas":3,"selector":"app=web"}}
+
+# Health and version.
+kubectl get --raw '/readyz?verbose'
+kubectl get --raw /version
+```
+
+```bash
+# kubectl proxy listens on localhost and adds your credentials to each request.
+kubectl proxy --port=8001 &
+
+curl -s http://127.0.0.1:8001/apis/apps/v1/namespaces/default/deployments/web | head -20
+
+# Create an object with a POST. The API server accepts YAML as well as JSON.
+kubectl create configmap demo --from-literal=greeting=hello \
+  --dry-run=client -o yaml > configmap.yaml
+curl -s -X POST -H 'Content-Type: application/yaml' \
+  --data-binary @configmap.yaml \
+  http://127.0.0.1:8001/api/v1/namespaces/default/configmaps
+```
+
+```bash
+# A throwaway Pod with curl in it.
+kubectl run api-client --rm -it --image=curlimages/curl --command -- sh
+
+# Inside the Pod: the kubelet mounted the ServiceAccount credentials here.
+SA=/var/run/secrets/kubernetes.io/serviceaccount
+TOKEN=$(cat $SA/token)
+NS=$(cat $SA/namespace)
+
+# The API server is always reachable as the Service "kubernetes" in "default".
+curl -s --cacert $SA/ca.crt -H "Authorization: Bearer $TOKEN" \
+  https://kubernetes.default.svc/apis/apps/v1/namespaces/$NS/deployments/web
+```
+
+</CodeTabs>
+
+The third tab is how every program in a Pod reaches the API, including every controller you will install. `/var/run/secrets/kubernetes.io/serviceaccount/` holds `token` (a short-lived JWT the kubelet refreshes), `ca.crt` (to check the API server's certificate) and `namespace`. Client libraries read these automatically when they run in a cluster.
+
+On a fresh cluster the Pod example most likely returns this:
+
+```json
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "deployments.apps \"web\" is forbidden: User \"system:serviceaccount:default:default\" cannot get resource \"deployments\" in API group \"apps\" in the namespace \"default\"",
+  "reason": "Forbidden",
+  "details": {"name": "web", "group": "apps", "kind": "deployments"},
+  "code": 403
+}
+```
+
+That is the system working: authentication succeeded, and authorization refused, because the `default` ServiceAccount is granted almost nothing. Every API error comes back as a `Status` object like this, so programs can tell `NotFound` (404) from `Forbidden` (403) without parsing messages. Grant read access from another terminal, then repeat the `curl`:
+
+```bash
+kubectl create rolebinding default-view --clusterrole=view --serviceaccount=default:default
+```
+
+### Watch with curl
+
+With `kubectl proxy` running, open a watch. `-N` stops curl buffering. Without a `resourceVersion`, the server first sends an `ADDED` event for each existing Pod, then live changes:
+
+```bash
+curl -sN "http://127.0.0.1:8001/api/v1/namespaces/default/pods?watch=1&labelSelector=app%3Dweb"
+```
+
+Delete a `web` Pod in another terminal. Trimmed, with several `MODIFIED` lines left out:
+
+```json
+{"type":"MODIFIED","object":{"kind":"Pod","apiVersion":"v1","metadata":{"name":"web-7c5ddbdf54-9tq7m","resourceVersion":"49107","deletionTimestamp":"2026-11-27T10:21:44Z",…},…}}
+{"type":"ADDED","object":{"kind":"Pod","apiVersion":"v1","metadata":{"name":"web-7c5ddbdf54-x8f2c","resourceVersion":"49108",…},…}}
+{"type":"MODIFIED","object":{"kind":"Pod","apiVersion":"v1","metadata":{"name":"web-7c5ddbdf54-x8f2c","resourceVersion":"49111",…},"spec":{"nodeName":"node-2",…},…}}
+{"type":"DELETED","object":{"kind":"Pod","apiVersion":"v1","metadata":{"name":"web-7c5ddbdf54-9tq7m","resourceVersion":"49130",…},…}}
+```
+
+This is the trace from Chapter 06, sec 7, as the controllers see it: the old Pod marked for deletion, a new Pod created by the ReplicaSet controller, the new Pod bound to a node by the scheduler, and the old Pod gone. Add `&resourceVersion=` to resume from a known point, and `&allowWatchBookmarks=true` to see `BOOKMARK` lines.
+
+<Takeaway>
+The API is plain HTTPS and JSON. Use `kubectl -v=6` or `-v=8` to see what `kubectl` sends, `kubectl get --raw` or `kubectl proxy` with curl to make requests yourself, and the token and CA in `/var/run/secrets/kubernetes.io/serviceaccount/` to call the API from inside a Pod. Errors always come back as a `Status` object with a code you can act on.
+</Takeaway>
+
+## Previews, Deletion and Finalizers
+
+Two more behaviours come up every week: previewing a change, and understanding why a deleted object is still there.
+
+**`kubectl diff -f web.yaml`** sends your file as a server-side dry run (sec 5) and diffs the object that would be stored against the live one. Because it uses the real pipeline, the diff includes defaults and webhook mutations. It exits with `0` when nothing differs and `1` when something does, which makes it a simple drift check in CI.
+
+### Deletion is a process, not an event
+
+**Finalizers** are strings in `metadata.finalizers`, each a promise that some controller has cleanup to do before the object may go. When you delete an object that has finalizers, the API server does not remove it. It sets **`metadata.deletionTimestamp`**, which watchers see as a `MODIFIED` event. The object is now **terminating**: it still exists, cannot gain new finalizers and cannot be undeleted. Each controller does its cleanup and removes its own finalizer, and when the list is empty the object is deleted for real.
+
+| Finalizer | Holds the object until |
+|---|---|
+| `kubernetes.io/pvc-protection` | No Pod uses the PersistentVolumeClaim any more |
+| `kubernetes` (in a Namespace's `spec.finalizers`) | Every object in the namespace has been deleted |
+| `foregroundDeletion` | The dependents of a foreground delete are gone |
+| `service.k8s.aws/resources` | The AWS Load Balancer Controller (Chapter 35) has deleted the load balancer |
+
+This is how Kubernetes avoids leaking cloud resources: a `LoadBalancer` Service cannot leave the API while its load balancer still exists in AWS.
+
+<Callout title="Do not strip finalizers to unstick a delete" kind="warn">
+An object stuck in <code>Terminating</code> is waiting for a controller. Find which finalizers are left (under <code>metadata.finalizers</code> in <code>kubectl get -o yaml</code>) and why their controller has not removed them: it may have crashed, been uninstalled or lost its permissions. Removing a finalizer by hand makes the object vanish but skips the cleanup, which can leave a load balancer or a disk orphaned and still costing money.
+</Callout>
+
+### Owner references and garbage collection
+
+Objects created by another object point back to it with **`metadata.ownerReferences`**: each `web` Pod names its ReplicaSet, which names the Deployment. The **garbage collector** in the controller manager follows these links. When an owner is deleted, its dependents go too, according to the propagation policy: `kubectl delete --cascade=background` (the default) deletes the owner at once and the dependents afterwards; `--cascade=foreground` keeps the owner, terminating, until its dependents are gone; `--cascade=orphan` leaves the dependents in place. Chapter 09 shows how controllers set owner references.
+
+<Takeaway>
+`kubectl diff` runs your file through the real pipeline without storing it. Deleting an object that has finalizers only marks it with a `deletionTimestamp`; it is removed when every controller has finished its cleanup. Owner references let the garbage collector delete dependents in the background, in the foreground, or not at all.
+</Takeaway>
+
+## Extending the API
+
+The API server is not a fixed list of kinds, and new resources appear in discovery and work with `kubectl`, RBAC and watches exactly like built-in ones.
+
+A **CustomResourceDefinition (CRD)** names a new group, versions, kind and schema, and the API server starts serving that resource at once, storing its objects in etcd. The pipeline from sec 4 applies unchanged, with the CRD's schema as the validation step. A CRD gives you storage and an API but no behaviour until a controller watches it; a CRD plus a controller is an **operator**, and Chapter 29 builds one.
+
+The **aggregation layer** is for when etcd storage is the wrong model. An `APIService` object tells the API server to proxy one group and version to a Service in the cluster. The best-known example is **metrics-server**, which serves `metrics.k8s.io` from live figures it collects from the kubelets.
+
+```bash
+kubectl get apiservices | grep -v Local
+# NAME                     SERVICE                      AVAILABLE   AGE
+# v1beta1.metrics.k8s.io   kube-system/metrics-server   True        3d
+
+# The endpoint that kubectl top pods reads:
+kubectl get --raw /apis/metrics.k8s.io/v1beta1/namespaces/default/pods
+```
+
+`Local` means served by the API server itself. If an aggregated API is down, discovery for its group fails, and `kubectl` prints `unable to retrieve the complete list of server APIs` until it recovers.
+
+### The whole picture
+
+| What a control loop needs | What the API server provides | Section |
+|---|---|---|
+| One shared, authoritative record | Every object at one URL, stored in etcd, reachable only through the API | 1, 2 |
+| A stable contract across upgrades | Groups, versions, discovery and conversion | 3 |
+| Protection from bad callers and bad objects | Authentication, authorization, admission and validation | 4, 5 |
+| Safe writes without locks | `resourceVersion` and `409 Conflict` | 6 |
+| Changes without polling | List and watch, bookmarks, the watch cache | 7 |
+| Several writers on one object | Server-side apply and field managers | 8 |
+| Clean, ordered teardown | Finalizers, owner references, garbage collection | 10 |
+
+<Takeaway>
+The API server is the cluster's single front door: a stateless, horizontally scaled HTTP server that authenticates, authorizes, admits, validates and versions every request, stores the result in etcd, and streams every change to anyone watching. Optimistic concurrency keeps writers from losing each other's work, watches with a `resourceVersion` cursor make level-triggered controllers cheap, and server-side apply records who owns each field. Every tool, controller and operator in Kubernetes, including the ones you will write, is just a client of this one API.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Who the API server thinks you are | `kubectl auth whoami` |
+| Whether you (or someone else) may do something | `kubectl auth can-i <verb> <resource> -n <ns> --as=<user>` |
+| Which resources and versions this cluster serves | `kubectl api-resources` and `kubectl api-versions` |
+| The exact HTTP requests `kubectl` makes | Add `-v=6` (URLs and status) or `-v=8` (headers and bodies) |
+| The raw JSON at any API path | `kubectl get --raw <path>` |
+| Whether a change would pass admission, without storing it | `kubectl apply -f <file> --dry-run=server` |
+| How the cluster differs from your file | `kubectl diff -f <file>` |
+| Who owns each field | `kubectl get <kind> <name> --show-managed-fields -o yaml` |
+| Why writes are being refused for everyone | `kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations,validatingadmissionpolicies` |
+| Why an object is stuck in Terminating | `kubectl get <kind> <name> -o jsonpath='{.metadata.finalizers}'` |
+| Whether the API server is healthy | `kubectl get --raw '/readyz?verbose'` |
+| Whether requests are being throttled | Look for `429` in `-v=6` output; `kubectl get flowschemas` |
+| Which extension APIs are down | `kubectl get apiservices` (look for `AVAILABLE` other than `True`) |
+| What changes a controller would see | `kubectl get <kind> --watch --output-watch-events` |
+
+### Check yourself
+
+1. The scheduler needs a Pod to run on node-2. Why does it write a binding to the API server instead of calling the kubelet on node-2, and what would the cluster lose if it called the kubelet directly?
+2. Write the path for the `scale` subresource of a Deployment called `api` in namespace `shop`, and for a Node called `ip-10-0-1-5`. Why does one contain a namespace and the other not?
+3. For each of `401`, `403`, `409`, `410`, `422` and `429`, name the stage or mechanism that produced it and what you would check first.
+4. Two controllers read a ConfigMap at the same `resourceVersion` and both send a full `PUT`. What happens to each, and why does this not need a lock?
+5. A controller's watch breaks after a busy hour. It reconnects with its last `resourceVersion` and gets `410 Gone`. What must it do, and why does it still end up with a correct picture?
+6. Your pipeline runs `kubectl apply --server-side --field-manager=ci` and starts failing with a conflict on `.spec.replicas` soon after someone adds an HPA. What is the conflict telling you, and what is the right fix?

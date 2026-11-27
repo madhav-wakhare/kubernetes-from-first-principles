@@ -1,0 +1,69 @@
+<svg viewBox="0 0 720 356" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Server-side apply ownership. The manager ci-pipeline owns spec.replicas, spec.selector and the container image of a Deployment. The manager kube-controller-manager owns the status fields. A new writer, team-b, applies replicas 5 and gets a 409 Conflict because ci-pipeline owns that field; it can drop the field or force the change">
+	<defs>
+		<linearGradient id="ch07-fo" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch07-fo-arrow-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-warn)" /></marker>
+	</defs>
+
+	<g class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">
+		<text x="20" y="20">FIELD MANAGERS</text>
+		<text x="240" y="20">DEPLOYMENT WEB</text>
+		<text x="530" y="20">A NEW WRITER</text>
+	</g>
+
+	<!-- Managers -->
+	<rect x="20" y="62" width="180" height="58" rx="9" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<text x="34" y="86" class="mono" font-size="11" font-weight="700" fill="var(--dg-accent)">ci-pipeline</text>
+	<text x="34" y="106" font-size="11" fill="var(--dg-ink-2)">operation: Apply</text>
+
+	<rect x="20" y="202" width="180" height="58" rx="9" fill="var(--dg-surface)" stroke="var(--dg-ok)" stroke-width="1.5" />
+	<text x="34" y="226" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ok)">kube-controller-manager</text>
+	<text x="34" y="246" font-size="11" fill="var(--dg-ink-2)">operation: Update</text>
+
+	<!-- Object -->
+	<rect x="240" y="32" width="250" height="258" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g fill="none" stroke-width="1.4">
+		<rect x="256" y="48" width="218" height="34" rx="8" stroke="var(--dg-accent)" />
+		<rect x="256" y="92" width="218" height="34" rx="8" stroke="var(--dg-accent)" />
+		<rect x="256" y="136" width="218" height="34" rx="8" stroke="var(--dg-accent)" />
+		<rect x="256" y="192" width="218" height="34" rx="8" stroke="var(--dg-ok)" />
+		<rect x="256" y="236" width="218" height="34" rx="8" stroke="var(--dg-ok)" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="268" y="69">spec.replicas: 3</text>
+		<text x="268" y="113">spec.selector: app=web</text>
+		<text x="268" y="157">image: nginx:1.27</text>
+		<text x="268" y="213">status.replicas: 3</text>
+		<text x="268" y="257">status.conditions</text>
+	</g>
+
+	<!-- Ownership lines -->
+	<g stroke-width="1.3" fill="none">
+		<path d="M200 91 C228 91 228 65 254 65" stroke="var(--dg-accent)" />
+		<path d="M200 91 C228 91 228 109 254 109" stroke="var(--dg-accent)" />
+		<path d="M200 91 C228 91 228 153 254 153" stroke="var(--dg-accent)" />
+		<path d="M200 231 C228 231 228 209 254 209" stroke="var(--dg-ok)" />
+		<path d="M200 231 C228 231 228 253 254 253" stroke="var(--dg-ok)" />
+	</g>
+
+	<!-- New writer -->
+	<rect x="530" y="40" width="170" height="70" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="544" y="64" font-size="12.5" font-weight="700" fill="var(--dg-ink)">team-b applies</text>
+	<text x="544" y="88" class="mono" font-size="10.5" fill="var(--dg-ink)">replicas: 5</text>
+	<line x1="528" y1="75" x2="478" y2="66" stroke="var(--dg-warn)" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#ch07-fo-arrow-warn)" />
+
+	<rect x="530" y="130" width="170" height="160" rx="9" fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-width="1.5" />
+	<text x="544" y="154" font-size="12.5" font-weight="700" fill="var(--dg-warn)">409 Conflict</text>
+	<g font-size="11" fill="var(--dg-ink)">
+		<text x="544" y="176">spec.replicas is</text>
+		<text x="544" y="192">owned by ci-pipeline</text>
+	</g>
+	<text x="544" y="222" font-size="11" font-weight="700" fill="var(--dg-ink)">Choose one:</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="544" y="244">drop the field</text>
+		<text x="544" y="262">share the same value</text>
+		<text x="544" y="280">--force-conflicts</text>
+	</g>
+
+	<rect x="20" y="306" width="680" height="38" rx="9" fill="url(#ch07-fo)" />
+	<text x="360" y="330" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">Every field has an owner. Taking someone else's field is an explicit decision.</text>
+</svg>

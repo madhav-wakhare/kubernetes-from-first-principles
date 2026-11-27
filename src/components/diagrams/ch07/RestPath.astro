@@ -1,0 +1,63 @@
+<svg viewBox="0 0 720 318" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The path /apis/apps/v1/namespaces/default/deployments/web/scale split into its parts: prefix, API group, version, namespace, resource, name and subresource. Below, three more paths: a core-group Pod, a cluster-scoped Node, and a list of Deployments across all namespaces">
+	<defs>
+		<linearGradient id="ch07-rp" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE URL, READ LEFT TO RIGHT</text>
+
+	<!-- Segments -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="70" y="36" width="56" height="36" rx="8" />
+		<rect x="132" y="36" width="56" height="36" rx="8" stroke="var(--dg-accent)" />
+		<rect x="194" y="36" width="40" height="36" rx="8" stroke="var(--dg-accent)" />
+		<rect x="240" y="36" width="168" height="36" rx="8" />
+		<rect x="532" y="36" width="48" height="36" rx="8" />
+		<rect x="586" y="36" width="64" height="36" rx="8" stroke="var(--dg-warn)" />
+	</g>
+	<rect x="414" y="36" width="112" height="36" rx="8" fill="url(#ch07-rp)" />
+	<g class="mono" font-size="13" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="98" y="59">/apis</text>
+		<text x="160" y="59">/apps</text>
+		<text x="214" y="59">/v1</text>
+		<text x="324" y="59">/namespaces/default</text>
+		<text x="470" y="59" fill="var(--dg-on-accent)">/deployments</text>
+		<text x="556" y="59">/web</text>
+		<text x="618" y="59">/scale</text>
+	</g>
+
+	<!-- Leaders -->
+	<g stroke="var(--dg-line)" stroke-width="1.2">
+		<line x1="98" y1="72" x2="98" y2="96" />
+		<line x1="214" y1="72" x2="214" y2="96" />
+		<line x1="470" y1="72" x2="470" y2="96" />
+		<line x1="618" y1="72" x2="618" y2="96" />
+		<line x1="160" y1="72" x2="160" y2="120" />
+		<line x1="324" y1="72" x2="324" y2="120" />
+		<line x1="556" y1="72" x2="556" y2="120" />
+	</g>
+	<g font-size="11.5" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="98" y="110">prefix</text>
+		<text x="214" y="110">version</text>
+		<text x="470" y="110" font-weight="700">resource</text>
+		<text x="618" y="110" fill="var(--dg-warn)">subresource</text>
+		<text x="160" y="134">API group</text>
+		<text x="324" y="134">namespace</text>
+		<text x="556" y="134">name</text>
+	</g>
+
+	<!-- Other shapes of path -->
+	<line x1="20" y1="154" x2="700" y2="154" stroke="var(--dg-line)" />
+	<g class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1">
+		<text x="20" y="182">CORE GROUP, NO GROUP NAME</text>
+		<text x="20" y="210">CLUSTER-SCOPED, NO NAMESPACE</text>
+		<text x="20" y="238">EVERY NAMESPACE AT ONCE</text>
+	</g>
+	<g class="mono" font-size="12" fill="var(--dg-ink)">
+		<text x="270" y="182">/api/v1/namespaces/default/pods/web-1</text>
+		<text x="270" y="210">/api/v1/nodes/node-1</text>
+		<text x="270" y="238">/apis/apps/v1/deployments</text>
+	</g>
+
+	<rect x="20" y="264" width="680" height="38" rx="9" fill="url(#ch07-rp)" />
+	<text x="360" y="288" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">The kind names the type (Deployment). The resource names the URL (deployments).</text>
+</svg>
