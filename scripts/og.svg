@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <rect width="1200" height="630" fill="#0f0f0e"/>
   <rect x="80" y="80" width="56" height="56" rx="13" fill="#ff7a4d"/>
-  <text x="108" y="120" text-anchor="middle" font-family="Menlo, monospace" font-size="30" font-weight="700" fill="#1a0e08">K</text>
+  <g transform="translate(88 88) scale(0.4)"><g stroke="#1a0e08" stroke-width="5.5" stroke-linecap="round" fill="none"><circle cx="50" cy="50" r="21"/><line x1="50" y1="50" x2="50" y2="16"/><line x1="50" y1="50" x2="76.58" y2="28.8"/><line x1="50" y1="50" x2="83.15" y2="57.57"/><line x1="50" y1="50" x2="64.75" y2="80.63"/><line x1="50" y1="50" x2="35.25" y2="80.63"/><line x1="50" y1="50" x2="16.85" y2="57.57"/><line x1="50" y1="50" x2="23.42" y2="28.8"/></g><circle cx="50" cy="50" r="8" fill="#1a0e08"/></g>
   <text x="160" y="118" font-family="Helvetica, Arial, sans-serif" font-size="26" font-weight="600" fill="#edebe5">Kubernetes from First Principles</text>
   <text x="80" y="250" font-family="Menlo, monospace" font-size="20" letter-spacing="3" fill="#ff7a4d">A 45-CHAPTER ENGINEERING REFERENCE</text>
   <text x="76" y="360" font-family="Helvetica, Arial, sans-serif" font-size="96" font-weight="700" letter-spacing="-3" fill="#edebe5">Kubernetes, from</text>
-  <text x="76" y="470" font-family="Georgia, serif" font-size="100" font-style="italic" fill="#ff7a4d">first principles.</text>
-  <text x="80" y="560" font-family="Georgia, serif" font-size="28" fill="#a8a399">Containers · control loops · networking · EKS · Karpenter · KEDA</text>
+  <text x="76" y="470" font-family="Helvetica, Arial, sans-serif" font-size="100" font-style="italic" fill="#ff7a4d">first principles.</text>
+  <text x="80" y="560" font-family="Helvetica, Arial, sans-serif" font-size="28" fill="#a8a399">Containers · control loops · networking · EKS · Karpenter · KEDA</text>
 </svg>
