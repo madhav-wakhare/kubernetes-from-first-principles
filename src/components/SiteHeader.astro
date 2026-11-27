@@ -1,0 +1,301 @@
+---
+import { getCollection } from 'astro:content';
+import { PARTS, SITE } from '../data/parts';
+
+interface Props {
+	crumb?: string;
+	currentSlug?: string;
+}
+const { crumb, currentSlug } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const chapters = (await getCollection('chapters')).sort((a, b) => a.data.chapter - b.data.chapter);
+const pad = (n: number) => String(n).padStart(2, '0');
+---
+
+<header class="site-header">
+	<div class="bar">
+		<a class="brand" href={base} aria-label={`${SITE.title}, home`}>
+			<span class="logo" aria-hidden="true">K</span>
+			<span class="brand-name">{SITE.title}</span>
+			<span class="brand-short">{SITE.short}</span>
+		</a>
+
+		{crumb && (
+			<>
+				<span class="slash" aria-hidden="true">/</span>
+				<details class="switcher">
+					<summary>
+						{crumb}
+						<svg viewBox="0 0 16 16" aria-hidden="true"><polyline points="4,6 8,10 12,6" /></svg>
+					</summary>
+					<div class="switcher-panel">
+						{PARTS.map((part) => {
+							const items = chapters.filter((c) => c.data.part === part.key);
+							if (!items.length) return null;
+							return (
+								<div class="switcher-part">
+									<p class="switcher-label">Part {part.numeral} · {part.title}</p>
+									<ul>
+										{items.map((c) => (
+											<li>
+												<a href={`${base}${c.id}/`} aria-current={c.id === currentSlug ? 'page' : undefined}>
+													<span class="num">{pad(c.data.chapter)}</span>
+													<span>{c.data.title}</span>
+												</a>
+											</li>
+										))}
+									</ul>
+								</div>
+							);
+						})}
+					</div>
+				</details>
+			</>
+		)}
+
+		<div class="actions">
+			<button class="search-btn" type="button" data-open-search aria-label="Search the course">
+				<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" /><line x1="10.4" y1="10.4" x2="14" y2="14" /></svg>
+				<span class="search-label">Search</span>
+				<kbd>/</kbd>
+			</button>
+			<a class="icon-btn" href={SITE.repo} aria-label="Source on GitHub">
+				<svg viewBox="0 0 16 16" aria-hidden="true" class="filled"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z" /></svg>
+			</a>
+			<button class="icon-btn" type="button" data-theme-toggle aria-label="Switch between light and dark theme">
+				<svg class="i-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3" /><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1.1 1.1M11.9 11.9 13 13M3 13l1.1-1.1M11.9 4.1 13 3" /></svg>
+				<svg class="i-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 9.6A5.8 5.8 0 0 1 6.4 2.5a5.8 5.8 0 1 0 7.1 7.1Z" /></svg>
+			</button>
+		</div>
+	</div>
+</header>
+
+<script>
+	const toggle = document.querySelector<HTMLButtonElement>('[data-theme-toggle]');
+	toggle?.addEventListener('click', () => {
+		const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+		document.documentElement.dataset.theme = next;
+		try {
+			localStorage.setItem('kfp:theme', next);
+		} catch {}
+	});
+
+	// Close the chapter switcher on outside click or Escape.
+	const switcher = document.querySelector<HTMLDetailsElement>('.switcher');
+	document.addEventListener('click', (e) => {
+		if (switcher?.open && !switcher.contains(e.target as Node)) switcher.open = false;
+	});
+	document.addEventListener('keydown', (e) => {
+		if (e.key === 'Escape' && switcher?.open) switcher.open = false;
+	});
+	switcher?.addEventListener('toggle', () => {
+		if (switcher.open) switcher.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'center' });
+	});
+</script>
+
+<style>
+	.site-header {
+		position: sticky;
+		top: 0;
+		z-index: 50;
+		height: var(--header-h);
+		background: color-mix(in srgb, var(--bg) 88%, transparent);
+		backdrop-filter: blur(12px);
+		-webkit-backdrop-filter: blur(12px);
+		border-bottom: 1px solid var(--line);
+	}
+	.bar {
+		height: 100%;
+		display: flex;
+		align-items: center;
+		gap: var(--space-3);
+		padding-inline: clamp(1rem, 3vw, 1.5rem);
+	}
+	.brand {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-3);
+		text-decoration: none;
+		font-size: var(--text-sm);
+		font-weight: 600;
+		white-space: nowrap;
+	}
+	.logo {
+		display: grid;
+		place-items: center;
+		width: 28px;
+		height: 28px;
+		border-radius: 7px;
+		background: var(--accent);
+		color: var(--accent-ink);
+		font-family: var(--font-mono);
+		font-size: 13px;
+		font-weight: 700;
+	}
+	.brand-short {
+		display: none;
+	}
+	.slash {
+		color: var(--line-2);
+	}
+
+	.switcher {
+		position: relative;
+	}
+	.switcher summary {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+		padding: 0.3rem 0.5rem;
+		border-radius: var(--radius-sm);
+		list-style: none;
+		cursor: pointer;
+		font-size: var(--text-sm);
+		color: var(--ink-2);
+		white-space: nowrap;
+	}
+	.switcher summary::-webkit-details-marker {
+		display: none;
+	}
+	.switcher summary:hover {
+		color: var(--ink);
+		background: var(--surface);
+	}
+	.switcher summary svg {
+		width: 13px;
+		height: 13px;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.6;
+	}
+	.switcher-panel {
+		position: absolute;
+		top: calc(100% + 0.5rem);
+		left: 0;
+		width: min(24rem, calc(100vw - 2rem));
+		max-height: min(70vh, 34rem);
+		overflow-y: auto;
+		padding: var(--space-2);
+		border: 1px solid var(--line);
+		border-radius: var(--radius-lg);
+		background: var(--surface);
+		box-shadow: var(--shadow);
+	}
+	.switcher-label {
+		margin: var(--space-3) var(--space-3) var(--space-1);
+		font-family: var(--font-mono);
+		font-size: var(--text-2xs);
+		letter-spacing: var(--tracking-caps);
+		text-transform: uppercase;
+		color: var(--ink-3);
+	}
+	.switcher ul {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+	.switcher li a {
+		display: flex;
+		gap: var(--space-3);
+		padding: 0.4rem var(--space-3);
+		border-radius: var(--radius-sm);
+		font-size: var(--text-sm);
+		line-height: 1.4;
+		text-decoration: none;
+		color: var(--ink-2);
+	}
+	.switcher li a:hover {
+		background: var(--surface-2);
+		color: var(--ink);
+	}
+	.switcher li a[aria-current='page'] {
+		background: var(--accent-bg);
+		color: var(--accent);
+	}
+	.switcher .num {
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		color: var(--ink-3);
+		padding-top: 0.1em;
+	}
+	.switcher a[aria-current='page'] .num {
+		color: var(--accent);
+	}
+
+	.actions {
+		margin-left: auto;
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+	}
+	.search-btn,
+	.icon-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-2);
+		height: 36px;
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+		background: var(--surface);
+		color: var(--ink-2);
+		font: 500 var(--text-sm) / 1 var(--font-ui);
+		cursor: pointer;
+		text-decoration: none;
+	}
+	.search-btn {
+		padding: 0 0.6rem 0 0.75rem;
+	}
+	.icon-btn {
+		width: 36px;
+	}
+	.search-btn:hover,
+	.icon-btn:hover {
+		color: var(--ink);
+		border-color: var(--line-2);
+	}
+	.search-btn svg,
+	.icon-btn svg {
+		width: 16px;
+		height: 16px;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.5;
+		stroke-linecap: round;
+	}
+	.icon-btn svg.filled {
+		fill: currentColor;
+		stroke: none;
+	}
+	kbd {
+		padding: 0.1rem 0.35rem;
+		border: 1px solid var(--line-2);
+		border-radius: var(--radius-sm);
+		font: var(--text-2xs) var(--font-mono);
+		color: var(--ink-3);
+	}
+	.i-moon {
+		display: none;
+	}
+	:global(:root[data-theme='dark']) .i-sun {
+		display: none;
+	}
+	:global(:root[data-theme='dark']) .i-moon {
+		display: block;
+	}
+
+	@media (max-width: 720px) {
+		.brand-name,
+		.search-label,
+		kbd {
+			display: none;
+		}
+		.brand-short {
+			display: inline;
+		}
+		.search-btn {
+			width: 36px;
+			padding: 0;
+		}
+	}
+</style>

@@ -1,0 +1,41 @@
+---
+interface Props {
+	caption: string;
+}
+const { caption } = Astro.props;
+---
+
+<figure class="diagram">
+	<div class="diagram-frame"><slot /></div>
+	<figcaption>{caption}</figcaption>
+</figure>
+
+<style>
+	.diagram {
+		margin-inline: 0;
+	}
+	.diagram-frame {
+		padding: clamp(0.75rem, 2.5vw, 1.5rem);
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+		background: var(--dg-bg);
+		overflow-x: auto;
+	}
+	.diagram-frame :global(svg) {
+		display: block;
+		width: 100%;
+		min-width: 34rem;
+		height: auto;
+		font-family: var(--font-ui);
+	}
+	.diagram-frame :global(.mono) {
+		font-family: var(--font-diagram);
+	}
+	figcaption {
+		margin-top: var(--space-2);
+		text-align: center;
+		font-family: var(--font-ui);
+		font-size: var(--text-sm);
+		color: var(--ink-2);
+	}
+</style>

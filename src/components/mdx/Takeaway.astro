@@ -1,0 +1,28 @@
+---
+---
+
+<div class="takeaway">
+	<p class="label">The one takeaway</p>
+	<div class="body"><slot /></div>
+</div>
+
+<style>
+	.takeaway {
+		padding: var(--space-5);
+		border: 1px solid var(--line);
+		border-top: 2px solid var(--accent);
+		border-radius: var(--radius);
+		background: var(--surface);
+	}
+	.label {
+		margin: 0 0 var(--space-2);
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		letter-spacing: var(--tracking-caps);
+		text-transform: uppercase;
+		color: var(--accent);
+	}
+	.body :global(p) {
+		margin: 0;
+	}
+</style>

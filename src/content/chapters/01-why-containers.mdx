@@ -1,0 +1,450 @@
+---
+title: "Why Containers Exist"
+summary: "A first-principles walkthrough of what a container actually is, starting from a single Linux process and adding one problem at a time: shared machines, dependency conflicts, noisy neighbours, and the three kernel features (namespaces, cgroups and a private root filesystem) that solve them. Written to replace the idea of a container as a small VM with the right mental model, because every later chapter on Kubernetes is built on it."
+chapter: 1
+duration: "2-3 hours"
+part: foundations
+---
+
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import SharedHost from '../../components/diagrams/ch01/SharedHost.astro';
+import IsolationLadder from '../../components/diagrams/ch01/IsolationLadder.astro';
+import NamespaceView from '../../components/diagrams/ch01/NamespaceView.astro';
+import CgroupBudget from '../../components/diagrams/ch01/CgroupBudget.astro';
+import OverlayLayers from '../../components/diagrams/ch01/OverlayLayers.astro';
+import ContainerRecipe from '../../components/diagrams/ch01/ContainerRecipe.astro';
+
+## What a Process Actually Is
+
+Kubernetes is a system for running containers, so before anything else we need an exact answer to "what is a container?" The common answer, "a lightweight virtual machine", is wrong in a way that will mislead you for years: about security, about performance, about why a Pod looks the way it does. So we start one level lower, with the thing a container is made of: an ordinary **Linux process**.
+
+A **process** is a running instance of a program. When you type `python3 app.py`, the kernel creates a process: it allocates memory, loads the program's code into it, gives it an ID, and starts executing. Inside the kernel, every process is described by a record (on Linux, a `task_struct`) that holds everything the kernel knows about it.
+
+### What the kernel tracks for every process
+
+| Field | What it is | Why it matters later |
+|---|---|---|
+| **PID** | A number that identifies the process | Containers give a process a *different* PID inside than outside (sec 4) |
+| **Memory map** | The address space only this process can read and write | Memory limits and the OOM killer act on this (sec 5) |
+| **Root directory** | Where `/` points for this process | A container's `/` is its image, not the host's disk (sec 6) |
+| **Credentials** | The user and group it runs as, plus capabilities | Decides what it may touch; a container's `root` is not always the host's `root` |
+| **Namespaces** | Which "view" of each kernel resource it belongs to | The core of container isolation (sec 4) |
+| **cgroup** | Which resource-accounting group it belongs to | The core of container resource limits (sec 5) |
+
+Look at the last two rows. Every process on a modern Linux machine already has a set of namespaces and a cgroup, even if you have never heard of either. By default they are simply the same ones that every other process has. That single fact is most of this chapter.
+
+### Shared by default
+
+Run `ps` on any server and you see processes living side by side:
+
+```bash
+$ ps -eo pid,user,comm | head -6
+  PID USER     COMMAND
+    1 root     systemd
+  412 root     sshd
+  988 www-data nginx
+ 1021 postgres postgres
+ 1400 app      billing-api
+```
+
+These processes share far more than the CPU. They share **one PID table** (nginx can list postgres), **one filesystem** (one `/usr/lib` with one version of each library), **one network stack** (only one of them can listen on port 8080), **one hostname**, and **all of the machine's CPU and memory**, handed out first come, first served.
+
+<Diagram caption="Shared by default">
+	<SharedHost />
+</Diagram>
+
+<p class="analogy">Think of a shared flat with no internal walls. Everyone can see everyone else's things, there is one kitchen and one set of shelves, and if one flatmate fills the fridge, nobody else gets to use it.</p>
+
+For a long time this was fine, because a server usually ran one application. The problems start the moment it runs two.
+
+<Takeaway>
+A process is the kernel's unit of execution, and by default every process on a machine shares one view of the system and one pool of resources. Containers do not add a new kind of thing; they change what a process is allowed to see and use.
+</Takeaway>
+
+## The Shared-Machine Problem
+
+Servers are expensive and most of them sit idle. Industry measurements have long put the average utilisation of a dedicated server somewhere around 10 to 20 percent. The obvious fix is to run several applications on one machine. Doing that exposes four separate problems, and it is worth naming each one precisely, because each maps to a different kernel feature later.
+
+### 1. Dependency conflicts
+
+Suppose `billing-api` was built against Python 3.9 and OpenSSL 1.1, and `reports-job` needs Python 3.12 and OpenSSL 3. On one machine there is one `/usr/lib`, and the dynamic linker will load whichever `libssl.so` it finds there. Upgrading the library for one application silently changes it for the other.
+
+#### Why "just install both versions" does not scale
+
+You can, with effort, install two Pythons side by side. But the conflict is not only about language runtimes:
+
+- **System libraries:** `libc`, `libssl`, `libstdc++` and friends are loaded by path, and most software assumes one version per path.
+- **Config files:** two apps that both expect `/etc/myapp.conf` or both write to `/var/run/app.pid` collide.
+- **Package managers:** `apt` and `dnf` track one installed version of each package per machine. Two versions means working around the tool that is supposed to keep the system consistent.
+
+### 2. Noisy neighbours
+
+`reports-job` has a memory leak. Over an afternoon it grows from 200 MiB to 7 GiB. When the machine runs out of memory, the kernel's **out-of-memory (OOM) killer** picks a process to kill so the system can survive. It chooses by a score that roughly favours whoever uses the most memory, but it chooses from *every process on the machine*. If postgres happens to be big at that moment, postgres dies, and the leak in a batch job becomes an outage in your database.
+
+CPU has the same shape of problem: a runaway loop in one app gets whatever CPU time the scheduler gives it, and every other app slows down.
+
+### 3. No walls between tenants
+
+Because every process sees one filesystem and one PID table, a bug in one application is a bug in all of them. If an attacker gets code execution inside `reports-job`, they can list every process, read any file the `app` user can read, and connect to any port bound on localhost, including the database's admin port.
+
+### 4. "It works on my machine"
+
+The last problem shows up when you ship software rather than when you run it. The app passed every test on the developer's laptop and failed in production because production had a different OS release, a different library version, or a missing file. The program was never the unit that needed to be shipped. **The program plus everything around it**, its libraries, its config and its filesystem layout, was.
+
+<Callout title="The crucial framing">
+All four problems have the same root: processes share one view of the machine and one pool of resources. Any solution has to give each application <strong>its own view</strong> (problems 1, 3 and 4) and <strong>its own budget</strong> (problem 2).
+</Callout>
+
+<Takeaway>
+Packing apps onto one machine causes dependency conflicts, noisy neighbours, missing isolation and environment drift. They all come from sharing, so the fix is some form of separation; the question is how heavy that separation needs to be.
+</Takeaway>
+
+## Three Ways to Isolate
+
+There are three broad ways to separate applications, and they trade cost against strength. Seeing all three side by side is the clearest way to understand what a container gives up and what it gains.
+
+<Diagram caption="Three ways to isolate, from heaviest to lightest">
+	<IsolationLadder />
+</Diagram>
+
+### 1. One machine per app
+
+Give each application its own server. Every problem from sec 2 disappears, because nothing is shared. It is also the most expensive answer: you pay for a whole machine to use a fraction of it, and getting a new one takes days of procurement or, at best, minutes of provisioning.
+
+### 2. Virtual machines
+
+A **hypervisor** (KVM, Xen, VMware ESXi, Hyper-V) splits one physical machine into several virtual ones. Each VM gets virtual CPUs, virtual memory and virtual devices, boots its own **guest kernel**, and runs its own OS. The CPU itself helps enforce the boundary through hardware virtualisation extensions (Intel VT-x, AMD-V), so the wall between VMs is strong.
+
+The price is duplication. Every VM carries a full OS on disk (often gigabytes), boots that OS when it starts (tens of seconds to minutes), and runs a kernel that uses memory and CPU even when the app inside is idle. Twenty small services in twenty VMs means twenty kernels.
+
+### 3. Isolate the process, share the kernel
+
+Here is the question that leads to containers: **does the application need its own kernel, or does it only need to believe it is alone?**
+
+For most server software, believing is enough. A web service does not care which kernel schedules it; it cares that it sees its own libraries, its own port 8080, its own hostname, and that a neighbour cannot starve it. The Linux kernel can provide all of that to an ordinary process. There is no second kernel to boot, so the process starts as fast as any other process.
+
+| | One machine per app | Virtual machine | Container |
+|---|---|---|---|
+| **What is isolated** | Everything, physically | Everything above the hypervisor | The process's view and resources |
+| **Kernel** | One per app | One per VM | **One shared by all** |
+| **Start time** | Days to minutes | ~10 s to minutes | Milliseconds to ~1 s |
+| **Overhead per app** | A whole server | A kernel + full OS | Close to zero |
+| **Strength of the wall** | Physical | Strong, hardware-assisted | Good, but one kernel bug can break it |
+| **Typical density** | 1 app per server | Tens per server | Hundreds per server |
+
+<Takeaway>
+A container is the lightest of the three isolation methods: it isolates a process using features of the one kernel everyone shares. That is why it is fast and cheap, and also why its wall is weaker than a VM's.
+</Takeaway>
+
+## Namespaces: Changing What a Process Can See
+
+A **namespace** wraps one kind of global kernel resource so that the processes inside the namespace get their own private copy of it. Processes in different namespaces of the same kind cannot see each other's copy. That is the entire mechanism behind "the container thinks it is alone".
+
+Linux has eight namespace types. Each one is independent, so a process can be isolated in some ways and not others. (Kubernetes uses this: containers in the same Pod deliberately *share* their network namespace, which is why they can talk over `localhost`. Chapter 11 covers this.)
+
+| Namespace | Isolates | What the process sees inside |
+|---|---|---|
+| **pid** | Process IDs | Its own PID tree, starting at PID 1 |
+| **net** | Network interfaces, IPs, routes, ports, firewall rules | Its own `eth0`, its own loopback, its own port 8080 |
+| **mnt** | Mount points | Its own set of mounted filesystems, and its own `/` |
+| **uts** | Hostname and domain name | Its own hostname |
+| **ipc** | System V IPC and POSIX message queues | Only its own shared-memory segments and queues |
+| **user** | User and group IDs | It can be `root` (UID 0) inside while being an unprivileged UID outside |
+| **cgroup** | The visible cgroup hierarchy | Its own cgroup as the root of the tree |
+| **time** | Boot-time and monotonic clocks | Its own clock offsets (rarely used by container runtimes) |
+
+### The same process, two views
+
+The PID namespace is the easiest one to see. When a runtime starts a container, it creates a new PID namespace and puts the first process in it. Inside, that process is PID 1. Outside, the host still gives it an ordinary PID like 23817. Both numbers refer to the same process; they are just two views of it.
+
+<Diagram caption="One process, two PID namespaces">
+	<NamespaceView />
+</Diagram>
+
+<p class="analogy">A namespace works like a one-way mirror. The host stands on the bright side and sees every room; each container stands in its own room and sees only itself.</p>
+
+### See it for yourself
+
+You do not need Docker to make a namespace. `unshare` asks the kernel for new namespaces and runs a command inside them. Run this on any Linux machine or VM (macOS and Windows do not have Linux namespaces; Docker Desktop runs a hidden Linux VM for exactly this reason).
+
+<CodeTabs labels={['Plain Linux', 'Docker', 'Seen from the host']}>
+
+```bash
+# New PID, UTS (hostname) and mount namespaces, running bash.
+# --mount-proc remounts /proc so tools like ps read the new PID namespace.
+sudo unshare --pid --uts --mount --fork --mount-proc bash
+
+# Inside: bash is PID 1 and nothing else exists.
+ps -e
+#   PID TTY          TIME CMD
+#     1 pts/0    00:00:00 bash
+#     8 pts/0    00:00:00 ps
+
+# This hostname change is invisible to the host.
+hostname inside-the-box
+hostname        # inside-the-box
+```
+
+```bash
+# Docker creates the same namespaces (plus net, ipc and cgroup),
+# a root filesystem from an image, and cgroup limits.
+docker run --rm -it --hostname inside-the-box alpine sh
+
+# Inside:
+ps
+# PID   USER     TIME  COMMAND
+#     1 root      0:00 sh
+#     7 root      0:00 ps
+```
+
+```bash
+# From a second terminal on the host, the "isolated" shell is a normal process.
+ps -eo pid,comm | grep bash
+#  23817 bash
+
+# The kernel records its namespaces as links under /proc/<pid>/ns.
+sudo ls -l /proc/23817/ns
+# pid -> 'pid:[4026532611]'    <- different from the host's pid namespace
+# uts -> 'uts:[4026532610]'
+# net -> 'net:[4026531840]'    <- same as the host: we did not ask for a new one
+
+# nsenter joins an existing namespace: this is how 'docker exec' works.
+sudo nsenter --target 23817 --pid --uts --mount ps -e
+```
+
+</CodeTabs>
+
+#### Why PID 1 matters
+
+Inside a PID namespace, the first process becomes PID 1, and PID 1 has two special duties on Linux. It must **reap zombie processes** (children that have exited but whose exit status nobody has collected), and it **does not get default signal handlers**, so a `SIGTERM` that would kill an ordinary process is ignored by PID 1 unless the program installs a handler. Many application programs were never written to be PID 1. This is why containers sometimes ignore `docker stop` for ten seconds until they are force-killed, and why tiny init programs like `tini` exist. Chapter 24 returns to this when we cover graceful shutdown in Kubernetes.
+
+<Takeaway>
+Namespaces control what a process can see. Each of the eight types isolates one kernel resource, and a container is a process placed in a fresh set of them. From the host, it is still a normal process with a normal PID.
+</Takeaway>
+
+## cgroups: Changing What a Process Can Use
+
+Namespaces solve visibility, but a process that cannot *see* its neighbours can still *starve* them. A leaking process in its own PID namespace still allocates from the same physical RAM. The second kernel feature, **control groups (cgroups)**, limits and accounts for resource use.
+
+A **cgroup** is a group of processes with resource rules attached. The kernel exposes cgroups as a filesystem, usually at `/sys/fs/cgroup`. Each directory is a group; the files inside it are its settings and its live usage. Modern distributions use **cgroup v2**, a single unified tree.
+
+| File (cgroup v2) | What it controls | Example |
+|---|---|---|
+| `memory.max` | Hard memory limit. Exceeding it triggers the OOM killer *inside this group only* | `2147483648` (2 GiB) |
+| `memory.high` | Soft limit. The kernel throttles and reclaims memory above it | `1879048192` |
+| `cpu.max` | CPU quota per period: "this much CPU time every N microseconds" | `50000 100000` = half a CPU |
+| `cpu.weight` | Relative share of CPU when there is contention | `100` (default), `200` = twice the share |
+| `pids.max` | Maximum number of processes, which stops fork bombs | `512` |
+| `io.max` | Read/write bandwidth and IOPS limits per device | `8:0 rbps=10485760` |
+
+### The noisy neighbour, fixed
+
+Go back to the leaking `reports-job` from sec 2. Put it in a cgroup with `memory.max` set to 2 GiB. When it reaches 2 GiB, the kernel runs the OOM killer, but it **only chooses victims from inside that cgroup**. The leak kills the leaking program and nothing else.
+
+<Diagram caption="A memory limit turns a node-wide outage into one restarted container">
+	<CgroupBudget />
+</Diagram>
+
+### Try it
+
+<CodeTabs labels={['Plain Linux', 'Docker', 'Seen from the host']}>
+
+```bash
+# Create a cgroup, give it a 100 MiB memory limit, and move this shell into it.
+sudo mkdir /sys/fs/cgroup/demo
+echo $((100 * 1024 * 1024)) | sudo tee /sys/fs/cgroup/demo/memory.max
+echo $$ | sudo tee /sys/fs/cgroup/demo/cgroup.procs
+
+# Now allocate 200 MiB from this shell. The kernel kills it at 100 MiB.
+python3 -c "x = bytearray(200 * 1024 * 1024)"
+# Killed
+
+# The cgroup counted the event.
+cat /sys/fs/cgroup/demo/memory.events
+# oom 1
+# oom_kill 1
+```
+
+```bash
+# Docker writes the same files for you.
+docker run --rm -it --memory 100m --cpus 0.5 python:3.12-alpine \
+  python3 -c "x = bytearray(200 * 1024 * 1024)"
+echo $?
+# 137   <- 128 + 9: the process was killed by SIGKILL from the OOM killer
+```
+
+```bash
+# Find the cgroup Docker created and read its limits.
+CID=$(docker run -d --memory 100m --cpus 0.5 nginx)
+cat /sys/fs/cgroup/system.slice/docker-$CID.scope/memory.max
+# 104857600
+cat /sys/fs/cgroup/system.slice/docker-$CID.scope/cpu.max
+# 50000 100000
+```
+
+</CodeTabs>
+
+<Callout title="Rule of thumb: limits are enforced differently">
+Memory and CPU behave very differently at the limit. Reaching <code>memory.max</code> gets a process <strong>killed</strong>, because memory cannot be taken back without losing data. Reaching <code>cpu.max</code> gets a process <strong>throttled</strong>: it simply waits for the next period. This difference drives most of the advice in Chapter 23 on Kubernetes requests and limits.
+</Callout>
+
+<Takeaway>
+cgroups control what a process can use. They are directories of settings in `/sys/fs/cgroup`; memory over the limit is killed, CPU over the limit is slowed down, and the damage stays inside the group.
+</Takeaway>
+
+## The Root Filesystem: Changing What a Process Starts From
+
+Namespaces and cgroups fix three of the four problems. The remaining two, dependency conflicts and "works on my machine", are about **files**: which libraries, binaries and config the process finds when it starts. The fix is to give the process its own root directory, filled with exactly the files it needs.
+
+### From chroot to pivot_root
+
+Unix has had `chroot` since 1979: it changes where `/` points for a process, so `/usr/lib` resolves to some other directory on disk. Container runtimes use a stronger relative, `pivot_root`, inside a new mount namespace. It swaps the process's root to a new directory and then detaches the old root entirely, so there is no path back to the host's files.
+
+### Images: a root filesystem you can ship
+
+Where does that new root directory come from? From an **image**. An image is a root filesystem packaged as an ordered list of **layers**, each layer a tarball of file changes, plus a small JSON config that says which command to run, which environment variables to set, and which user to run as. Chapter 03 takes images apart byte by byte; here we only need the shape.
+
+When the runtime starts a container, it does not copy those layers. It stacks them using an **overlay filesystem** (`overlayfs`): the image layers form a read-only lower part, a fresh empty writable layer goes on top, and the kernel presents the merged result as the container's `/`.
+
+<Diagram caption="Read-only image layers plus one writable layer">
+	<OverlayLayers />
+</Diagram>
+
+#### Why layering is a deliberate design, not a detail
+
+- **Speed:** starting a container needs no copying, only a mount. A 1 GB image starts as fast as a 5 MB one once it is on the node.
+- **Sharing:** a hundred containers from the same image share one copy of its layers on disk and in the page cache.
+- **Disposability:** every change a container makes goes to its own writable layer, which is deleted with the container. Nothing a container does can damage the image, and every new container starts from a known state.
+- **Reproducibility:** each layer is named by the SHA-256 hash of its contents. The same image reference with the same digest is the same bytes on your laptop and in production, which is what finally kills "works on my machine".
+
+<Callout title="Where this matters for you" kind="warn">
+Because the writable layer is thrown away, <strong>anything written inside a container's filesystem is lost when the container is replaced</strong>. In Kubernetes containers are replaced all the time: on every deploy, every node drain, every crash. Data that must survive belongs in a volume (Chapter 21), never in the container's own filesystem.
+</Callout>
+
+<Takeaway>
+The root filesystem controls what a process starts from. An image supplies it as stacked, content-addressed, read-only layers, with one throwaway writable layer on top.
+</Takeaway>
+
+## Putting It Together: A Container by Hand
+
+We now have all three ingredients. A **container** is not a kernel object; there is no `create_container()` system call. It is the name we give to an ordinary process that has been set up in a particular way.
+
+<Diagram caption="The whole recipe">
+	<ContainerRecipe />
+</Diagram>
+
+This is, in order, what a low-level runtime such as `runc` does every time Kubernetes starts a container:
+
+<Steps>
+
+1. **Prepare the root filesystem.** Mount the image layers and a fresh writable layer with overlayfs, producing one directory that will become `/`.
+2. **Create the cgroup.** Make a directory under `/sys/fs/cgroup` and write the memory, CPU and PID limits into it.
+3. **Clone a process into new namespaces.** Call `clone()` with flags for new pid, net, mnt, uts, ipc and cgroup namespaces (and often user). The child process now lives in fresh, empty views.
+4. **Join the cgroup.** Write the child's PID into the cgroup's `cgroup.procs` file. From this moment its resource use is counted and capped.
+5. **Switch the root.** Inside the new mount namespace, mount `/proc`, `/dev` and `/sys`, then `pivot_root` into the prepared directory and detach the old root.
+6. **Drop privileges.** Remove Linux capabilities the app does not need, apply a seccomp filter that blocks dangerous system calls, and switch to the configured user.
+7. **Exec the program.** Replace the setup code with the image's command, such as `python3 app.py`. That program is now PID 1 in its namespace, and the container is running.
+
+</Steps>
+
+You can reproduce the important parts in about a dozen lines of shell:
+
+```bash
+# 1. A root filesystem: unpack a tiny Alpine image into a directory.
+mkdir -p /tmp/box/rootfs
+curl -sL https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.3-x86_64.tar.gz \
+  | sudo tar -xz -C /tmp/box/rootfs
+
+# 2. A cgroup with a 64 MiB memory cap and a 32-process cap.
+sudo mkdir -p /sys/fs/cgroup/box
+echo 67108864 | sudo tee /sys/fs/cgroup/box/memory.max
+echo 32       | sudo tee /sys/fs/cgroup/box/pids.max
+
+# 3-7. New namespaces, join the cgroup, switch root, run a shell.
+sudo unshare --pid --net --uts --ipc --mount --fork \
+  sh -c 'echo $$ > /sys/fs/cgroup/box/cgroup.procs &&
+         hostname box &&
+         exec chroot /tmp/box/rootfs /bin/sh -c "mount -t proc proc /proc && exec /bin/sh"'
+
+# You are now in a container: Alpine's files, PID 1, no network, 64 MiB of memory.
+```
+
+This handmade container skips steps that a real runtime would not skip (`chroot` instead of `pivot_root`, no capability dropping, no seccomp), so do not use it for anything real. It is here to prove the point: **Docker, containerd, CRI-O and Kubernetes all end with these same system calls.**
+
+<Takeaway>
+There is no such thing as a container in the kernel. A runtime builds one from a root filesystem, a cgroup and a set of namespaces, then executes your program inside them.
+</Takeaway>
+
+## What a Container Is Not
+
+The right mental model also tells you what containers do *not* give you. Each of these misunderstandings causes real incidents.
+
+### Not a security boundary as strong as a VM
+
+Every container on a node makes system calls into **the same kernel**. A kernel vulnerability reachable from inside a container can let a process escape into the host, and from there into every other container on the node. Capabilities, seccomp, AppArmor/SELinux and user namespaces shrink that attack surface, but they do not remove it.
+
+<Callout title="Choosing the right tool" kind="warn">
+If you run code you do not trust, such as customer-supplied functions or untrusted builds, a plain container is not enough on its own. Use a sandbox that adds a kernel boundary: gVisor intercepts system calls in a user-space kernel, and Kata Containers and Firecracker run each workload in a tiny VM. AWS Fargate and Lambda use Firecracker microVMs for exactly this reason.
+</Callout>
+
+### Not a small VM
+
+There is no guest OS to log into, no `systemd`, no cron, and usually no SSH. A container runs one main process, and when that process exits, the container exits. Trying to treat a container like a VM, by running several services under a supervisor or patching it in place, fights the model that Kubernetes depends on: replace, do not repair.
+
+### Not a portable binary for every platform
+
+A container image built for `linux/amd64` contains x86-64 machine code and needs a Linux kernel on an x86-64 CPU. It will not run on an ARM node (such as AWS Graviton) unless the image was also built for `linux/arm64`. Multi-architecture images solve this, and Chapter 42 covers them when we move workloads to Graviton to save cost.
+
+### Not persistent
+
+As sec 6 showed, the writable layer dies with the container. Logs written to files inside it, uploads saved to local disk, and SQLite databases in `/app/data` all vanish on the next deploy.
+
+<Takeaway>
+A container is a process sharing the host's kernel. It is not as isolated as a VM, not a place to keep data, and not portable across CPU architectures unless you build it to be.
+</Takeaway>
+
+## From One Container to a Fleet
+
+Containers solved packaging and isolation. You can now build an image once and run it anywhere there is a Linux kernel, in milliseconds, at high density. But look at what `docker run` actually does: it starts **one container, on one machine, once**, and then its job is over.
+
+Real systems ask harder questions:
+
+| Question | What has to answer it |
+|---|---|
+| You have 300 containers and 40 machines. **Which container runs where?** | Something that knows every machine's free CPU and memory, and places work to fit |
+| A machine dies at 3 a.m. **Who restarts its containers elsewhere?** | Something that notices the failure and acts without a human |
+| `billing-api` runs as 12 copies whose IPs change on every restart. **How does anything find it?** | Stable names and addresses in front of moving targets |
+| You ship version 2. **How do you replace 12 copies without dropping requests?** | A controlled, observable, reversible rollout |
+| Traffic doubles at noon. **Who adds copies, and who adds machines?** | Autoscaling for containers and for nodes |
+
+None of these is about a single container. They are about keeping a whole fleet in the shape you want while machines fail, code changes and load moves. That is the job of an **orchestrator**, and the specific idea Kubernetes uses to do that job, the control loop, is what Part II of this course is about. Chapter 05 sets up the problem in detail; Chapter 06 introduces the loop.
+
+<Takeaway>
+A container is a normal Linux process with a private view of the system (namespaces), a resource budget (cgroups) and its own root filesystem (an image). It shares the host's kernel. Everything Kubernetes does, from Pods to Karpenter, is built on top of this one idea.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this (on the node) |
+|---|---|
+| Which namespaces a process is in | `sudo ls -l /proc/<pid>/ns` |
+| Run a command inside a container's namespaces | `sudo nsenter --target <pid> --all <command>` |
+| Which cgroup a process is in | `cat /proc/<pid>/cgroup` |
+| A container's memory limit and current use | `cat /sys/fs/cgroup/<path>/memory.max memory.current` |
+| Whether a container was OOM-killed | `cat /sys/fs/cgroup/<path>/memory.events` (look for `oom_kill`) |
+| Whether a container is being CPU-throttled | `cat /sys/fs/cgroup/<path>/cpu.stat` (look for `nr_throttled`) |
+| A container's root filesystem mounts | `sudo cat /proc/<pid>/mountinfo \| grep overlay` |
+| The host PID of a Docker container | `docker inspect -f '{{.State.Pid}}' <container>` |
+| The host PID of a container on a Kubernetes node | `sudo crictl inspect <container-id> \| grep -m1 '"pid"'` |
+
+### Check yourself
+
+1. Two apps on one server conflict even when they are written in the same language. Name two shared things that cause it.
+2. What does a VM have that a container does not, and what does that cost in start time and memory?
+3. A container hits its memory limit and another hits its CPU limit. What happens to each, and why are they different?
+4. Run the "Plain Linux" namespace example. From the host, how would you prove the shell is in a different PID namespace but the same network namespace?
+5. Why does data written to `/app/uploads` inside a container disappear after a deploy?

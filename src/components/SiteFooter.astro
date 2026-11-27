@@ -1,0 +1,43 @@
+---
+import { SITE } from '../data/parts';
+---
+
+<footer class="site-footer">
+	<div class="inner">
+		<p class="quote">“Understand the loop, and every Kubernetes object starts to look obvious.”</p>
+		<p class="meta">
+			Written by {SITE.author} · <a href={SITE.repo}>Source on GitHub</a> · Free to read
+		</p>
+	</div>
+</footer>
+
+<style>
+	.site-footer {
+		border-top: 1px solid var(--line);
+		margin-top: var(--space-9);
+	}
+	.inner {
+		max-width: 72rem;
+		margin-inline: auto;
+		padding: var(--space-7) clamp(1rem, 4vw, 2rem);
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: space-between;
+		gap: var(--space-4);
+	}
+	.quote {
+		margin: 0;
+		font-family: var(--font-prose);
+		font-style: italic;
+		font-size: var(--text-lg);
+		color: var(--ink-2);
+	}
+	.meta {
+		margin: 0;
+		font-size: var(--text-sm);
+		color: var(--ink-3);
+	}
+	.meta a {
+		color: var(--ink-2);
+	}
+</style>

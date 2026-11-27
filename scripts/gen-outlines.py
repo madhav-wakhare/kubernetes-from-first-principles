@@ -1,6 +1,6 @@
-"""Generate outline chapters for the k8s-from-first-principles site.
+"""Generate outline chapters for the Kubernetes from First Principles site.
 
-Usage: python3 -I gen_stubs.py <docs_dir>
+Usage: python3 scripts/gen-outlines.py src/content/chapters
 Skips any chapter file that already exists so hand-written chapters are kept.
 """
 import json
@@ -322,39 +322,24 @@ PARTS = [
 ]
 
 n = 0
-for directory, chapters in PARTS:
-    os.makedirs(os.path.join(DOCS, directory), exist_ok=True)
+for part, chapters in PARTS:
     for slug, title, duration, description, sections in chapters:
         n += 1
         num = f"{n:02d}"
-        path = os.path.join(DOCS, directory, f"{num}-{slug}.mdx")
+        path = os.path.join(DOCS, f"{num}-{slug}.mdx")
         if os.path.exists(path) or not sections:
             continue
-        body_sections = "\n".join(
-            f"## {i}. {s}\n\n_To be written._\n" for i, s in enumerate(sections, 1)
-        )
+        body = "\n".join(f"## {s}\n\n_To be written._\n" for s in sections)
         with open(path, "w") as f:
-            f.write(f"""---
-title: {json.dumps(title)}
-description: {json.dumps(description)}
-chapter: "{num}"
-duration: {json.dumps(duration)}
-status: outline
-sidebar:
-  label: {json.dumps(num + " · " + title, ensure_ascii=False)}
----
-
-import {{ Aside }} from '@astrojs/starlight/components';
-
-{description}
-
-<Aside type="note" title="This chapter is an outline">
-The sections below are the plan for this chapter. The full text has not been written yet.
-</Aside>
-
-{body_sections}
-## The one takeaway
-
-_To be written._
-""")
+            f.write(
+                "---\n"
+                f"title: {json.dumps(title)}\n"
+                f"summary: {json.dumps(description)}\n"
+                f"chapter: {n}\n"
+                f"duration: {json.dumps(duration)}\n"
+                f"part: {part}\n"
+                "status: outline\n"
+                "---\n\n"
+                f"{body}"
+            )
 print(f"{n} chapters planned")

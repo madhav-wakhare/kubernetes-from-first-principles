@@ -1,0 +1,33 @@
+---
+import Base from '../layouts/Base.astro';
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+---
+
+<Base title="Page not found · Kubernetes from First Principles" description="This page does not exist.">
+	<div class="nf">
+		<p class="eyebrow"><span class="accent">404 · Not found</span></p>
+		<h1>This Pod was evicted.</h1>
+		<p>The page you asked for does not exist, or it moved when the course was reorganised.</p>
+		<a class="btn btn-primary" href={base}>Back to all chapters</a>
+	</div>
+</Base>
+
+<style>
+	.nf {
+		max-width: 40rem;
+		margin: 0 auto;
+		padding: var(--space-9) var(--space-4);
+	}
+	h1 {
+		font-size: var(--text-3xl);
+		letter-spacing: -0.035em;
+		line-height: var(--leading-tight);
+		margin: var(--space-4) 0;
+	}
+	p:not(.eyebrow) {
+		font-family: var(--font-prose);
+		font-size: var(--text-lg);
+		color: var(--ink-2);
+		margin: 0 0 var(--space-6);
+	}
+</style>

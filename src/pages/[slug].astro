@@ -1,0 +1,444 @@
+---
+import { getCollection, render } from 'astro:content';
+import Base from '../layouts/Base.astro';
+import Callout from '../components/mdx/Callout.astro';
+import { PARTS, SITE } from '../data/parts';
+
+export async function getStaticPaths() {
+	const chapters = (await getCollection('chapters')).sort((a, b) => a.data.chapter - b.data.chapter);
+	return chapters.map((entry, i) => ({
+		params: { slug: entry.id },
+		props: { entry, prev: chapters[i - 1], next: chapters[i + 1], total: chapters.length },
+	}));
+}
+
+const { entry, prev, next } = Astro.props;
+const { Content, headings } = await render(entry);
+const { title, summary, chapter, duration, part: partKey, status } = entry.data;
+const part = PARTS.find((p) => p.key === partKey)!;
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const pad = (n: number) => String(n).padStart(2, '0');
+const num = pad(chapter);
+
+// Rail table of contents: numbered h2s with their h3s nested underneath.
+type Item = { slug: string; text: string; children: { slug: string; text: string }[] };
+const toc: Item[] = [];
+for (const h of headings) {
+	if (h.depth === 2) toc.push({ slug: h.slug, text: h.text, children: [] });
+	else if (h.depth === 3 && toc.length) toc[toc.length - 1].children.push({ slug: h.slug, text: h.text });
+}
+
+const pageTitle = `${title} · Chapter ${num} · Kubernetes from First Principles`;
+const url = new URL(Astro.url.pathname, Astro.site).toString();
+const jsonLd = {
+	'@context': 'https://schema.org',
+	'@type': 'TechArticle',
+	headline: title,
+	description: summary,
+	url,
+	author: { '@type': 'Person', name: SITE.author },
+	isPartOf: { '@type': 'Course', name: SITE.title, url: new URL(base, Astro.site).toString() },
+	timeRequired: duration,
+	educationalLevel: 'Beginner to advanced',
+	about: ['Kubernetes', 'Containers', 'Cloud native', partKey.startsWith('eks') || partKey === 'advanced-aws' ? 'Amazon EKS' : 'Kubernetes fundamentals'],
+};
+---
+
+<Base title={pageTitle} description={summary} crumb={`Chapter ${num}`} currentSlug={entry.id} ogType="article" jsonLd={jsonLd}>
+	<div class="chapter-layout">
+		<aside class="rail" aria-label="On this page">
+			<div class="rail-inner">
+				<a class="back" href={base}>
+					<svg viewBox="0 0 16 16" aria-hidden="true"><line x1="13" y1="8" x2="3" y2="8" /><polyline points="7,4 3,8 7,12" /></svg>
+					Back
+				</a>
+				<details class="toc" open>
+					<summary class="toc-label">On this page</summary>
+					<ol>
+						{toc.map((item, i) => (
+							<li>
+								<a href={`#${item.slug}`} data-toc={item.slug}>
+									<span class="toc-num">{pad(i + 1)}</span>
+									<span>{item.text}</span>
+								</a>
+								{item.children.length > 0 && (
+									<ol class="toc-sub">
+										{item.children.map((c) => (
+											<li>
+												<a href={`#${c.slug}`} data-toc={c.slug}>
+													{c.text}
+												</a>
+											</li>
+										))}
+									</ol>
+								)}
+							</li>
+						))}
+					</ol>
+				</details>
+			</div>
+		</aside>
+
+		<div class="chapter-main">
+			<header class="chapter-head">
+				<p class="eyebrow">
+					<span class="accent">Chapter {num}</span>
+					<span class="dot" aria-hidden="true"></span>
+					<span>{duration}</span>
+					{status === 'outline' && <span class="badge">Outline</span>}
+				</p>
+				<h1 class="chapter-title">{title}</h1>
+				<p class="chapter-summary">{summary}</p>
+				<p class="part-label">Part {part.numeral} / {part.title}</p>
+			</header>
+
+			<article class="prose" data-pagefind-body data-chapter={entry.id}>
+				{status === 'outline' && (
+					<Callout title="This chapter is an outline" kind="warn">
+						<p>
+							The sections below are the plan for this chapter. The full text is being written. Until then, use the section list to see what the chapter will cover.
+						</p>
+					</Callout>
+				)}
+				<Content />
+			</article>
+
+			<div class="chapter-foot">
+				<label class="complete-toggle">
+					<input type="checkbox" data-complete-toggle data-chapter-id={entry.id} />
+					<span>Mark this chapter complete</span>
+				</label>
+				<nav class="chapter-nav" aria-label="Chapter navigation">
+					{prev ? (
+						<a class="nav-card is-prev" href={`${base}${prev.id}/`} rel="prev">
+							<span class="nav-dir">← Previous</span>
+							<span class="nav-title">{prev.data.title}</span>
+						</a>
+					) : (
+						<span class="nav-card is-empty" aria-hidden="true" />
+					)}
+					{next ? (
+						<a class="nav-card is-next" href={`${base}${next.id}/`} rel="next">
+							<span class="nav-dir">Next →</span>
+							<span class="nav-title">{next.data.title}</span>
+						</a>
+					) : (
+						<span class="nav-card is-empty" aria-hidden="true" />
+					)}
+				</nav>
+			</div>
+		</div>
+	</div>
+</Base>
+
+<script>
+	const article = document.querySelector<HTMLElement>('article.prose')!;
+	const chapterId = article.dataset.chapter!;
+	const title = document.querySelector('.chapter-title')?.textContent ?? '';
+	const num = document.querySelector('.chapter-head .accent')?.textContent ?? '';
+
+	// --- Completion toggle -------------------------------------------------
+	const DONE = 'kfp:done';
+	const readDone = (): string[] => {
+		try {
+			return JSON.parse(localStorage.getItem(DONE) || '[]');
+		} catch {
+			return [];
+		}
+	};
+	const box = document.querySelector<HTMLInputElement>('[data-complete-toggle]')!;
+	box.checked = readDone().includes(chapterId);
+	box.addEventListener('change', () => {
+		const set = new Set(readDone());
+		box.checked ? set.add(chapterId) : set.delete(chapterId);
+		try {
+			localStorage.setItem(DONE, JSON.stringify([...set]));
+		} catch {}
+	});
+
+	// --- Scroll spy for the rail, and "continue reading" bookmark ---------
+	const links = new Map<string, HTMLAnchorElement>();
+	document.querySelectorAll<HTMLAnchorElement>('[data-toc]').forEach((a) => links.set(a.dataset.toc!, a));
+	const heads = [...article.querySelectorAll<HTMLElement>('h2[id], h3[id]')];
+	let current: string | null = null;
+
+	function setActive(id: string) {
+		if (id === current) return;
+		current = id;
+		links.forEach((a) => a.classList.remove('active'));
+		const link = links.get(id);
+		if (!link) return;
+		link.classList.add('active');
+		const rail = document.querySelector('.rail-inner');
+		if (rail && getComputedStyle(rail).overflowY === 'auto') {
+			const r = link.getBoundingClientRect();
+			const rr = rail.getBoundingClientRect();
+			if (r.top < rr.top + 60 || r.bottom > rr.bottom - 60) link.scrollIntoView({ block: 'center' });
+		}
+		try {
+			localStorage.setItem('kfp:last', JSON.stringify({ id: chapterId, hash: id, label: `${num.replace('Chapter ', 'Ch. ')} → ${link.textContent?.trim()}`, title }));
+		} catch {}
+	}
+
+	function onScroll() {
+		const offset = 140;
+		let active = heads[0]?.id;
+		for (const h of heads) {
+			if (h.getBoundingClientRect().top - offset <= 0) active = h.id;
+			else break;
+		}
+		if (active) setActive(active);
+	}
+	let ticking = false;
+	addEventListener(
+		'scroll',
+		() => {
+			if (!ticking) {
+				ticking = true;
+				requestAnimationFrame(() => {
+					onScroll();
+					ticking = false;
+				});
+			}
+		},
+		{ passive: true },
+	);
+	onScroll();
+
+	// On narrow screens the table of contents starts collapsed.
+	const toc = document.querySelector<HTMLDetailsElement>('details.toc');
+	if (toc && matchMedia('(max-width: 1023px)').matches) toc.open = false;
+	toc?.addEventListener('click', (e) => {
+		if ((e.target as HTMLElement).closest('a') && matchMedia('(max-width: 1023px)').matches) toc.open = false;
+	});
+</script>
+
+<style>
+	.chapter-layout {
+		display: grid;
+		grid-template-columns: var(--rail) minmax(0, 1fr);
+		gap: clamp(2rem, 4vw, 4rem);
+		max-width: 86rem;
+		margin-inline: auto;
+		padding-inline: clamp(1rem, 3vw, 1.5rem);
+	}
+
+	/* Left rail */
+	.rail-inner {
+		position: sticky;
+		top: var(--header-h);
+		max-height: calc(100dvh - var(--header-h));
+		overflow-y: auto;
+		padding: var(--space-6) var(--space-2) var(--space-7) 0;
+		scrollbar-width: thin;
+	}
+	.back {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2);
+		margin-bottom: var(--space-5);
+		font-size: var(--text-sm);
+		color: var(--ink-2);
+		text-decoration: none;
+	}
+	.back:hover {
+		color: var(--ink);
+	}
+	.back svg {
+		width: 15px;
+		height: 15px;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.6;
+		stroke-linecap: round;
+	}
+	.toc-label {
+		list-style: none;
+		margin-bottom: var(--space-3);
+		font-family: var(--font-mono);
+		font-size: var(--text-2xs);
+		font-weight: 600;
+		letter-spacing: var(--tracking-caps);
+		text-transform: uppercase;
+		color: var(--ink-3);
+		cursor: default;
+	}
+	.toc-label::-webkit-details-marker {
+		display: none;
+	}
+	.toc ol {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+	}
+	.toc a {
+		display: flex;
+		gap: var(--space-3);
+		padding: 0.35rem var(--space-3);
+		border-radius: var(--radius-sm);
+		font-size: var(--text-sm);
+		line-height: 1.4;
+		color: var(--ink-2);
+		text-decoration: none;
+	}
+	.toc a:hover {
+		color: var(--ink);
+	}
+	.toc a.active {
+		background: var(--accent-bg);
+		color: var(--accent);
+	}
+	.toc-num {
+		font-family: var(--font-mono);
+		font-size: var(--text-2xs);
+		color: var(--ink-3);
+		padding-top: 0.2em;
+	}
+	.toc a.active .toc-num {
+		color: var(--accent);
+	}
+	.toc-sub a {
+		padding-left: 2.6rem;
+		font-size: var(--text-xs);
+		color: var(--ink-3);
+	}
+
+	/* Main column */
+	.chapter-main {
+		min-width: 0;
+		padding-top: clamp(2rem, 6vw, 4.5rem);
+	}
+	.chapter-head {
+		max-width: var(--measure);
+		margin-bottom: var(--space-6);
+	}
+	.badge {
+		margin-left: var(--space-2);
+		padding: 0.1rem 0.5rem;
+		border: 1px solid var(--line-2);
+		border-radius: 999px;
+		font-size: var(--text-2xs);
+		color: var(--ink-3);
+	}
+	.chapter-title {
+		margin: var(--space-4) 0 var(--space-5);
+		font-size: var(--text-3xl);
+		font-weight: 660;
+		line-height: var(--leading-tight);
+		letter-spacing: -0.035em;
+		text-wrap: balance;
+	}
+	.chapter-summary {
+		margin: 0;
+		font-family: var(--font-prose);
+		font-size: var(--text-lead);
+		line-height: 1.45;
+		color: var(--ink-2);
+	}
+	.part-label {
+		margin: var(--space-7) 0 0;
+		font-family: var(--font-prose);
+		font-size: var(--text-lg);
+		color: var(--ink-3);
+	}
+
+	/* Foot: complete toggle + prev/next */
+	.chapter-foot {
+		max-width: var(--measure);
+		margin-top: var(--space-9);
+		padding-top: var(--space-6);
+		border-top: 1px solid var(--line);
+	}
+	.complete-toggle {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-3);
+		font-size: var(--text-sm);
+		color: var(--ink-2);
+		cursor: pointer;
+	}
+	.complete-toggle input {
+		width: 18px;
+		height: 18px;
+		accent-color: var(--accent);
+	}
+	.chapter-nav {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: var(--space-4);
+		margin-top: var(--space-6);
+	}
+	.nav-card {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		padding: var(--space-4) var(--space-5);
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+		text-decoration: none;
+		transition: border-color 0.15s;
+	}
+	a.nav-card:hover {
+		border-color: var(--accent);
+	}
+	.is-next {
+		text-align: right;
+	}
+	.is-empty {
+		border: 0;
+	}
+	.nav-dir {
+		font-family: var(--font-mono);
+		font-size: var(--text-2xs);
+		letter-spacing: var(--tracking-caps);
+		text-transform: uppercase;
+		color: var(--ink-3);
+	}
+	.nav-title {
+		font-weight: 600;
+	}
+
+	@media (max-width: 1023px) {
+		.chapter-layout {
+			grid-template-columns: minmax(0, 1fr);
+			gap: 0;
+		}
+		.rail-inner {
+			position: static;
+			max-height: none;
+			padding: var(--space-4) 0 0;
+		}
+		.back {
+			margin-bottom: var(--space-3);
+		}
+		.toc {
+			border: 1px solid var(--line);
+			border-radius: var(--radius);
+			background: var(--surface);
+		}
+		.toc-label {
+			margin: 0;
+			padding: var(--space-3) var(--space-4);
+			cursor: pointer;
+		}
+		.toc[open] .toc-label {
+			border-bottom: 1px solid var(--line);
+		}
+		.toc > ol {
+			padding: var(--space-2);
+			max-height: 60vh;
+			overflow-y: auto;
+		}
+		.chapter-main {
+			padding-top: var(--space-6);
+		}
+	}
+	@media (max-width: 560px) {
+		.chapter-nav {
+			grid-template-columns: 1fr;
+		}
+		.is-empty {
+			display: none;
+		}
+	}
+</style>

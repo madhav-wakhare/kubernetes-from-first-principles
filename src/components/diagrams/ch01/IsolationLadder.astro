@@ -1,0 +1,53 @@
+<svg viewBox="0 0 720 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Three ways to isolate apps: one machine per app, virtual machines with a guest kernel each, and containers sharing one kernel">
+	<defs>
+		<linearGradient id="ch01-acc" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<g class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2" text-anchor="middle">
+		<text x="120" y="18">1 / ONE MACHINE PER APP</text>
+		<text x="360" y="18">2 / VIRTUAL MACHINES</text>
+		<text x="600" y="18">3 / CONTAINERS</text>
+	</g>
+
+	<!-- Column 1 -->
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<rect x="20" y="34" width="95" height="40" rx="8" fill="url(#ch01-acc)" /><text x="67" y="58" fill="var(--dg-on-accent)">app A</text>
+		<rect x="125" y="34" width="95" height="40" rx="8" fill="url(#ch01-acc)" /><text x="172" y="58" fill="var(--dg-on-accent)">app B</text>
+		<rect x="20" y="80" width="95" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="67" y="104">OS + kernel</text>
+		<rect x="125" y="80" width="95" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="172" y="104">OS + kernel</text>
+		<rect x="20" y="126" width="95" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="67" y="150">server</text>
+		<rect x="125" y="126" width="95" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="172" y="150">server</text>
+	</g>
+
+	<!-- Column 2 -->
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<rect x="260" y="34" width="95" height="40" rx="8" fill="url(#ch01-acc)" /><text x="307" y="58" fill="var(--dg-on-accent)">app A</text>
+		<rect x="365" y="34" width="95" height="40" rx="8" fill="url(#ch01-acc)" /><text x="412" y="58" fill="var(--dg-on-accent)">app B</text>
+		<rect x="260" y="80" width="95" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="307" y="98">guest OS</text><text x="307" y="112" class="mono" font-size="10" font-weight="400" fill="var(--dg-ink-2)">+ kernel</text>
+		<rect x="365" y="80" width="95" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="412" y="98">guest OS</text><text x="412" y="112" class="mono" font-size="10" font-weight="400" fill="var(--dg-ink-2)">+ kernel</text>
+		<rect x="260" y="126" width="200" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-info)" /><text x="360" y="150" fill="var(--dg-info)">hypervisor</text>
+		<rect x="260" y="172" width="200" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="360" y="196">one server</text>
+	</g>
+
+	<!-- Column 3 -->
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<rect x="500" y="34" width="62" height="40" rx="8" fill="url(#ch01-acc)" /><text x="531" y="58" fill="var(--dg-on-accent)">A</text>
+		<rect x="569" y="34" width="62" height="40" rx="8" fill="url(#ch01-acc)" /><text x="600" y="58" fill="var(--dg-on-accent)">B</text>
+		<rect x="638" y="34" width="62" height="40" rx="8" fill="url(#ch01-acc)" /><text x="669" y="58" fill="var(--dg-on-accent)">C</text>
+		<rect x="500" y="80" width="200" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ok)" /><text x="600" y="98" fill="var(--dg-ok)">namespaces + cgroups</text><text x="600" y="112" class="mono" font-size="10" font-weight="400" fill="var(--dg-ink-2)">features of the one kernel</text>
+		<rect x="500" y="126" width="200" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="600" y="150">one OS + one kernel</text>
+		<rect x="500" y="172" width="200" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="600" y="196">one server</text>
+	</g>
+
+	<line x1="20" y1="240" x2="700" y2="240" stroke="var(--dg-line)" />
+	<g font-size="11.5" fill="var(--dg-ink-2)" text-anchor="middle" class="mono">
+		<text x="120" y="266">start: days to weeks</text>
+		<text x="120" y="286">cost: a whole server each</text>
+		<text x="120" y="306">wall: physical</text>
+		<text x="360" y="266">start: 10s to minutes</text>
+		<text x="360" y="286">cost: a kernel + OS each</text>
+		<text x="360" y="306">wall: hardware-assisted</text>
+		<text x="600" y="266">start: under a second</text>
+		<text x="600" y="286">cost: almost nothing</text>
+		<text x="600" y="306" fill="var(--dg-warn)">wall: one shared kernel</text>
+	</g>
+</svg>

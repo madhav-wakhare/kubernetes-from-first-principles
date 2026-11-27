@@ -1,0 +1,27 @@
+<svg viewBox="0 0 720 230" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A node with 8 GiB of memory: one container capped at 2 GiB is killed when it reaches the cap, while others keep running">
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">NODE MEMORY · 8 GiB</text>
+	<rect x="20" y="34" width="680" height="44" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="20" y="34" width="170" height="44" rx="8" fill="var(--dg-info)" opacity="0.85" />
+	<text x="105" y="61" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">api · 2 GiB cap</text>
+	<rect x="194" y="34" width="255" height="44" rx="8" fill="var(--dg-ok)" opacity="0.85" />
+	<text x="321" y="61" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">postgres · 3 GiB cap</text>
+	<rect x="453" y="34" width="170" height="44" rx="8" fill="url(#ch01-leak)" />
+	<defs><linearGradient id="ch01-leak" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient></defs>
+	<text x="538" y="61" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">reports · 2 GiB cap</text>
+	<text x="661" y="61" text-anchor="middle" font-size="11" fill="var(--dg-ink-2)" class="mono">free</text>
+
+	<g class="mono" font-size="11.5" fill="var(--dg-ink-2)">
+		<text x="20" y="112">reports has a memory leak. Its usage climbs:</text>
+	</g>
+	<g font-size="12" class="mono">
+		<rect x="20" y="126" width="480" height="22" rx="5" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<rect x="20" y="126" width="480" height="22" rx="5" fill="var(--dg-accent)" opacity="0.25" />
+		<rect x="20" y="126" width="480" height="22" rx="5" fill="none" stroke="var(--dg-accent)" />
+		<text x="30" y="142" fill="var(--dg-ink)">memory.current  →  2 GiB  =  memory.max</text>
+		<text x="520" y="142" fill="var(--dg-accent)" font-weight="700">OOM kill: reports only</text>
+	</g>
+	<g font-size="12" class="mono" fill="var(--dg-ok)">
+		<text x="20" y="184">api and postgres never notice. Without the cap,</text>
+		<text x="20" y="204" fill="var(--dg-ink-2)">the kernel would pick a victim from the whole node, and it might be postgres.</text>
+	</g>
+</svg>

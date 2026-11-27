@@ -1,0 +1,88 @@
+---
+// Children are fenced code blocks, in the same order as `labels`.
+// Picking a tab picks the same label in every other tab group on the site.
+interface Props {
+	labels: string[];
+}
+const { labels } = Astro.props;
+---
+
+<div class="codeblock" data-labels={JSON.stringify(labels)}>
+	<div class="code-bar" role="tablist">
+		{labels.map((l, i) => (
+			<button type="button" class:list={['code-tab', { on: i === 0 }]} role="tab" aria-selected={i === 0 ? 'true' : 'false'} data-label={l}>
+				{l}
+			</button>
+		))}
+	</div>
+	<div class="code-panels"><slot /></div>
+</div>
+
+<script>
+	const KEY = 'kfp:tab';
+	function select(group: Element, label: string) {
+		const tabs = [...group.querySelectorAll<HTMLButtonElement>('.code-tab')];
+		const idx = tabs.findIndex((t) => t.dataset.label === label);
+		if (idx < 0) return;
+		tabs.forEach((t, i) => {
+			t.classList.toggle('on', i === idx);
+			t.setAttribute('aria-selected', String(i === idx));
+		});
+		[...group.querySelectorAll(':scope > .code-panels > pre')].forEach((p, i) => ((p as HTMLElement).hidden = i !== idx));
+	}
+	const groups = document.querySelectorAll('.codeblock');
+	let saved: string | null = null;
+	try {
+		saved = localStorage.getItem(KEY);
+	} catch {}
+	groups.forEach((g) => {
+		select(g, saved && g.querySelector(`[data-label="${CSS.escape(saved)}"]`) ? saved : JSON.parse((g as HTMLElement).dataset.labels!)[0]);
+		g.querySelectorAll<HTMLButtonElement>('.code-tab').forEach((t) =>
+			t.addEventListener('click', () => {
+				const label = t.dataset.label!;
+				groups.forEach((other) => select(other, label));
+				try {
+					localStorage.setItem(KEY, label);
+				} catch {}
+			}),
+		);
+	});
+</script>
+
+<style>
+	.codeblock {
+		border: 1px solid var(--code-line);
+		border-radius: var(--radius);
+		background: var(--code-bg);
+		overflow: hidden;
+	}
+	.code-bar {
+		display: flex;
+		gap: var(--space-1);
+		padding: var(--space-2) var(--space-2) 0;
+		border-bottom: 1px solid var(--code-line);
+		overflow-x: auto;
+	}
+	.code-tab {
+		padding: 0.45rem 0.8rem;
+		border: 0;
+		border-bottom: 2px solid transparent;
+		background: none;
+		color: var(--code-ink-2);
+		font: 500 var(--text-xs) / 1 var(--font-ui);
+		white-space: nowrap;
+		cursor: pointer;
+	}
+	.code-tab:hover {
+		color: var(--code-ink);
+	}
+	.code-tab.on {
+		color: var(--code-ink);
+		border-bottom-color: var(--accent);
+	}
+	.code-panels :global(pre) {
+		margin: 0 !important;
+		border: 0 !important;
+		border-radius: 0 !important;
+	}
+</style>

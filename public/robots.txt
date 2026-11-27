@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://madhav-wakhare.github.io/kubernetes-from-first-principles/sitemap-index.xml

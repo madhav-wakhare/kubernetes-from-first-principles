@@ -1,0 +1,69 @@
+---
+interface Props {
+	title: string;
+	kind?: 'info' | 'warn' | 'ok';
+}
+const { title, kind = 'info' } = Astro.props;
+---
+
+<aside class={`callout is-${kind}`}>
+	<p class="callout-title">
+		{kind === 'warn' ? (
+			<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3 18 17H2Z" /><line x1="10" y1="8.5" x2="10" y2="12" /><circle cx="10" cy="14.6" r="0.5" /></svg>
+		) : kind === 'ok' ? (
+			<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" /><polyline points="6.5,10.2 9,12.6 13.6,7.6" /></svg>
+		) : (
+			<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" /><line x1="10" y1="9" x2="10" y2="14" /><circle cx="10" cy="6.2" r="0.5" /></svg>
+		)}
+		<span>{title}</span>
+	</p>
+	<div class="callout-body"><slot /></div>
+</aside>
+
+<style>
+	.callout {
+		--c: var(--info);
+		--c-bg: var(--info-bg);
+		padding: var(--space-4) var(--space-5);
+		border-left: 2px solid var(--c);
+		border-radius: var(--radius);
+		background: var(--c-bg);
+	}
+	.is-warn {
+		--c: var(--warn);
+		--c-bg: var(--warn-bg);
+	}
+	.is-ok {
+		--c: var(--ok);
+		--c-bg: var(--ok-bg);
+	}
+	.callout-title {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		margin: 0 0 var(--space-2);
+		font-family: var(--font-ui);
+		font-size: var(--text-sm);
+		font-weight: 640;
+		color: var(--c);
+	}
+	.callout-title svg {
+		width: 17px;
+		height: 17px;
+		flex: none;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.7;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+	}
+	.callout-body {
+		font-size: 0.95em;
+	}
+	.callout-body > :global(* + *) {
+		margin-top: var(--space-3);
+	}
+	.callout-body > :global(:first-child) {
+		margin-top: 0;
+	}
+</style>

@@ -1,0 +1,385 @@
+---
+import { getCollection } from 'astro:content';
+import Base from '../layouts/Base.astro';
+import { PARTS, SITE } from '../data/parts';
+
+const chapters = (await getCollection('chapters')).sort((a, b) => a.data.chapter - b.data.chapter);
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const pad = (n: number) => String(n).padStart(2, '0');
+const first = chapters[0];
+const total = chapters.length;
+const written = chapters.filter((c) => c.data.status !== 'outline').length;
+
+const url = new URL(base, Astro.site).toString();
+const jsonLd = {
+	'@context': 'https://schema.org',
+	'@type': 'Course',
+	name: SITE.title,
+	description: SITE.description,
+	url,
+	provider: { '@type': 'Person', name: SITE.author },
+	isAccessibleForFree: true,
+	inLanguage: 'en',
+	teaches: ['Kubernetes', 'Containers', 'Kubernetes networking', 'Amazon EKS', 'Karpenter', 'KEDA'],
+	hasCourseInstance: { '@type': 'CourseInstance', courseMode: 'online', courseWorkload: 'PT120H' },
+	hasPart: chapters.map((c) => ({
+		'@type': 'TechArticle',
+		name: c.data.title,
+		url: new URL(`${base}${c.id}/`, Astro.site).toString(),
+	})),
+};
+---
+
+<Base title={`${SITE.title}: a free Kubernetes and EKS course`} description={SITE.description} jsonLd={jsonLd}>
+	<div class="home">
+		<section class="hero">
+			<p class="eyebrow"><span class="accent">A {total}-chapter engineering reference</span></p>
+			<h1 class="hero-title">Kubernetes, from<br /><em>first principles</em>.</h1>
+			<p class="hero-lead">
+				Most Kubernetes material teaches you which YAML to write. This teaches the machinery underneath it: what a container
+				actually is, why everything in the cluster is a control loop, how a packet finds a Pod that moved a minute ago, and how
+				all of it maps onto Amazon EKS, Karpenter and KEDA. Every chapter is a self-contained field manual with diagrams and
+				commands you can run.
+			</p>
+			<div class="hero-actions">
+				<a class="btn btn-primary" href={`${base}${first.id}/`} data-continue hidden>
+					<span data-continue-label>Continue reading</span>
+					<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="2.5" y1="8" x2="12.5" y2="8" /><polyline points="8.5,4 12.5,8 8.5,12" /></svg>
+				</a>
+				<a class="btn btn-primary" href={`${base}${first.id}/`} data-start>
+					Start with Chapter 01
+					<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="2.5" y1="8" x2="12.5" y2="8" /><polyline points="8.5,4 12.5,8 8.5,12" /></svg>
+				</a>
+				<button class="btn" type="button" data-open-search>Search the series</button>
+			</div>
+			<p class="continue-hint" data-continue-hint hidden></p>
+
+			<dl class="stats">
+				<div><dt>Chapters</dt><dd>{total}</dd></div>
+				<div><dt>Track</dt><dd>Kubernetes · AWS</dd></div>
+				<div><dt>Format</dt><dd>Theory + hands-on</dd></div>
+				<div><dt>Progress</dt><dd><span data-progress>0</span> / {total}</dd></div>
+			</dl>
+		</section>
+
+		<section class="parts" aria-label="Chapters">
+			{PARTS.map((part) => {
+				const items = chapters.filter((c) => c.data.part === part.key);
+				if (!items.length) return null;
+				const range = `${pad(items[0].data.chapter)}–${pad(items[items.length - 1].data.chapter)}`;
+				return (
+					<section class="part" id={part.key}>
+						<div class="part-head">
+							<div>
+								<p class="part-num">Part {part.numeral}</p>
+								<h2>{part.title}</h2>
+								<p class="part-blurb">{part.blurb}</p>
+							</div>
+							<div class="part-meta">
+								<span>{range}</span>
+								<span><span data-part-done={part.key}>0</span> / {items.length}</span>
+							</div>
+						</div>
+						<ol class="cards">
+							{items.map((c) => (
+								<li>
+									<a class="card" href={`${base}${c.id}/`} data-card={c.id}>
+										<span class="card-top">
+											<span class="card-num">{pad(c.data.chapter)}</span>
+											<span class="card-check" aria-label="Completed" title="Completed">✓</span>
+										</span>
+										<span class="card-title">{c.data.title}</span>
+										<span class="card-summary">{c.data.summary}</span>
+										<span class="card-foot">
+											<span>{c.data.duration}</span>
+											{c.data.status === 'outline' && <span class="card-badge">Outline</span>}
+										</span>
+									</a>
+								</li>
+							))}
+						</ol>
+					</section>
+				);
+			})}
+		</section>
+
+		<section class="contribute">
+			<p class="eyebrow"><span class="accent">Open source</span></p>
+			<h2>These notes get better when people argue with them.</h2>
+			<p>
+				{written} of {total} chapters are written so far. If an explanation hand-waves, a diagram is wrong, or an edge case is
+				missing, open an issue or a pull request.
+			</p>
+			<a class="btn btn-outline" href={SITE.repo}>Contribute on GitHub</a>
+		</section>
+	</div>
+</Base>
+
+<script>
+	let done: string[] = [];
+	let last: { id: string; hash: string; label: string } | null = null;
+	try {
+		done = JSON.parse(localStorage.getItem('kfp:done') || '[]');
+		last = JSON.parse(localStorage.getItem('kfp:last') || 'null');
+	} catch {}
+
+	const progress = document.querySelector('[data-progress]');
+	if (progress) progress.textContent = String(done.length);
+
+	document.querySelectorAll<HTMLElement>('[data-card]').forEach((card) => {
+		if (done.includes(card.dataset.card!)) card.classList.add('is-done');
+	});
+	document.querySelectorAll<HTMLElement>('[data-part-done]').forEach((el) => {
+		const section = el.closest('.part')!;
+		el.textContent = String(section.querySelectorAll('.card.is-done').length);
+	});
+
+	if (last && document.querySelector(`[data-card="${CSS.escape(last.id)}"]`)) {
+		const cont = document.querySelector<HTMLAnchorElement>('[data-continue]')!;
+		const start = document.querySelector<HTMLAnchorElement>('[data-start]')!;
+		const base = cont.getAttribute('href')!.replace(/[^/]+\/$/, '');
+		cont.href = `${base}${last.id}/#${last.hash}`;
+		cont.hidden = false;
+		start.classList.remove('btn-primary');
+		start.classList.add('btn-outline');
+		const hint = document.querySelector<HTMLElement>('[data-continue-hint]')!;
+		hint.textContent = last.label;
+		hint.hidden = false;
+	}
+</script>
+
+<style>
+	.home {
+		max-width: 72rem;
+		margin-inline: auto;
+		padding-inline: clamp(1rem, 4vw, 2rem);
+	}
+
+	/* Hero */
+	.hero {
+		padding-top: clamp(3rem, 10vw, 7rem);
+	}
+	.hero-title {
+		margin: var(--space-5) 0 var(--space-5);
+		font-size: var(--text-4xl);
+		font-weight: 660;
+		line-height: 1.04;
+		letter-spacing: -0.04em;
+	}
+	.hero-title em {
+		font-family: var(--font-prose);
+		font-weight: 400;
+		font-style: italic;
+		letter-spacing: -0.02em;
+		color: var(--accent);
+	}
+	.hero-lead {
+		max-width: 46rem;
+		margin: 0;
+		font-family: var(--font-prose);
+		font-size: var(--text-lead);
+		line-height: 1.55;
+		color: var(--ink-2);
+	}
+	.hero-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-3);
+		margin-top: var(--space-6);
+	}
+	.hero-actions [hidden] {
+		display: none;
+	}
+	.continue-hint {
+		margin: var(--space-3) 0 0;
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		color: var(--ink-3);
+	}
+	.stats {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-5) clamp(2rem, 6vw, 5rem);
+		margin: var(--space-8) 0 0;
+		padding-top: var(--space-6);
+		border-top: 1px solid var(--line);
+	}
+	.stats dt {
+		font-family: var(--font-mono);
+		font-size: var(--text-2xs);
+		letter-spacing: var(--tracking-caps);
+		text-transform: uppercase;
+		color: var(--ink-3);
+	}
+	.stats dd {
+		margin: var(--space-2) 0 0;
+		font-family: var(--font-mono);
+		font-size: var(--text-lg);
+	}
+
+	/* Parts */
+	.parts {
+		margin-top: var(--space-9);
+	}
+	.part + .part {
+		margin-top: var(--space-8);
+	}
+	.part-head {
+		display: flex;
+		justify-content: space-between;
+		align-items: flex-end;
+		gap: var(--space-4);
+		padding-bottom: var(--space-4);
+		margin-bottom: var(--space-5);
+		border-bottom: 1px solid var(--line);
+	}
+	.part-num {
+		margin: 0;
+		font-family: var(--font-mono);
+		font-size: var(--text-2xs);
+		letter-spacing: var(--tracking-caps);
+		text-transform: uppercase;
+		color: var(--accent);
+	}
+	.part-head h2 {
+		margin: var(--space-1) 0 var(--space-1);
+		font-size: var(--text-2xl);
+		font-weight: 640;
+		letter-spacing: var(--tracking-tight);
+	}
+	.part-blurb {
+		margin: 0;
+		color: var(--ink-2);
+		font-size: var(--text-sm);
+	}
+	.part-meta {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: var(--space-1);
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		color: var(--ink-3);
+		white-space: nowrap;
+	}
+
+	.cards {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
+		gap: var(--space-4);
+	}
+	.card {
+		height: 100%;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		padding: var(--space-5);
+		border: 1px solid var(--line);
+		border-radius: var(--radius-lg);
+		background: var(--surface);
+		text-decoration: none;
+		transition:
+			border-color 0.15s,
+			transform 0.15s;
+	}
+	.card:hover {
+		border-color: var(--accent);
+		transform: translateY(-2px);
+	}
+	.card-top {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+	}
+	.card-num {
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		color: var(--accent);
+	}
+	.card-check {
+		display: none;
+		place-items: center;
+		width: 20px;
+		height: 20px;
+		border-radius: 50%;
+		background: var(--ok-bg);
+		color: var(--ok);
+		font-size: 11px;
+		font-weight: 700;
+	}
+	.card.is-done .card-check {
+		display: grid;
+	}
+	.card-title {
+		font-size: var(--text-lg);
+		font-weight: 620;
+		line-height: var(--leading-snug);
+		letter-spacing: -0.01em;
+	}
+	.card-summary {
+		display: -webkit-box;
+		-webkit-line-clamp: 3;
+		-webkit-box-orient: vertical;
+		overflow: hidden;
+		font-family: var(--font-prose);
+		font-size: var(--text-base);
+		line-height: 1.5;
+		color: var(--ink-2);
+	}
+	.card-foot {
+		margin-top: auto;
+		padding-top: var(--space-2);
+		display: flex;
+		justify-content: space-between;
+		font-family: var(--font-mono);
+		font-size: var(--text-2xs);
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--ink-3);
+	}
+	.card-badge {
+		color: var(--ink-3);
+	}
+
+	/* Contribute */
+	.contribute {
+		margin-top: var(--space-9);
+		padding: clamp(1.5rem, 5vw, 3rem);
+		border: 1px solid var(--line);
+		border-radius: var(--radius-lg);
+		background: var(--surface);
+	}
+	.contribute h2 {
+		margin: var(--space-3) 0;
+		max-width: 22ch;
+		font-size: var(--text-2xl);
+		font-weight: 640;
+		letter-spacing: var(--tracking-tight);
+		line-height: var(--leading-tight);
+	}
+	.contribute p:not(.eyebrow) {
+		max-width: 44rem;
+		margin: 0 0 var(--space-5);
+		font-family: var(--font-prose);
+		font-size: var(--text-lg);
+		color: var(--ink-2);
+	}
+
+	@media (max-width: 560px) {
+		.part-head {
+			flex-direction: column;
+			align-items: flex-start;
+		}
+		.part-meta {
+			flex-direction: row;
+			gap: var(--space-4);
+		}
+		.hero-actions .btn {
+			flex: 1 1 100%;
+			justify-content: center;
+		}
+	}
+</style>
