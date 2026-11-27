@@ -35,7 +35,7 @@ const jsonLd = {
 		<section class="hero">
 			<p class="eyebrow"><span class="accent">A {total}-chapter engineering reference</span></p>
 			<h1 class="hero-title">Kubernetes, from<br /><em>first principles</em>.</h1>
-			<p class="hero-kicker"><span class="muted">You are not dumb.</span> You just lack the <span class="accent">prerequisites</span>.</p>
+			<p class="hero-kicker"><span class="muted">You Are <strong>NOT</strong> Dumb,</span> You Just Lack the <span class="accent">Prerequisites</span></p>
 			<p class="hero-lead">
 				Most Kubernetes material teaches you which YAML to write. This teaches the machinery underneath it: what a container
 				actually is, why everything in the cluster is a control loop, how a packet finds a Pod that moved a minute ago, and how
@@ -183,6 +183,10 @@ const jsonLd = {
 	}
 	.hero-kicker .muted {
 		color: var(--ink-3);
+	}
+	.hero-kicker strong {
+		font-weight: 700;
+		color: var(--ink);
 	}
 	.hero-kicker .accent {
 		color: var(--accent);
