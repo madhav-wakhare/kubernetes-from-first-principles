@@ -1,0 +1,208 @@
+---
+title: "Why containers exist"
+description: "Start with a single Linux process and see which problems containers were invented to solve."
+chapter: "01"
+duration: "2-3 hours"
+sidebar:
+  label: "01 · Why containers exist"
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Kubernetes runs containers. Before we can understand why Kubernetes looks the way it does, we need to be clear about what a container is and which problem it solves. The usual answer is "a lightweight VM". That answer is wrong, and the rest of this course gets easier once we replace it with the right one.
+
+We will start with something you already know, a program running on a Linux machine, and add one problem at a time until containers are the obvious answer.
+
+## 1. A program is a process
+
+When you run a program, the kernel creates a **process**. A process has:
+
+- an ID (the PID)
+- memory that only it can read and write
+- a view of the filesystem, starting from `/`
+- network access through the machine's interfaces
+- a user it runs as, which decides what it is allowed to touch
+
+Run `ps` and you can see them:
+
+```bash
+$ ps -eo pid,user,comm | head -5
+  PID USER     COMMAND
+    1 root     systemd
+  412 root     sshd
+  988 www-data nginx
+ 1021 postgres postgres
+```
+
+Every one of these processes shares the same kernel, the same filesystem, the same network stack and the same list of PIDs. nginx can see that postgres exists. If nginx wants to, it can try to read postgres's files. For a long time this was fine, because one machine usually ran one application.
+
+## 2. The trouble starts with the second application
+
+Suppose one server runs two services:
+
+```text
+             ┌─────────────────────────────────────┐
+             │              one server             │
+             │                                     │
+             │   billing-api        reports-job    │
+             │   needs Python 3.9   needs 3.12     │
+             │   needs libssl 1.1   needs 3.0      │
+             │                                     │
+             │   /usr/lib  ← only one copy of each │
+             └─────────────────────────────────────┘
+```
+
+Three separate problems show up:
+
+| Problem | What happens |
+|---|---|
+| **Dependency conflicts** | Both apps want different versions of the same library in the same directory. Upgrading one breaks the other. |
+| **Noisy neighbours** | reports-job has a memory leak. It eats all the RAM and the kernel kills billing-api. |
+| **No isolation** | A bug in one app lets an attacker read the other app's files and secrets. |
+
+And there is a fourth one that appears when you ship software: the app works on your laptop and fails on the server, because the server has a different OS version, different libraries or a missing config file. The program was never the whole story. **The program plus everything around it** is what needed to be shipped.
+
+## 3. First answer: one machine per app
+
+The simplest fix is to stop sharing. Give each app its own server.
+
+This works, and it is how many companies ran for years. But it is expensive. Most servers sit at 5-15% CPU, so you pay for a whole machine to get a small part of one. Getting a new server took days or weeks.
+
+## 4. Second answer: virtual machines
+
+A hypervisor splits one physical machine into many virtual ones. Each VM gets its own kernel and its own OS.
+
+```text
+   ┌──────────── VM ────────────┐ ┌──────────── VM ────────────┐
+   │ billing-api                │ │ reports-job                │
+   │ Python 3.9, libssl 1.1     │ │ Python 3.12, libssl 3.0    │
+   │ guest OS + guest kernel    │ │ guest OS + guest kernel    │
+   └────────────────────────────┘ └────────────────────────────┘
+   ┌────────────────────────────────────────────────────────────┐
+   │                        hypervisor                          │
+   ├────────────────────────────────────────────────────────────┤
+   │                     physical hardware                      │
+   └────────────────────────────────────────────────────────────┘
+```
+
+All four problems are solved. Each app has its own libraries, its own memory budget and a strong wall around it. The cost:
+
+- every VM boots a full OS, which takes tens of seconds to minutes
+- every VM carries a whole OS on disk, often gigabytes
+- every VM runs its own kernel, which uses memory and CPU even when the app is idle
+
+If all you wanted was "this process should not see that process", a whole second kernel is a lot to pay.
+
+## 5. Third answer: isolate the process, share the kernel
+
+Here is the key question: **do we need a separate kernel, or do we only need the process to believe it is alone?**
+
+For most apps, believing is enough. The Linux kernel already knows how to give a process a private view of the system. A container is an ordinary process that the kernel has been told to lie to.
+
+```text
+   ┌─────── container ──────┐   ┌─────── container ──────┐
+   │ billing-api            │   │ reports-job            │
+   │ its own /usr/lib       │   │ its own /usr/lib       │
+   │ sees only its own PIDs │   │ sees only its own PIDs │
+   └────────────────────────┘   └────────────────────────┘
+   ┌────────────────────────────────────────────────────────┐
+   │        one Linux kernel (namespaces + cgroups)          │
+   ├────────────────────────────────────────────────────────┤
+   │                   machine (or a VM)                     │
+   └────────────────────────────────────────────────────────┘
+```
+
+Three kernel features do the work. Each one maps to a problem from section 2:
+
+| Problem | Kernel feature | What it does |
+|---|---|---|
+| Dependency conflicts | **A separate root filesystem** (an image, mounted with overlayfs) | The process sees its own `/`, with its own `/usr/lib`. |
+| No isolation | **Namespaces** | The process gets its own list of PIDs, its own network interfaces, its own hostname, its own mount table. |
+| Noisy neighbours | **cgroups** | The kernel caps how much CPU and memory the process can use. |
+
+There is no guest OS and no second kernel. Starting a container is about as fast as starting the process itself, usually well under a second.
+
+<Aside type="caution" title="A container is not a VM">
+All containers on a machine share one kernel. A kernel bug can let a process escape its container in a way that a hypervisor would usually stop. This is why managed services such as AWS Fargate run each workload inside a tiny VM, and then run containers inside that. Keep this in mind when you put untrusted code on a shared node.
+</Aside>
+
+## 6. See it for yourself
+
+You do not need Docker to make a container. The kernel already has everything. The commands below put a shell in its own PID and hostname namespaces.
+
+<Tabs syncKey="runtime">
+<TabItem label="Plain Linux">
+
+```bash
+# Start a shell in new PID, UTS (hostname) and mount namespaces.
+sudo unshare --pid --uts --mount --fork --mount-proc bash
+
+# Inside: we are PID 1, and we can only see our own processes.
+ps -e
+#   PID TTY          TIME CMD
+#     1 pts/0    00:00:00 bash
+#     8 pts/0    00:00:00 ps
+
+# Changing the hostname here does not change the host's hostname.
+hostname inside-the-box
+hostname
+```
+
+</TabItem>
+<TabItem label="Docker">
+
+```bash
+# Docker sets up the same namespaces, plus an image and cgroup limits.
+docker run --rm -it --memory 128m --hostname inside-the-box alpine sh
+
+# Inside:
+ps
+# PID   USER     TIME  COMMAND
+#     1 root      0:00 sh
+#     7 root      0:00 ps
+```
+
+</TabItem>
+<TabItem label="Seen from the host">
+
+```bash
+# On the host, the "isolated" shell is still just a process.
+ps -eo pid,comm | grep -E 'bash|sh$'
+#  23817 bash
+
+# Its namespaces are visible under /proc.
+sudo ls -l /proc/23817/ns
+# lrwxrwxrwx ... pid -> 'pid:[4026532611]'
+# lrwxrwxrwx ... uts -> 'uts:[4026532610]'
+```
+
+</TabItem>
+</Tabs>
+
+The last tab is the important one. From the host's point of view nothing magical happened. There is a process with a PID, and the kernel keeps a note of which namespaces it belongs to.
+
+## 7. What containers solved, and what they did not
+
+Containers gave us a way to package **an app plus its whole filesystem** into one image, and run it anywhere there is a Linux kernel, quickly and cheaply. That fixed "works on my machine" and made it safe to pack many apps onto one server.
+
+But look at what is still unanswered:
+
+- You have 200 containers and 30 machines. **Which container goes on which machine?**
+- A machine dies at 3 a.m. **Who restarts its containers somewhere else?**
+- billing-api now runs as 12 copies with changing IP addresses. **How does anything find it?**
+- You ship a new version. **How do you replace 12 copies without dropping requests?**
+
+`docker run` answers none of these. It starts one container on one machine, and then its job is done. Those four questions are the job of an orchestrator, and that is where Kubernetes comes in. Chapter 5 picks them up one by one.
+
+## The one takeaway
+
+<Aside type="tip" title="The one takeaway">
+A container is a normal Linux process with a private filesystem (from an image), a private view of the system (namespaces) and a resource budget (cgroups). It shares the host kernel. Everything Kubernetes does is built on top of that one idea.
+</Aside>
+
+## Check yourself
+
+1. Why do two apps on one server conflict even when they are written in the same language?
+2. What does a VM have that a container does not, and what does that cost?
+3. Which kernel feature stops one container from using all the memory on a machine?
+4. Run the "Plain Linux" example. From the host, how would you find out which PID namespace the isolated shell is in?

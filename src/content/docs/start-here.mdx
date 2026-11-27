@@ -1,0 +1,43 @@
+---
+title: How this course works
+description: Who this course is for, how each chapter is laid out, and what you need to follow along.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+This course teaches Kubernetes from first principles. Every chapter starts from a problem, tries the simple fixes first, and only then shows the part of Kubernetes that solves it. The goal is that nothing feels like magic or a rule to memorise.
+
+## Who it is for
+
+- Developers who deploy to Kubernetes but treat it as a black box
+- Platform and DevOps engineers who want to understand the parts they configure
+- Anyone moving workloads to Amazon EKS
+
+You should be comfortable with a Linux shell and know roughly what an HTTP request and an IP address are. You do not need any Kubernetes experience.
+
+## How a chapter is laid out
+
+Every chapter follows the same shape:
+
+1. **A header** with the chapter number and a rough time estimate.
+2. **A short opening** that names the problem the chapter solves.
+3. **Numbered sections** that build the answer one step at a time, with diagrams, tables and commands you can run.
+4. **Callouts** for traps and production advice.
+5. **The one takeaway**: the single idea to remember if you forget everything else.
+6. **Check yourself**: a few questions to test that the idea stuck.
+
+Chapters marked **Outline** are planned but not written yet. Their section list shows what they will cover.
+
+## The path
+
+Parts 1-7 are plain Kubernetes and apply to any cluster. Parts 8 and 9 take everything you learned and show how it maps onto AWS: what EKS runs for you, how Pods get VPC addresses and IAM roles, and how Karpenter and KEDA scale nodes and Pods.
+
+## What you need to follow along
+
+- A Linux machine or VM for Part 1 (the namespace and cgroup examples need a real Linux kernel)
+- [kind](https://kind.sigs.k8s.io/) or [minikube](https://minikube.sigs.k8s.io/) for Parts 2-7
+- An AWS account for Parts 8-9
+
+<Aside type="caution" title="AWS costs money">
+EKS clusters, NAT gateways and load balancers are billed by the hour. Every AWS chapter ends with clean-up commands. Run them.
+</Aside>

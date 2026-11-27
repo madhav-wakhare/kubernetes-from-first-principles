@@ -1,0 +1,20 @@
+/* Kubernetes-blue accent, applied in both themes. */
+:root {
+	--sl-color-accent-low: #0b1f44;
+	--sl-color-accent: #326ce5;
+	--sl-color-accent-high: #a9c3f5;
+	--sl-content-width: 48rem;
+}
+:root[data-theme='light'] {
+	--sl-color-accent-low: #d6e2fb;
+	--sl-color-accent: #2457c5;
+	--sl-color-accent-high: #12306e;
+}
+
+/* ASCII diagrams: keep them readable and never wrapped. */
+.sl-markdown-content pre.diagram,
+.sl-markdown-content .diagram pre {
+	line-height: 1.35;
+	white-space: pre;
+	overflow-x: auto;
+}
