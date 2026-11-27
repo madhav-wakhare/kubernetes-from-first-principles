@@ -3,10 +3,10 @@ import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
 // Served as a GitHub Pages project site:
-// https://madhav-wakhare.github.io/k8s-from-first-principles/
+// https://madhav-wakhare.github.io/kubernetes-from-first-principles/
 export default defineConfig({
 	site: 'https://madhav-wakhare.github.io',
-	base: '/k8s-from-first-principles',
+	base: '/kubernetes-from-first-principles',
 	integrations: [
 		starlight({
 			title: 'Kubernetes from First Principles',
@@ -16,7 +16,7 @@ export default defineConfig({
 				{
 					icon: 'github',
 					label: 'GitHub',
-					href: 'https://github.com/madhav-wakhare/k8s-from-first-principles',
+					href: 'https://github.com/madhav-wakhare/kubernetes-from-first-principles',
 				},
 			],
 			customCss: ['./src/styles/custom.css'],

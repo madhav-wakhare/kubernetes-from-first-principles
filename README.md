@@ -2,7 +2,7 @@
 
 A course that teaches Kubernetes from the ground up, starting with Linux processes and ending with EKS, Karpenter and KEDA on AWS.
 
-Live site: https://madhav-wakhare.github.io/k8s-from-first-principles/
+Live site: https://madhav-wakhare.github.io/kubernetes-from-first-principles/
 
 Built with [Astro Starlight](https://starlight.astro.build/) and deployed to GitHub Pages by `.github/workflows/deploy.yml` on every push to `main`.
 
