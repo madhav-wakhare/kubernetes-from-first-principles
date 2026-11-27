@@ -1,28 +1,661 @@
 ---
-title: "Container runtimes"
-summary: "containerd, runc and the CRI: who actually starts your container."
+title: "Container Runtimes"
+summary: "A first-principles walkthrough of who actually starts your container: the stack of programs between a command like docker run or a Pod spec and the one Linux process at the bottom, from runc and the OCI runtime spec, through containerd and its shims, up to the Container Runtime Interface the kubelet speaks. Written so that a node stops being a black box, because when a Pod will not start, the error almost always comes from one of these layers."
 chapter: 4
 duration: "2-3 hours"
 part: foundations
-status: outline
 ---
 
-## High-level vs low-level runtimes
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import RuntimeStack from '../../components/diagrams/ch04/RuntimeStack.astro';
+import OciLifecycle from '../../components/diagrams/ch04/OciLifecycle.astro';
+import ContainerdInternals from '../../components/diagrams/ch04/ContainerdInternals.astro';
+import ShimSurvives from '../../components/diagrams/ch04/ShimSurvives.astro';
+import CriTrace from '../../components/diagrams/ch04/CriTrace.astro';
 
-_To be written._
+## Who Actually Starts Your Container?
 
-## runc and the OCI runtime spec
+Chapter 01 ended with seven steps: prepare a root filesystem, create a cgroup, clone into new namespaces, join the cgroup, switch the root, drop privileges, exec the program. Something has to perform those steps every time a container starts, and on a real machine there are several programs between you and it.
 
-_To be written._
+A **container runtime** is any program that takes part in turning "run this image" into a running, isolated process. The word is used for two very different kinds of program, and mixing them up is the main source of confusion in this area:
 
-## containerd and shims
+- A **low-level runtime** (also called an **OCI runtime**) does the seven steps from Chapter 01 and nothing else. It is handed a root filesystem and a config file, starts the process and exits. It knows nothing about images or registries. `runc` is the standard one.
+- A **high-level runtime** (also called a **container manager**) does everything around that: pulls and unpacks images, tracks containers, prepares the files the low-level runtime needs, collects logs and exit codes, and offers an API. `containerd` and `CRI-O` are the two you will meet on Kubernetes nodes.
 
-_To be written._
+### Two stacks, one bottom half
 
-## The Container Runtime Interface (CRI)
+Here are the programs involved when you type `docker run` on a laptop, and when the kubelet starts a Pod on a Kubernetes node:
 
-_To be written._
+<Diagram caption="Different front doors, the same bottom half">
+	<RuntimeStack />
+</Diagram>
 
-## Why Kubernetes removed dockershim
+Read each column from the top. On a workstation, the `docker` CLI sends an HTTP request to `dockerd`, which does not start containers itself; it asks `containerd` over gRPC. containerd starts a small helper process called a **shim**, and the shim runs `runc`, which builds the container and execs your program.
 
-_To be written._
+On a Kubernetes node there is no Docker at all. The **kubelet** (the node agent, covered in Chapter 11) talks to containerd or CRI-O through a gRPC API called the **Container Runtime Interface (CRI)**. From there the path has the same shape: a shim (CRI-O's version is called `conmon`), then an OCI runtime, then your process.
+
+### Why the stack is split into layers
+
+Early Docker was one binary that did everything: the CLI, the API, image pulls, networking, and starting processes. Over 2015 and 2016 it was cut into pieces, and each cut answered a real problem.
+
+| Layer | Exists because |
+|---|---|
+| **OCI runtime** (runc) | Building a container is security-critical kernel work. One small, shared, heavily reviewed tool is safer than every product writing its own |
+| **Shim** | Something must stay with each running container as its parent while the daemon above it restarts; otherwise a daemon upgrade kills every container |
+| **High-level runtime** (containerd, CRI-O) | Images, snapshots and container records need a long-running service with an API |
+| **Interface** (CRI) | Kubernetes wanted to support many runtimes without new kubelet code for each one |
+| **Front end** (dockerd, kubelet) | A developer wants builds and a friendly CLI; a cluster wants Pods |
+
+<p class="analogy">Think of a restaurant. The waiter (dockerd or the kubelet) takes orders in whatever style the customer likes. The kitchen manager (containerd) keeps the stock and the order tickets. Each dish gets a runner (the shim) who stays with it until it is finished. The chef (runc) cooks one dish exactly to the written recipe (the bundle) and moves on to the next.</p>
+
+The split also produced standards. The **Open Container Initiative (OCI)**, founded in 2015, publishes the **image spec** (the format Chapter 03 took apart), the **distribution spec** (how registries serve images) and the **runtime spec** (what an OCI runtime must accept and do). Docker donated its container-building library, libcontainer, to the OCI, and it became the core of `runc`. The next three sections are about the runtime spec and the programs that implement it.
+
+<Takeaway>
+"Container runtime" means two things. A low-level runtime such as runc builds one container and exits; a high-level runtime such as containerd or CRI-O manages images and containers and calls the low-level one. Docker and Kubernetes are two different front ends to the same bottom half.
+</Takeaway>
+
+## The OCI Runtime Spec
+
+The **OCI runtime spec** defines a contract between whoever prepares a container and whoever builds it. The preparer hands over a **bundle**; the runtime turns the bundle into a running process and supports a small set of **lifecycle operations** on it. Because the contract is written down, containerd does not care whether runc, crun or gVisor is underneath it.
+
+### The bundle
+
+A **bundle** is just a directory with two things in it:
+
+- **`config.json`**: a JSON document describing the process to run and the isolation to apply around it.
+- **A root filesystem**: a directory (usually called `rootfs`) that will become `/` for the container. The runtime does not know or care that it came from an image; by the time a bundle exists, the high-level runtime has already pulled the layers and arranged for them to be mounted there with overlayfs.
+
+This is the key boundary in the whole stack. **Everything to do with images stops at the bundle.** Below it, there is only a directory and a JSON file.
+
+### What `config.json` contains
+
+Here is a trimmed copy of the default file that `runc spec` writes (sec 3 generates one):
+
+```json
+{
+  "process": {
+    "terminal": true,
+    "user": { "uid": 0, "gid": 0 },
+    "args": ["sh"],
+    "env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "TERM=xterm"],
+    "cwd": "/",
+    "noNewPrivileges": true
+  },
+  "root": { "path": "rootfs", "readonly": true },
+  "hostname": "runc",
+  "mounts": [
+    { "destination": "/proc", "type": "proc", "source": "proc" }
+  ],
+  "linux": {
+    "namespaces": [
+      { "type": "pid" },
+      { "type": "network" },
+      { "type": "ipc" },
+      { "type": "uts" },
+      { "type": "mount" },
+      { "type": "cgroup" }
+    ]
+  }
+}
+```
+
+The real file also lists capabilities, more mounts, masked paths and device rules, and starts with an `ociVersion` field whose value depends on your runc release. Every part of it maps to one of the seven steps from Chapter 01:
+
+| `config.json` field | What it tells the runtime | Step in Chapter 01 |
+|---|---|---|
+| `root.path`, `root.readonly` | Which directory becomes `/`, and whether it is read-only | 1 and 5: root filesystem, switch root |
+| `linux.resources` | Memory, CPU and PID limits to write into the cgroup | 2 and 4: create and join the cgroup |
+| `linux.cgroupsPath` | Where in the cgroup tree to put the container | 2 |
+| `linux.namespaces` | Which namespaces to create, or which existing ones to join | 3: clone into new namespaces |
+| `mounts` | Extra mounts such as `/proc`, `/dev`, `/sys` and volumes | 5 |
+| `process.capabilities`, `linux.seccomp`, `process.user` | What privileges to drop and which user to become | 6: drop privileges |
+| `process.args`, `process.env`, `process.cwd` | The program to exec, with its environment | 7: exec |
+
+Notice that an entry in `linux.namespaces` can either create a namespace or join an existing one, by giving a `path` such as `/proc/1234/ns/net`. That one option is how all containers in a Kubernetes Pod end up sharing a network: each one is told to join the Pod's existing network namespace instead of making a new one (sec 7).
+
+### The lifecycle
+
+The spec also defines the **operations** a runtime must support and the **states** a container moves through:
+
+<Diagram caption="An OCI bundle and the container lifecycle">
+	<OciLifecycle />
+</Diagram>
+
+| Operation | runc command | What happens |
+|---|---|---|
+| **create** | `runc create <id>` | Builds the namespaces, cgroup and mounts, then stops just before exec. State becomes `created` |
+| **start** | `runc start <id>` | Lets the waiting process exec the user's program. State becomes `running` |
+| **kill** | `runc kill <id> [signal]` | Sends a signal to the container's main process (default `SIGTERM`) |
+| **delete** | `runc delete <id>` | Removes what create made, such as the cgroup and runc's record of the container |
+
+#### Why create and start are separate, not one call
+
+Splitting create from start leaves a gap in which the container fully exists but runs nothing. A high-level runtime uses that gap to finish setup from the outside, for example running OCI **hooks** (programs listed in `config.json` that run at fixed lifecycle points). Only after start does your code run. In runc, the gap is visible as a process called `runc init` that is blocked on a FIFO file until `runc start` opens it.
+
+<Takeaway>
+The OCI runtime spec is the contract at the bottom of the stack: a bundle (a root filesystem plus `config.json`) goes in, and the runtime offers create, start, state, kill and delete on it. Images, registries and Kubernetes are all invisible at this level.
+</Takeaway>
+
+## runc by Hand
+
+The best way to make the bundle concrete is to build one and run it with nothing above runc. You need a Linux machine (or VM) with `runc` installed; it comes with Docker and containerd packages, and most distributions package it on its own.
+
+### Make a bundle and run it
+
+We need a root filesystem. The quickest source is an image: create a container from `busybox` without starting it, and export its filesystem as a tarball.
+
+```bash
+mkdir -p ~/mybox/rootfs && cd ~/mybox
+
+# Use Docker (or any tool that can export an image's filesystem) to fill rootfs.
+docker export $(docker create busybox) | tar -C rootfs -xf -
+
+# Generate a default config.json in the current directory.
+runc spec
+ls
+# config.json  rootfs
+
+# Run it. The bundle defaults to the current directory.
+sudo runc run demo
+```
+
+You are now inside a container built by runc alone:
+
+```bash
+/ # ps
+PID   USER     TIME  COMMAND
+    1 root      0:00 sh
+    7 root      0:00 ps
+/ # hostname
+runc
+/ # touch /hello
+touch: /hello: Read-only file system
+/ # exit
+```
+
+Each line confirms a field in `config.json`: `sh` is PID 1 because of `process.args` and the `pid` namespace, the hostname comes from `hostname`, and the write fails because `root.readonly` is `true`. No daemon was involved.
+
+### Walk the lifecycle one step at a time
+
+`runc run` is create and start in one go. To watch each state, make the process long-lived and terminal-free, then drive the steps yourself.
+
+```bash
+# Run "sleep 300" with no terminal attached (needs jq).
+jq '.process.terminal = false | .process.args = ["sleep", "300"]' config.json > c.json && mv c.json config.json
+
+sudo runc create demo
+sudo runc list
+# ID     PID     STATUS    BUNDLE           CREATED   OWNER
+# demo   41237   created   /home/me/mybox   ...       root
+
+# The container's process exists, but it is not sleep yet.
+ps -o pid,cmd -p 41237
+#   PID CMD
+# 41237 runc init
+
+sudo runc start demo
+ps -o pid,cmd -p 41237
+#   PID CMD
+# 41237 sleep 300
+
+sudo runc kill demo            # sends SIGTERM by default
+sudo runc state demo | grep status
+#   "status": "running",       <- still running!
+
+sudo runc kill demo KILL
+sudo runc state demo | grep status
+#   "status": "stopped",
+
+sudo runc delete demo
+```
+
+The surprise in the middle is worth stopping on. `SIGTERM` did nothing, because `sleep` is PID 1 in its namespace and, as Chapter 01 explained, PID 1 ignores signals it has no handler for. `SIGKILL` cannot be ignored. This is the same reason a Pod sometimes takes its full grace period to stop (Chapter 24).
+
+#### Why runc exits instead of staying around
+
+After `runc start`, the `runc` command returns and no runc process is left running. runc is a tool, not a daemon: it sets up the container, hands control to your program and leaves. Its record of the container lives in a small state directory (under `/run/runc` when run as root). That leaves an obvious question: if runc has gone, who is the container's parent, and who collects its exit code? Sec 6 answers that.
+
+<Callout title="You will rarely run runc yourself" kind="warn">
+On a Kubernetes node, do not create containers with <code>runc</code> directly. containerd and CRI-O keep runc state in their own directories, so <code>sudo runc list</code> usually shows nothing, and anything you start is invisible to the kubelet. Use <code>crictl</code> (sec 8) on real nodes.
+</Callout>
+
+<Takeaway>
+A bundle plus `runc run` is a complete container, with no daemon and no image. Walking the lifecycle by hand shows that "created" is a real, paused state and that runc does not stay running.
+</Takeaway>
+
+## Beyond runc: Other Low-Level Runtimes
+
+Because the bundle format and lifecycle are standard, runc can be swapped for any other OCI runtime. Some alternatives do the same job differently; others change the kind of isolation you get.
+
+### Same model, different implementation
+
+**runc** (Go) is the reference implementation and the default in containerd and Docker. **crun** (C) does the same job with a smaller binary, less memory and faster startup; it is the default for Podman on Fedora and RHEL, and CRI-O supports it. **youki** is a newer one in Rust. All three build an ordinary process on the host kernel, so switching between them changes performance, not the security model.
+
+### Sandboxed runtimes: adding a kernel boundary
+
+Chapter 01 warned that every container shares the host kernel. **Sandboxed runtimes** accept an OCI bundle as runc does, but put something between the workload and the host kernel.
+
+- **gVisor** (runtime binary `runsc`) runs an application kernel, written in Go, in user space. Your program's system calls go to gVisor, which itself uses only a small set of host system calls, so host kernel bugs are much harder to reach.
+- **Kata Containers** starts a lightweight VM for each Pod, with its own guest kernel, using a hypervisor such as QEMU, Cloud Hypervisor or Firecracker. An agent inside the VM creates the containers.
+
+| | runc | crun | gVisor (`runsc`) | Kata Containers |
+|---|---|---|---|---|
+| **Your process runs on** | The host kernel | The host kernel | gVisor's user-space kernel | A guest kernel in a small VM |
+| **Isolation boundary** | Namespaces, cgroups, seccomp | Same as runc | A second kernel in user space | A VM |
+| **Startup cost** | Lowest | Lowest | Higher | Highest (boots a kernel) |
+| **Compatibility** | Full | Full | Most programs; some system calls and `/proc` details differ | High; host devices and some host features need extra setup |
+| **containerd shim** | `containerd-shim-runc-v2` | The runc shim, pointed at the crun binary | `containerd-shim-runsc-v1` | `containerd-shim-kata-v2` |
+| **Use it for** | Almost everything | Dense or fast-starting workloads | Untrusted code where a VM is too heavy | Untrusted or multi-tenant code that needs a VM wall |
+
+Notice the shim row. Sandboxed runtimes usually ship their **own shim**, because booting a VM and asking an agent inside it to start a process is a different job from running runc (sec 6). Choosing between runtimes per Pod is the job of RuntimeClass (sec 9).
+
+<Takeaway>
+Any OCI runtime can sit under containerd or CRI-O. runc, crun and youki differ in speed but all share the host kernel; gVisor and Kata add a real boundary at the cost of startup time and some compatibility.
+</Takeaway>
+
+## Inside containerd
+
+**containerd** is a daemon that manages the complete container lifecycle on one machine: it pulls and stores images, prepares root filesystems, keeps records of containers, and runs them through shims and OCI runtimes. It exposes all of this as a gRPC API on a Unix socket, by default `/run/containerd/containerd.sock`. It was split out of Docker in 2016 and is now a graduated CNCF project. It is the runtime on most managed Kubernetes services, including EKS (Chapter 32).
+
+containerd is built as a set of small services wired together as plugins:
+
+<Diagram caption="containerd's main pieces">
+	<ContainerdInternals />
+</Diagram>
+
+### Namespaces: several tenants in one daemon
+
+A **containerd namespace** is a label that divides containerd's records, so that several clients can share one daemon without seeing each other's images and containers. It has nothing to do with Linux namespaces; it is only bookkeeping inside containerd.
+
+| containerd namespace | Used by |
+|---|---|
+| `default` | `ctr` and `nerdctl`, unless you pass another one |
+| `moby` | Docker Engine (`dockerd`) |
+| `k8s.io` | The CRI plugin, that is, everything the kubelet starts |
+
+This explains a common confusion: where Docker and Kubernetes share one containerd, `docker ps` does not show Kubernetes containers and a plain `ctr containers ls` shows neither. Pass `-n k8s.io` to see the Kubernetes side.
+
+### The content store
+
+The **content store** holds raw image data as **blobs**, each a file named by its SHA-256 digest: manifests, configs and compressed layers, as Chapter 03 described them. A layer shared by ten images is stored once. On disk it lives under `/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/`.
+
+### Snapshotters
+
+A compressed tarball cannot be used as a filesystem. A **snapshotter** unpacks layers into directories and produces, for each container, the mounts that stack them with a writable layer on top. The default is **overlayfs**, giving exactly the overlay mount from Chapter 01. Others exist for other storage back ends (`native`, `btrfs`, `zfs`, `devmapper`), and **lazy-loading** snapshotters such as stargz and SOCI start a container before the whole image has downloaded.
+
+### The metadata store and the services on top
+
+A small embedded **bolt** database records which images, containers and snapshots exist, and in which namespace. On top of these stores sit the services clients call, and the difference between two of them is the most useful thing to learn about containerd:
+
+- A **container** in containerd is **metadata only**: an ID, the image it uses, its snapshot, and the OCI spec to run. Creating one starts nothing.
+- A **task** is the **running process** for a container. Creating a task starts a shim, which calls runc create; starting the task calls runc start.
+
+### Find the bundle containerd built
+
+You can see the bundle containerd made for every running container:
+
+```bash
+# On a Kubernetes node using containerd. Each directory is one OCI bundle.
+sudo ls /run/containerd/io.containerd.runtime.v2.task/k8s.io/
+# 3f2a9c1d7b8e...  9c1e4b2a6d3f...  ...
+
+sudo ls /run/containerd/io.containerd.runtime.v2.task/k8s.io/3f2a9c1d7b8e*/
+# config.json  rootfs  ...plus files the shim uses to track the task
+```
+
+That `config.json` is the OCI spec generated from the Pod spec and image config; `rootfs` is the snapshotter's overlay mount.
+
+### Talk to containerd directly: ctr and nerdctl
+
+containerd ships with **`ctr`**, a low-level debugging client. It exposes containerd's model directly (separate pull, container and task steps), needs fully qualified image names, and sets up no networking beyond loopback. **`nerdctl`** is a separate project that gives containerd a Docker-compatible CLI, including port publishing (through CNI plugins, Chapter 16) and Compose.
+
+<CodeTabs labels={['Docker', 'containerd (ctr)', 'containerd (nerdctl)']}>
+
+```bash
+docker run -d --name web -p 8080:80 nginx:1.27
+docker ps
+```
+
+```bash
+# ctr wants the full reference, including registry and tag.
+sudo ctr images pull docker.io/library/nginx:1.27
+
+# "run" = create container + create task + start task. No port publishing.
+sudo ctr run -d docker.io/library/nginx:1.27 web
+
+sudo ctr containers ls       # metadata records
+sudo ctr tasks ls            # running processes, with host PIDs
+# TASK    PID      STATUS
+# web     52310    RUNNING
+
+sudo ctr tasks kill web      # SIGTERM to the task
+sudo ctr tasks rm web        # remove the stopped task
+sudo ctr containers rm web   # remove the metadata
+```
+
+```bash
+# The same flags as Docker, but talking to containerd (namespace "default").
+sudo nerdctl run -d --name web -p 8080:80 nginx:1.27
+sudo nerdctl ps
+
+# Look at what the kubelet started instead.
+sudo nerdctl --namespace k8s.io ps
+```
+
+</CodeTabs>
+
+<Takeaway>
+containerd is small services behind one gRPC socket: a content store, snapshotters that turn layers into mounts, and a metadata database split by containerd namespaces. A containerd container is a record; a task is the running process.
+</Takeaway>
+
+## The Shim: Why a Tiny Process Sits in the Middle
+
+A **shim** is a small, long-lived process that containerd starts to own running containers on its behalf. For runc-based containers the binary is `containerd-shim-runc-v2`, and containerd talks to it over **ttrpc**, a lighter form of gRPC. It looks like an unnecessary hop until you ask what would happen without it.
+
+### The problem: who is the parent?
+
+On Linux, when a process exits, the kernel keeps its exit status until its **parent** collects it with a `wait()` call. Whoever started a process also usually holds the other ends of its stdin, stdout and stderr pipes. As sec 3 showed, runc exits as soon as the container starts, so runc cannot be the parent for long. Consider the two obvious alternatives:
+
+- **Make containerd the parent.** Then restarting containerd would close every container's pipes (a process writing to a closed pipe gets `SIGPIPE` and may die) and lose every exit code. A daemon upgrade would become a node-wide outage.
+- **Make nobody the parent.** The orphan is adopted by the host's PID 1 (systemd), which knows nothing about containers and throws exit codes away.
+
+### The fix: a parent that does not restart
+
+The shim is started alongside the container and lives as long as the containers it owns. It calls runc to create and start the container, and marks itself as a **child subreaper**, a Linux feature that makes orphaned descendants get reparented to it instead of to PID 1. When runc exits, the container's process becomes the shim's child. Then the shim simply waits.
+
+<Diagram caption="The shim keeps the container alive while containerd is gone">
+	<ShimSurvives />
+</Diagram>
+
+So containerd can stop, crash or be upgraded while containers keep running; exit codes and stdio are held by the shim until containerd comes back for them. And because containerd only speaks the shim API, a different shim (gVisor's, Kata's) can do something completely different behind it.
+
+### See it on a node
+
+```bash
+# The shim's parent is PID 1, not containerd: it is deliberately detached.
+ps -eo pid,ppid,cmd | grep containerd-shim
+#  20115       1 /usr/bin/containerd-shim-runc-v2 -namespace k8s.io -id 9c1e4b2a6d3f... -address /run/containerd/containerd.sock
+
+# The Pod's processes are children of that shim.
+ps --ppid 20115 -o pid,cmd
+#   PID CMD
+# 20140 /pause
+# 20388 nginx: master process nginx -g daemon off;
+
+# Restart containerd: the Pod keeps serving, and its PIDs do not change.
+sudo systemctl restart containerd
+ps --ppid 20115 -o pid,cmd
+```
+
+With Kubernetes, the runc v2 shim groups containers: containerd normally starts **one shim per Pod**, which owns the Pod's pause container and all of its app containers. That is why the example above shows both under one shim, and why the `-id` on its command line is the Pod sandbox's ID.
+
+#### Why "containers survive a runtime restart" is a deliberate design, not a detail
+
+Node maintenance would be far riskier without it. Upgrading containerd, a routine part of the node upgrades in Chapter 28 and Chapter 39, does not by itself stop running workloads, because they do not depend on the daemon process staying up. The same is true for CRI-O, whose per-container `conmon` process plays the shim's role.
+
+<Takeaway>
+The shim is a small, long-lived parent for each container or Pod, so containerd can restart without killing containers or losing their output and exit codes, and so other runtimes can plug in behind one API.
+</Takeaway>
+
+## The Container Runtime Interface
+
+The **Container Runtime Interface (CRI)** is the API the kubelet uses to run Pods. It is a gRPC API, defined in protobuf in the Kubernetes project, and served by the runtime on a Unix socket. The kubelet is told where the socket is with `--container-runtime-endpoint` (or the `containerRuntimeEndpoint` field in its config file), for example `unix:///run/containerd/containerd.sock` or `unix:///var/run/crio/crio.sock`.
+
+### Why an interface at all
+
+Before the CRI, the kubelet had code for Docker (and later rkt) built into it, so every new runtime meant changes inside the kubelet. The CRI, introduced as alpha in Kubernetes 1.5 at the end of 2016, turned that around: Kubernetes defines what it needs, and any runtime that serves the API can be used. The current API version is `runtime.v1`.
+
+### Two services
+
+The CRI is split into two gRPC services, one for images and one for everything else.
+
+| Service | Main methods | What they do |
+|---|---|---|
+| **ImageService** | `PullImage`, `ImageStatus`, `ListImages`, `RemoveImage`, `ImageFsInfo` | Pull and manage images; report image disk usage for garbage collection |
+| **RuntimeService**: Pod sandboxes | `RunPodSandbox`, `StopPodSandbox`, `RemovePodSandbox`, `PodSandboxStatus`, `ListPodSandbox` | Create and destroy the shared environment of a Pod |
+| **RuntimeService**: containers | `CreateContainer`, `StartContainer`, `StopContainer`, `RemoveContainer`, `ListContainers`, `ContainerStatus`, `UpdateContainerResources` | Manage the containers inside a sandbox |
+| **RuntimeService**: streaming | `ExecSync`, `Exec`, `Attach`, `PortForward` | Back `kubectl exec`, `attach` and `port-forward` |
+| **RuntimeService**: other | `Version`, `Status`, `ContainerStats`, `ListContainerStats` | Health, version and resource usage |
+
+### The Pod sandbox
+
+There is no "run Pod" call. First the kubelet asks for a **Pod sandbox**, the shared environment the Pod's containers will live in: a network namespace with the Pod's IP, shared IPC and UTS namespaces, and a parent cgroup. Then it asks for each container to be created **inside** that sandbox.
+
+With runc-based runtimes, the sandbox is held open by a tiny **pause container** whose only job is to exist, so that the namespaces exist. App containers get `config.json` entries that *join* its namespaces (sec 2) rather than creating new ones. This is why containers in a Pod share `localhost`, and why an app container can crash and restart without the Pod losing its IP. Chapter 11 takes the sandbox and the pause container apart properly.
+
+For a VM-based runtime like Kata, the sandbox is the VM itself.
+
+### containerd or CRI-O
+
+Two runtimes implement the CRI on almost every cluster:
+
+| | containerd | CRI-O |
+|---|---|---|
+| **Scope** | General-purpose; the CRI is one plugin inside it | Built only to serve the Kubernetes CRI |
+| **Per-container helper** | `containerd-shim-runc-v2` (one per Pod) | `conmon` (one per container) |
+| **Image and storage code** | Its own content store and snapshotters | The `containers/image` and `containers/storage` libraries, shared with Podman |
+| **Versioning** | Its own release line (1.7, 2.x) | Minor versions follow Kubernetes minor versions |
+| **Where you meet it** | EKS, GKE, AKS, k3s, kind, most kubeadm clusters | OpenShift, and clusters that choose it deliberately |
+
+To the kubelet they are interchangeable: the same API, the same calls.
+
+<Takeaway>
+The CRI is the kubelet's only way to run anything: an ImageService and a RuntimeService over gRPC. Pods are built in two steps, a sandbox first (held open by the pause container) and then containers that join it.
+</Takeaway>
+
+## From kubectl run to a Running Process
+
+Now we can follow one command all the way down. The top half of this trace belongs to Part II of the course, so it is kept short here; the bottom half is this chapter.
+
+```bash
+kubectl run web --image=nginx:1.27
+```
+
+<Steps>
+
+1. **The API server stores a Pod.** `kubectl` sends a Pod object to the API server, which validates it and saves it in etcd, with no node yet. (Chapters 07 and 08.)
+2. **The scheduler picks a node** with room and binds the Pod to it. (Chapter 10.)
+3. **The kubelet on that node notices.** It watches for Pods bound to its node, creates the new Pod's cgroup and waits for its volumes.
+4. **RunPodSandbox.** The kubelet passes the Pod's name, namespace, UID, parent cgroup and DNS settings. containerd makes sure the pause image is present, creates a network namespace, calls the **CNI plugin** to give it an IP (Chapter 16), and starts the pause container through a new shim and runc. It returns a sandbox ID.
+5. **PullImage.** Following `imagePullPolicy`, the kubelet checks with `ImageStatus` and pulls if needed. Layers land in the content store and the snapshotter unpacks them.
+6. **CreateContainer.** The kubelet sends the container's command, environment, mounts, limits, security settings and log path. containerd prepares a snapshot, generates a `config.json` that joins the sandbox's namespaces, and records a container. Nothing runs yet.
+7. **StartContainer.** containerd creates a task. The Pod's shim runs `runc create` (namespaces, cgroup, mounts, root switch, privilege drop) and `runc start`, which execs `nginx`. runc exits and the shim stays as the parent. containerd copies stdout and stderr into the log file.
+8. **Status flows back up.** The kubelet polls the runtime, sees the container running, and reports `Running` and the Pod IP to the API server.
+
+</Steps>
+
+<Diagram caption="The CRI calls behind one Pod start">
+	<CriTrace />
+</Diagram>
+
+Most Pod start-up errors map onto one of these steps:
+
+| What you see | Where it failed |
+|---|---|
+| `ErrImagePull`, then `ImagePullBackOff` | Step 5: the image could not be pulled (wrong name, tag, or registry credentials) |
+| `CreateContainerConfigError` | Just before step 6: the kubelet could not build the container's config, often a missing ConfigMap or Secret (Chapter 22) |
+| `CreateContainerError` | Step 6 or 7: the runtime rejected or could not create the container |
+| `ContainerCreating` with a `FailedCreatePodSandBox` event | Step 4: the sandbox failed, usually in the CNI plugin or because of a bad RuntimeClass |
+| `CrashLoopBackOff` | Everything worked, then your program exited, again and again |
+
+### Watch it with crictl
+
+**`crictl`** is the CRI's own command-line client. It makes the same gRPC calls as the kubelet, so it works the same on containerd and CRI-O and shows things in Kubernetes terms. Point it at the runtime once in `/etc/crictl.yaml`:
+
+```yaml
+runtime-endpoint: unix:///run/containerd/containerd.sock
+image-endpoint: unix:///run/containerd/containerd.sock
+```
+
+Then, on a node:
+
+```bash
+sudo crictl pods --name web
+# POD ID          CREATED          STATE   NAME   NAMESPACE   ATTEMPT   RUNTIME
+# 9c1e4b2a6d3f1   2 minutes ago    Ready   web    default     0         (default)
+
+sudo crictl ps --pod 9c1e4b2a6d3f1
+# CONTAINER       IMAGE           CREATED          STATE     NAME   ATTEMPT   POD ID          POD
+# 3f2a9c1d7b8e4   a8758716bb6aa   2 minutes ago    Running   web    0         9c1e4b2a6d3f1   web
+
+sudo crictl logs 3f2a9c1d7b8e4          # reads the log file under /var/log/pods/
+sudo crictl inspect 3f2a9c1d7b8e4       # status, host PID, and the OCI spec containerd generated
+sudo crictl inspectp 9c1e4b2a6d3f1      # the sandbox: network namespace, Pod IP
+sudo crictl exec -it 3f2a9c1d7b8e4 sh   # the CRI Exec call
+```
+
+Column layouts differ slightly between crictl versions. Note that `crictl ps` does *not* show the pause container, because the CRI treats the sandbox as a Pod. `sudo ctr -n k8s.io containers ls` shows containerd's raw view, where the pause container is just one more container.
+
+<Takeaway>
+A Pod start is a short series of CRI calls: RunPodSandbox once, then PullImage, CreateContainer and StartContainer for each container. Most start-up errors name the step that failed, and `crictl` shows the result of each call on the node.
+</Takeaway>
+
+## RuntimeClass: Choosing a Runtime per Pod
+
+Most Pods should run on runc, but a few, such as code uploaded by customers, may need gVisor or Kata. Rather than a separate cluster for each, Kubernetes lets a Pod name the runtime it needs. A **RuntimeClass** is a cluster-scoped object that gives a name to a runtime configuration on the nodes. Its key field, **`handler`**, must match the name of a runtime configured in containerd or CRI-O.
+
+### Wire it up on the node
+
+First the runtime has to know about the extra handler. The config file format differs between containerd versions, which is a common source of mistakes when copying examples:
+
+<CodeTabs labels={['containerd 2.x', 'containerd 1.7', 'CRI-O']}>
+
+```toml
+# /etc/containerd/config.toml (config version 3)
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]
+  runtime_type = 'io.containerd.runsc.v1'
+```
+
+```toml
+# /etc/containerd/config.toml (config version 2)
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+  runtime_type = "io.containerd.runsc.v1"
+```
+
+```toml
+# A drop-in file in /etc/crio/crio.conf.d/
+[crio.runtime.runtimes.runsc]
+runtime_path = "/usr/local/bin/runsc"
+runtime_type = "oci"
+runtime_root = "/run/runsc"
+```
+
+</CodeTabs>
+
+In containerd, `runtime_type` says which shim to start: `io.containerd.runsc.v1` resolves to the binary `containerd-shim-runsc-v1`, just as the default `io.containerd.runc.v2` resolves to `containerd-shim-runc-v2`. The table key (`runsc` here) is the handler name. The gVisor binaries must, of course, be installed on the node, and the runtime restarted to load the new config.
+
+### Use it from a Pod
+
+```yaml
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc              # must match the runtime name in the node's config
+scheduling:
+  nodeSelector:
+    sandbox.example.com/gvisor: "true"   # only nodes that have runsc installed
+overhead:
+  podFixed:                 # example values: the sandbox's own cost
+    cpu: 100m
+    memory: 64Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: untrusted
+spec:
+  runtimeClassName: gvisor
+  containers:
+    - name: app
+      image: python:3.12-slim
+      command: ["sleep", "infinity"]
+```
+
+The kubelet passes the handler name in `RunPodSandbox`, and containerd starts the gVisor shim instead of the runc one. To confirm, run `kubectl exec untrusted -- dmesg`: under gVisor it prints gVisor's own short start-up messages, not the host's kernel log.
+
+**`scheduling`** adds a node selector (and optionally tolerations) to every Pod using the class, so they land only on nodes that have the runtime. **`overhead`** tells the scheduler and quotas that a sandboxed Pod costs more than its containers' requests (Chapter 23), for example a Kata VM's guest kernel.
+
+<Callout title="Trap: a handler name the node does not know" kind="warn">
+If <code>handler</code> does not match a runtime configured on the node, the Pod stays in <code>ContainerCreating</code> with a <code>FailedCreatePodSandBox</code> event saying no runtime is configured for that handler. Kubernetes does not check the handler against nodes in advance. Always pair a RuntimeClass with a <code>scheduling.nodeSelector</code>, so its Pods can only reach nodes that actually have the runtime.
+</Callout>
+
+<Takeaway>
+A RuntimeClass maps a name a Pod can ask for (`runtimeClassName`) to a handler configured in containerd or CRI-O. It lets one cluster run most Pods on runc and a few on gVisor or Kata, with scheduling and overhead handled for you.
+</Takeaway>
+
+## Why Kubernetes Removed dockershim
+
+For the first years of Kubernetes, most nodes ran Docker. When the CRI arrived, Docker Engine did not implement it, so Kubernetes kept an adapter called **dockershim** inside the kubelet that translated CRI calls into Docker API calls. In Kubernetes 1.20 (December 2020) dockershim was deprecated, and in **Kubernetes 1.24** (May 2022) it was removed.
+
+### Why it went
+
+With dockershim, starting a Pod went kubelet, dockershim, dockerd, containerd, shim, runc. But containerd already had its own CRI plugin, so dockershim and dockerd were two extra hops that added nothing Kubernetes used.
+
+dockershim was also the last runtime-specific code in the kubelet, every new node feature had to be built twice (once for CRI, once for dockershim), and dockerd brought builds, networking and volumes that a node never uses. Removing it made the kubelet speak only CRI.
+
+### Why your Docker-built images still work
+
+This was the most misunderstood part of the change. The removal was about **which runtime runs containers on nodes**, not about images. `docker build` produces images in the standard Docker v2 or OCI formats and pushes them with the standard registry protocol, so containerd and CRI-O pull and run them like any other. Dockerfiles, pipelines and registries did not need to change.
+
+### What did break
+
+Things that depended on **Docker being present on the node** did:
+
+| What broke | What replaced it |
+|---|---|
+| Pods that mount `/var/run/docker.sock` (CI builds, some agents) | Daemonless build tools (BuildKit, Kaniko and similar), or a separate build service |
+| Log agents reading `/var/lib/docker/containers/*/*-json.log` | Agents reading `/var/log/pods` and `/var/log/containers`, where the CRI runtime writes logs (Chapter 27) |
+| `docker ps`, `docker exec` and scripts calling the Docker API on nodes | `crictl`, or containerd's own API |
+
+Clusters that truly need Docker Engine on nodes can install **cri-dockerd**, an adapter maintained outside Kubernetes that does dockershim's old job. Managed services such as EKS moved their node images to containerd around the same time.
+
+To see what your nodes run:
+
+```bash
+kubectl get nodes -o wide
+# NAME     STATUS   ROLES    AGE   VERSION   ...   CONTAINER-RUNTIME
+# node-1   Ready    <none>   12d   v1.31.4   ...   containerd://1.7.24
+```
+
+<Callout title="Rule of thumb" kind="ok">
+Keep using Docker on your laptop to build and test images. Use <code>crictl</code> on nodes. The image is the contract between the two, and both sides speak the same OCI formats.
+</Callout>
+
+<Takeaway>
+dockershim was an adapter inside the kubelet that drove Docker Engine, which itself drove containerd. Kubernetes 1.24 removed it, so nodes run containerd or CRI-O directly. Images built with Docker are unaffected; only things that needed a Docker daemon on the node broke.
+</Takeaway>
+
+Put the whole chapter together and the answer to its title question is a chain of small, single-purpose programs:
+
+<Takeaway>
+The kubelet asks a CRI runtime (containerd or CRI-O) for a Pod sandbox and containers. The runtime pulls the image, builds an OCI bundle and starts a shim. The shim runs an OCI runtime such as runc, which builds the namespaces, cgroup and root filesystem, execs your program, and leaves the shim as its parent. Each layer exists to solve one problem, and knowing them tells you where to look when a Pod will not start.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this (on the node) |
+|---|---|
+| Which runtime and version each node uses | `kubectl get nodes -o wide` (column `CONTAINER-RUNTIME`) |
+| Whether the CRI runtime is up and answering | `sudo crictl version` and `sudo crictl info` |
+| The Pods and containers the runtime knows about | `sudo crictl pods` and `sudo crictl ps -a` |
+| A container's logs, even if the API server is down | `sudo crictl logs <container-id>` |
+| A container's host PID and generated OCI spec | `sudo crictl inspect <container-id>` |
+| A Pod sandbox's network namespace and IP | `sudo crictl inspectp <pod-id>` |
+| Everything containerd holds for Kubernetes, pause containers included | `sudo ctr -n k8s.io containers ls` and `sudo ctr -n k8s.io tasks ls` |
+| The shim that owns a Pod's processes | `ps -eo pid,ppid,cmd \| grep containerd-shim` |
+| The OCI bundle for a running container | `sudo ls /run/containerd/io.containerd.runtime.v2.task/k8s.io/<container-id>/` |
+| Why a sandbox failed (CNI or RuntimeClass problems) | `kubectl describe pod <pod>` (look for `FailedCreatePodSandBox`), then `journalctl -u containerd` |
+
+### Check yourself
+
+1. What is the difference between a low-level and a high-level runtime? Name one of each, and say which of them knows what an image is.
+2. Run the runc lifecycle by hand. What process do you see in the `created` state, and why did the first `runc kill` not stop `sleep`?
+3. Why does restarting containerd not kill the containers on a node? Which process is their parent, and what does it keep for them?
+4. List the CRI calls the kubelet makes to start a Pod with one container, in order. Which step has failed when a Pod shows `ImagePullBackOff`, and which when it shows `FailedCreatePodSandBox`?
+5. On a machine where Docker and the kubelet share one containerd, `docker ps` and a plain `ctr containers ls` both show none of the running Pods. Explain why, and how you would see them.
+6. A team wants a few Pods to run under gVisor. What has to be configured on the nodes, and what goes in the Pod spec?

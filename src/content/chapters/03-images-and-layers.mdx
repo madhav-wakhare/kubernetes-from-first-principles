@@ -1,28 +1,811 @@
 ---
-title: "Images and layers"
-summary: "How a container image is a stack of tarballs plus a JSON config, and why that matters."
+title: "Images and Layers"
+summary: "A first-principles walkthrough of what a container image really is: a graph of content-addressed blobs (an index, a manifest, a JSON config and a stack of layer tarballs) that a registry serves, a runtime verifies and overlayfs stacks into a root filesystem. Written so that tags, digests, build caches, pull errors and multi-architecture images stop being magic, because every Pod you will ever run starts with a pull."
 chapter: 3
 duration: "2-3 hours"
 part: foundations
-status: outline
 ---
 
-## The OCI image spec: manifest, config, layers
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import ImageGraph from '../../components/diagrams/ch03/ImageGraph.astro';
+import TagDrift from '../../components/diagrams/ch03/TagDrift.astro';
+import PullSequence from '../../components/diagrams/ch03/PullSequence.astro';
+import OverlayCopyUp from '../../components/diagrams/ch03/OverlayCopyUp.astro';
+import BuildCache from '../../components/diagrams/ch03/BuildCache.astro';
+import KubeletPull from '../../components/diagrams/ch03/KubeletPull.astro';
 
-_To be written._
+## What an Image Has to Do
 
-## Union filesystems and overlayfs
+Chapter 01 described an image as "a root filesystem you can ship". This chapter opens the box, so that when a Pod sits in `ImagePullBackOff`, or two nodes run different code under one tag, you can reason from the bytes up instead of guessing.
 
-_To be written._
+A **container image** is a set of files that together describe a root filesystem and how to start a process on it. Concretely, it is a small graph of **blobs**: one or more filesystem **layers** (tar archives), one **config** (a JSON document), and a **manifest** (another JSON document) that lists them. Every blob is named by the hash of its contents.
 
-## Content addressing and digests
+### Four jobs, four design choices
 
-_To be written._
+The format looks the way it does because shipping a filesystem to thousands of machines has four hard requirements. Each one maps to a piece of the design.
 
-## Registries and how a pull works
+| Requirement | The design choice |
+|---|---|
+| **Do not ship the same bytes twice.** Most images share a base OS and runtime. | The filesystem is split into **layers**, and identical layers are stored and transferred once |
+| **Prove the bytes are the ones you meant.** Images pass through networks, caches and mirrors. | Every blob is named by its **SHA-256 digest**, so any change in content changes the name |
+| **Run on more than one kind of machine.** x86-64 code will not run on an ARM CPU. | An **index** lists a separate image per platform under one name |
+| **Say how to start the process.** Files alone do not name a command, user or environment. | A **config** JSON travels with the layers |
 
-_To be written._
+### One format, three specifications
 
-## Why small images start faster
+Docker defined the original format. In 2015 Docker and others founded the **Open Container Initiative (OCI)** to standardise it, and the work became three specifications: the **image spec** (what an image is; this chapter), the **distribution spec** (how registries serve images; sec 4) and the **runtime spec** (how a runtime such as `runc` runs an unpacked image; Chapter 04). Docker's own format and the OCI format are close cousins, and every modern tool reads both.
 
-_To be written._
+<Takeaway>
+An image is a graph of content-addressed blobs: layers for the files, a config for how to run them, and a manifest that ties them together. Each part exists to solve one concrete shipping problem: deduplication, integrity, multiple platforms or start-up metadata.
+</Takeaway>
+
+## Inside the OCI Image Spec
+
+Every link between the parts of an image is a **descriptor**: a small JSON object that points at a blob by its `mediaType`, `digest` and `size` in bytes. The rest of the spec is four kinds of document joined by descriptors.
+
+<Diagram caption="An image is a graph of blobs joined by descriptors">
+	<ImageGraph />
+</Diagram>
+
+### The pieces, from the top down
+
+| Piece | Media type (OCI) | What it holds |
+|---|---|---|
+| **Image index** | `application/vnd.oci.image.index.v1+json` | A list of manifest descriptors, each tagged with a `platform` (os, architecture, optional variant) |
+| **Image manifest** | `application/vnd.oci.image.manifest.v1+json` | One descriptor for the config and an ordered list of descriptors for the layers |
+| **Image config** | `application/vnd.oci.image.config.v1+json` | Run settings (command, env, user, working directory), the platform, the layer `diff_ids` and the build history |
+| **Layer** | `application/vnd.oci.image.layer.v1.tar+gzip` (also `.tar` and `.tar+zstd`) | A tar archive of file changes, usually compressed |
+
+Docker's format uses the same structure under different names, such as `application/vnd.docker.distribution.manifest.list.v2+json` for an index and `application/vnd.docker.distribution.manifest.v2+json` for a manifest.
+
+### The manifest
+
+Here is a trimmed manifest for one platform of an image. It contains no files and no settings, only pointers.
+
+```json
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "digest": "sha256:5f8a…",
+    "size": 1471
+  },
+  "layers": [
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:9f1c…",
+      "size": 3623807
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:47ab…",
+      "size": 18452231
+    }
+  ]
+}
+```
+
+The order of `layers` matters: the first entry is the bottom of the stack, and each later layer is applied on top of the ones before it. A manifest may also carry `annotations` (free-form key-value metadata) and, since image spec 1.1, an `artifactType` and a `subject` field, which sec 9 uses for signatures and SBOMs.
+
+### The config
+
+The config is what turns a pile of files into something runnable. A trimmed example:
+
+```json
+{
+  "architecture": "amd64",
+  "os": "linux",
+  "config": {
+    "User": "65532",
+    "Env": ["PATH=/usr/local/bin:/usr/bin:/bin", "PYTHONUNBUFFERED=1"],
+    "Entrypoint": ["python"],
+    "Cmd": ["app.py"],
+    "WorkingDir": "/app",
+    "ExposedPorts": { "8080/tcp": {} },
+    "Labels": { "org.opencontainers.image.source": "https://github.com/example/app" }
+  },
+  "rootfs": {
+    "type": "layers",
+    "diff_ids": ["sha256:0c3e…", "sha256:b7d2…"]
+  },
+  "history": [
+    { "created_by": "COPY requirements.txt . # buildkit" },
+    { "created_by": "CMD [\"app.py\"]", "empty_layer": true }
+  ]
+}
+```
+
+When Kubernetes starts this image, `Entrypoint` and `Cmd` become the process's arguments unless the Pod overrides them: the Pod's `command` replaces `Entrypoint`, and its `args` replace `Cmd`. `ExposedPorts` is documentation only. Nothing opens or blocks a port because of it.
+
+### Two hashes per layer
+
+Look carefully and you will find two different hashes for each layer. The manifest's `layers[].digest` is the SHA-256 of the **compressed** blob, which is what travels over the network. The config's `rootfs.diff_ids` are the SHA-256 of the **uncompressed** tar, which is what ends up on disk.
+
+#### Why the spec keeps both
+
+- **Transport:** the registry and the puller check the bytes they actually move, which are compressed.
+- **Content:** the same files compressed with gzip and with zstd make different blobs but the same tar, and the `diff_id` shows they are the same layer.
+- **Stacking:** containerd names each unpacked snapshot by a **chain ID**, computed from the layer's `diff_id` and the chain ID of everything beneath it, because the same layer on a different parent is a different filesystem.
+
+### Take one apart
+
+You do not need to pull an image to read its metadata: `crane`, `skopeo` and `docker buildx imagetools` talk to registries directly.
+
+<CodeTabs labels={['crane', 'skopeo', 'Docker']}>
+
+```bash
+# The raw document the tag points at (an index for most public images).
+crane manifest nginx:1.27 | jq '.mediaType, .manifests[].platform'
+
+# The manifest and config for one platform.
+crane manifest --platform linux/arm64 nginx:1.27 | jq '.layers[] | .mediaType, .size'
+crane config   --platform linux/arm64 nginx:1.27 | jq '.config.Cmd, (.rootfs.diff_ids | length)'
+
+# The digest of whatever the tag points at right now.
+crane digest nginx:1.27
+# sha256:…
+```
+
+```bash
+# Raw manifest or index exactly as the registry serves it.
+skopeo inspect --raw docker://docker.io/library/nginx:1.27 | jq .mediaType
+
+# A summary for this machine's platform: digest, layers, env, labels.
+skopeo inspect docker://docker.io/library/nginx:1.27 | jq '.Digest, .Layers'
+
+# Copy one platform into an OCI layout directory on disk (run on Linux).
+skopeo copy docker://docker.io/library/alpine:3.20 oci:alpine-oci:3.20
+ls alpine-oci
+# blobs  index.json  oci-layout
+```
+
+```bash
+# Index and per-platform manifests in a readable form.
+docker buildx imagetools inspect nginx:1.27
+
+# Docker 25 and later write an OCI layout inside 'docker save' archives.
+docker save alpine:3.20 -o alpine.tar
+mkdir alpine-save && tar -xf alpine.tar -C alpine-save
+ls alpine-save
+# blobs  index.json  manifest.json  oci-layout   (some versions add a legacy file)
+```
+
+</CodeTabs>
+
+In a layout directory, every blob is a file under `blobs/sha256/`, named by its digest. You can follow the chain by hand: `index.json` points at a manifest, the manifest points at a config and layers, and each layer is an ordinary tar archive.
+
+```bash
+cd alpine-oci
+MANIFEST=$(jq -r '.manifests[0].digest' index.json | cut -d: -f2)
+LAYER=$(jq -r '.layers[0].digest' blobs/sha256/$MANIFEST | cut -d: -f2)
+
+file blobs/sha256/$LAYER
+# blobs/sha256/…: gzip compressed data, …
+
+tar -tzf blobs/sha256/$LAYER | grep -c .
+# the number of entries: Alpine's whole root filesystem as ordinary tar entries
+```
+
+<Takeaway>
+The spec has four documents: an index (one entry per platform), a manifest (one config plus ordered layers), a config (how to run it) and layers (tars of files). Descriptors join them, and each layer has a compressed digest for transport and an uncompressed `diff_id` for content.
+</Takeaway>
+
+## Content Addressing and Digests
+
+**Content addressing** means naming a piece of data by a hash of the data itself, instead of by a location or a label. In OCI that name is a **digest**: an algorithm, a colon and the hex-encoded hash, as in `sha256:9f1c…`. SHA-256 is what everyone uses in practice; the spec also registers SHA-512.
+
+The property that makes this work: **if a single byte changes, the digest changes**. A digest is a name and a checksum at once, so you can verify the bytes without trusting the network, the registry or any cache in between.
+
+### Digests all the way up
+
+The manifest contains the digests of the config and layers, and the index contains the digests of the manifests. So one index digest pins every byte beneath it, as a Git commit hash pins a whole tree. The digest of a manifest or index is simply the SHA-256 of the exact bytes the registry returns:
+
+```bash
+crane manifest alpine:3.20 | sha256sum
+# 1e42…  -
+crane digest alpine:3.20
+# sha256:1e42…
+```
+
+#### Why the exact bytes matter
+
+The hash covers the bytes as stored, not the meaning of the JSON. The same manifest with different whitespace has a different digest, so tools never reformat manifests. Likewise, recompressing a layer produces a new digest even though the files inside are identical.
+
+### Tags versus digests
+
+A **tag** is a human-friendly label in a repository, such as `1.27` or `latest`, that points at one manifest or index. A registry lets you move a tag at any time by pushing a new manifest under it. A digest cannot move, because it is derived from the content.
+
+| | Tag (`app:1.4`) | Digest (`app@sha256:3c9e…`) |
+|---|---|---|
+| **What it names** | Whatever was last pushed under that label | One exact manifest or index |
+| **Can it change?** | Yes, with any push by someone with write access | No; different content has a different digest |
+| **Same bytes on every node** | Only if nobody pushed between pulls | Always |
+| **Good for** | Finding and discussing versions | Deploying, rolling back, auditing |
+
+<Diagram caption="Same tag, different bytes: why tags drift">
+	<TagDrift />
+</Diagram>
+
+The failure in the diagram is common. A team rebuilds `app:1.4` to pick up a base image patch. Nodes that already cached `1.4` keep the old build; new nodes pull the new one. Your Deployment names one version and the cluster runs two.
+
+### Pinning by digest
+
+You can write a tag and a digest together in a Kubernetes `image` field: `registry.example.com/app:1.4@sha256:3c9e…`. When a digest is present the runtime pulls by digest and the tag is ignored for resolution, but it stays in the spec for humans to read.
+
+<Callout title="Rule of thumb: pin what you deploy, tag what you discuss">
+Use tags in conversations, changelogs and CI job names. Use digests in what actually runs: Deployment manifests, Helm values, base images in Dockerfiles. Pinning means you no longer get upstream patches silently, so pair it with a bot such as Renovate or Dependabot that opens a pull request when a new digest appears. For multi-architecture images, pin the <strong>index</strong> digest, not one platform's manifest digest, or arm64 nodes will be handed an amd64 image.
+</Callout>
+
+Some registries can also refuse to move tags at all; Amazon ECR calls this **tag immutability**, set per repository.
+
+<Takeaway>
+A digest is the SHA-256 of a blob's exact bytes, so it names and verifies the content at once, and one index digest pins every byte of every platform. Tags are movable labels; deploy by digest when you need the same bytes everywhere.
+</Takeaway>
+
+## Pulling an Image, Step by Step
+
+A **registry** is an HTTP server that stores blobs and manifests by digest and maps tags to digests, following the **OCI distribution spec**. Docker Hub, Amazon ECR, GitHub Container Registry, Google Artifact Registry and Harbor all implement the same small API, which is why one client can pull from all of them.
+
+### The API is small
+
+Every path starts with `/v2/` and a repository `name`, such as `library/nginx` or `team/billing-api`.
+
+| Purpose | Request |
+|---|---|
+| Check the API and learn how to authenticate | `GET /v2/` |
+| Fetch a manifest or index by tag or digest | `GET /v2/<name>/manifests/<reference>` |
+| Fetch a blob (config or layer) | `GET /v2/<name>/blobs/<digest>` |
+| Check whether a blob already exists (used by push) | `HEAD /v2/<name>/blobs/<digest>` |
+| Push a manifest, optionally under a tag | `PUT /v2/<name>/manifests/<reference>` |
+| List artefacts that refer to a manifest (signatures, SBOMs) | `GET /v2/<name>/referrers/<digest>` |
+
+Push is the same idea in reverse: upload only the blobs the registry lacks, then `PUT` the manifest. That is why pushing a new version usually uploads one or two small layers.
+
+### The pull sequence
+
+<Diagram caption="One pull, as seen on the wire">
+	<PullSequence />
+</Diagram>
+
+This is what containerd (or Docker, or CRI-O) does when asked to pull `nginx:1.27` on an amd64 Linux node:
+
+<Steps>
+
+1. **Normalise the name.** `nginx:1.27` becomes `docker.io/library/nginx:1.27`: official Docker Hub images live under `library/`, and Docker Hub's API host is `registry-1.docker.io`. A name with no tag gets `:latest`.
+2. **Authenticate.** `GET /v2/` returns `401 Unauthorized` with a `WWW-Authenticate: Bearer realm=…,service=…` header. The client asks that realm for a token scoped to `repository:library/nginx:pull`, with credentials if it has any (public images get an anonymous token), and sends the token on every later request.
+3. **Resolve the reference.** `GET /v2/library/nginx/manifests/1.27`, with an `Accept` header listing the manifest and index media types the client understands. The `Content-Type` of the response says which kind came back, and the digest of the body is the tag's resolved digest.
+4. **Pick a platform.** If the response is an index, the client chooses the entry whose `platform` matches the node (`linux`, `amd64`) and fetches that manifest by digest.
+5. **Fetch the config.** `GET /v2/library/nginx/blobs/sha256:…`. Its digest is checked, and its `diff_ids` say what each layer must hash to once uncompressed.
+6. **Fetch the missing layers.** Layers already in the local **content store**, from any image, are skipped. The rest are downloaded, often in parallel and often via a redirect to object storage or a CDN. Size and SHA-256 are checked as the bytes stream in.
+7. **Unpack in order.** From the bottom up, each blob is decompressed, its `diff_id` verified and its tar applied on top of the snapshot below. Whiteout entries (sec 5) become overlayfs whiteouts. Each result is committed as a read-only **snapshot**, keyed by its chain ID.
+8. **Record the image.** The name is stored in the runtime's metadata, pointing at the resolved digest. Starting a container from it now needs no network.
+
+</Steps>
+
+### Do it with curl
+
+The protocol is plain enough to drive by hand. This fetches the index for `alpine:3.20` from Docker Hub anonymously:
+
+```bash
+TOKEN=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/alpine:pull" \
+  | jq -r .token)
+
+curl -s -H "Authorization: Bearer $TOKEN" \
+  -H "Accept: application/vnd.oci.image.index.v1+json" \
+  -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+  https://registry-1.docker.io/v2/library/alpine/manifests/3.20 \
+  | jq '.manifests[] | {platform, digest}'
+```
+
+Request one of those digests with the manifest media type in `Accept`, and you have done step 4 yourself.
+
+### Where the bytes live afterwards
+
+On a containerd node, compressed blobs sit under `/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/` and unpacked layers under `/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/`. Unless containerd is configured to discard them, the compressed blobs are kept after unpacking, so an image can use disk space twice. Chapter 04 covers containerd's internals.
+
+<Callout title="Reading a failed pull" kind="warn">
+The error tells you which step failed. <strong>401 or 403</strong> is credentials or permissions (step 2). <strong>404</strong> or <strong>not found</strong> on a manifest is a wrong name or a missing tag (step 3). <strong>429 Too Many Requests</strong> is a rate limit. A <strong>digest mismatch</strong> means corrupted or altered bytes (steps 5-7). Timeouts and TLS errors mean the registry was never reached.
+</Callout>
+
+<Takeaway>
+A pull is a handful of HTTP requests: authenticate, resolve the tag to a digest, pick the platform, fetch the config and only the layers you lack, verify every digest, and unpack the layers in order into snapshots. After that the image is local, and starting a container needs no network.
+</Takeaway>
+
+## Overlayfs in Depth
+
+Chapter 01 showed that a container's root filesystem is image layers stacked with overlayfs. Here we look at what happens when a process writes and deletes files, because those rules explain image size and container disk use.
+
+**Overlayfs** is a Linux filesystem that presents several directories as one. It takes one or more read-only **lower directories** (`lowerdir`), one writable **upper directory** (`upperdir`) and an empty **work directory** (`workdir`) on the same filesystem as the upper one, and mounts their union at a **merged** directory.
+
+```bash
+mount -t overlay overlay \
+  -o lowerdir=/layers/3:/layers/2:/layers/1,upperdir=/c1/upper,workdir=/c1/work \
+  /c1/merged
+```
+
+In `lowerdir`, the **leftmost** directory is the **top** of the stack. For an image, the runtime lists the snapshot of the last layer first and the base layer last.
+
+### Reading: the top copy wins
+
+To look up a path, overlayfs checks the upper directory, then each lower directory from top to bottom, and returns the first match. A file in layer 3 hides a file at the same path in layer 1. Directories are merged: listing `/etc` shows the union of every layer's `/etc`.
+
+### Writing: copy-up
+
+Lower directories are never modified. When a process opens a lower file for writing, or changes its owner or permissions, overlayfs first performs a **copy-up**: it copies the whole file into the upper directory, then lets the change happen there. From then on, the upper copy hides the lower one.
+
+Copy-up works on whole files: appending one line to a 2 GB file copies 2 GB first. That is one reason databases belong on a volume, not on the container's root filesystem. (With the `metacopy` mount option, a pure ownership or permission change copies only metadata.)
+
+### Deleting: whiteouts
+
+A process cannot delete a lower file, because lower directories are read-only. Instead overlayfs records the deletion in the upper directory as a **whiteout**: a character device with device number 0/0 at the same path. During lookup a whiteout means "this file does not exist", so the lower copy is hidden.
+
+Deleting a directory and then creating a new one at the same path needs one more trick. The new upper directory is marked **opaque** with the extended attribute `trusted.overlay.opaque="y"`, which tells overlayfs not to merge in any lower directory beneath it.
+
+<Diagram caption="Copy-up on write, whiteout on delete">
+	<OverlayCopyUp />
+</Diagram>
+
+### How layers carry whiteouts
+
+Device files need privileges to create and do not travel well between systems, so the image spec uses marker file names instead. A file called `.wh.secret.txt` in a layer means "delete `secret.txt` from the layers below". A file called `.wh..wh..opq` inside a directory means "this directory is opaque". When a runtime unpacks a layer for the overlayfs snapshotter, it turns these markers into real overlayfs whiteouts and opaque attributes.
+
+#### Why deleting a file in a later layer does not shrink the image
+
+The deletion is a new entry in a new layer; the original bytes stay in the earlier layer, which every node still downloads. Downloading an archive in one `RUN` and deleting it in the next leaves the archive in the image. A secret copied in and deleted later is not deleted either: anyone who pulls the image can read it from the earlier layer.
+
+### See it for yourself
+
+<CodeTabs labels={['Plain Linux', 'Seen from the host']}>
+
+```bash
+mkdir -p /tmp/ov/{lower1,lower2,upper,work,merged}
+echo base  > /tmp/ov/lower1/a.txt
+echo keep  > /tmp/ov/lower1/b.txt
+echo newer > /tmp/ov/lower2/a.txt          # will hide lower1/a.txt
+
+sudo mount -t overlay overlay \
+  -o lowerdir=/tmp/ov/lower2:/tmp/ov/lower1,upperdir=/tmp/ov/upper,workdir=/tmp/ov/work \
+  /tmp/ov/merged
+
+cat /tmp/ov/merged/a.txt                          # newer   (top layer wins)
+echo changed | sudo tee -a /tmp/ov/merged/b.txt   # triggers a copy-up
+cat /tmp/ov/lower1/b.txt                          # keep    (lower is untouched)
+sudo rm /tmp/ov/merged/a.txt                      # creates a whiteout
+
+ls -l /tmp/ov/upper
+# c--------- 1 … 0, 0 … a.txt     <- whiteout: character device 0/0
+# -rw-r--r-- 1 …   13 … b.txt     <- the copied-up file, now edited
+```
+
+```bash
+# The overlay mount behind a running container on a containerd node.
+# Each lowerdir entry is the snapshot directory of one image layer.
+PID=$(sudo crictl inspect <container-id> | jq .info.pid)
+sudo grep overlay /proc/$PID/mountinfo | tr ',' '\n' | grep -E '^(lowerdir|upperdir|workdir)='
+# lowerdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/41/fs:…
+# upperdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/58/fs
+# workdir=/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots/58/work
+```
+
+</CodeTabs>
+
+<Takeaway>
+Overlayfs reads from the top layer down, copies a whole file up before its first write, and records deletes as whiteouts in the upper layer. Lower layers never change, so deleting a file in a later layer hides it but never removes its bytes from the image.
+</Takeaway>
+
+## From Dockerfile to Layers
+
+A **Dockerfile** is a script that a builder, today almost always **BuildKit**, runs to produce an image. Each instruction either adds a filesystem layer or changes only the config, and that split explains both image size and build speed.
+
+| Instruction | Effect on the image |
+|---|---|
+| `FROM` | Starts from another image's layers and config |
+| `RUN` | Runs a command in a temporary container and saves its filesystem changes as a **new layer** |
+| `COPY`, `ADD` | Copies files from the build context (or another stage) as a **new layer** |
+| `ENV`, `CMD`, `ENTRYPOINT`, `USER`, `EXPOSE`, `LABEL` | Change the **config** only; the history records them with no layer |
+| `ARG` | Available during the build; not set in the running container, though values used by `RUN` can appear in the history |
+
+`docker history` shows the result, one row per history entry, newest first:
+
+```bash
+docker history --format '{{.Size}}\t{{.CreatedBy}}' myapp:1.0
+# 0B      CMD ["python" "app.py"]
+# 41kB    COPY . . # buildkit
+# 38.2MB  RUN /bin/sh -c pip install --no-cache-dir -r requirements.txt # buildkit
+# 1.2kB   COPY requirements.txt . # buildkit
+# …       (the rows of the python:3.12-slim base image follow)
+```
+
+### The build cache
+
+BuildKit keeps a **build cache**: for each instruction it computes a key from the parent step and the instruction's inputs, and if the key matches an earlier build, it reuses that layer.
+
+| Instruction | What the cache key looks at |
+|---|---|
+| `RUN` | The parent layer and the exact command string. The command is **not** run again to see whether its result would differ. |
+| `COPY`, `ADD` | The parent layer and a checksum of the **contents** of the copied files (timestamps are ignored) |
+| Any instruction | Once one step misses the cache, **every later step** is rebuilt, because its parent changed |
+
+The last row is the rule that matters. A cache miss cascades downward, so the order of instructions decides how much work a small change costs.
+
+<Diagram caption="Order instructions from least to most frequently changed">
+	<BuildCache />
+</Diagram>
+
+<CodeTabs labels={['Slow rebuilds', 'Fast rebuilds']}>
+
+```dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+# Any change to any file invalidates this layer...
+COPY . .
+# ...so every code change reinstalls every dependency.
+RUN pip install --no-cache-dir -r requirements.txt
+CMD ["python", "app.py"]
+```
+
+```dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+# Only the dependency list, which changes rarely.
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+# Source code changes on every commit, so it goes last.
+COPY . .
+CMD ["python", "app.py"]
+```
+
+</CodeTabs>
+
+The same pattern applies everywhere: `package-lock.json` before `npm ci`, `go.sum` before `go mod download`.
+
+### Habits that keep layers honest
+
+- **Clean up in the same `RUN`.** `apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*` leaves no package lists in any layer.
+- **Use `.dockerignore`** to keep `.git`, `node_modules` and local `.env` files out of the build context and out of `COPY . .`.
+- **Use cache mounts** such as `RUN --mount=type=cache,target=/root/.cache/pip` to keep a package manager's cache between builds without putting it in a layer.
+- **Never put secrets in layers.** `RUN --mount=type=secret,id=npmrc,target=/root/.npmrc npm ci`, with `docker build --secret id=npmrc,src=$HOME/.npmrc`, shows the secret to one step without writing it into the image. `ARG` and `ENV` values can end up in the config or history.
+
+<Callout title="A cached RUN is not a fresh RUN" kind="warn">
+Because the cache key for <code>RUN</code> is the command text, <code>RUN apt-get update && apt-get upgrade -y</code> stays cached for as long as that line and its parent are unchanged, and you keep shipping the packages from the first build. Rebuild images on a schedule with <code>--pull</code> (fetch a fresh base image) and <code>--no-cache</code> when you actually want new packages.
+</Callout>
+
+<Takeaway>
+`RUN`, `COPY` and `ADD` add layers; most other instructions only edit the config. The build cache reuses a step when its parent and inputs are unchanged, and a miss rebuilds everything after it, so put what changes least at the top of the Dockerfile.
+</Takeaway>
+
+## Multi-Stage Builds and Small Images
+
+The tools needed to **build** software (compilers, headers, package managers, test frameworks) are rarely needed to **run** it, but a single-stage Dockerfile ships all of them. A **multi-stage build** fixes this: each `FROM` starts a new stage, and the final image contains only the last stage plus whatever you copy into it with `COPY --from`.
+
+```dockerfile
+# syntax=docker/dockerfile:1
+
+# Stage 1: everything needed to compile.
+FROM golang:1.25 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/server ./cmd/server
+
+# Stage 2: only what is needed to run.
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/server /server
+ENTRYPOINT ["/server"]
+```
+
+The final image holds one static binary and the few files the distroless base provides. The toolchain and source code stay behind in the build stage, and `docker build --target build` can stop at that stage, for example to run tests.
+
+### Choosing a base image
+
+| Base | What is inside | Watch out for |
+|---|---|---|
+| `scratch` | Nothing: an empty filesystem, for fully static binaries | No CA certificates, time zone data, `/etc/passwd` or shell; copy in what you need |
+| Distroless (`gcr.io/distroless/static-debian12`, `base-debian12`, …) | CA certificates, time zone data, user entries; `base` adds glibc. No shell or package manager | Debugging needs an ephemeral container (Chapter 27); `:debug` variants add a BusyBox shell |
+| `alpine` | musl libc, BusyBox and `apk`, a few MB | musl differs from glibc (below) |
+| `debian:bookworm-slim`, `ubuntu` | glibc, a shell, `apt`, a trimmed base system, tens of MB | More packages to patch and scan |
+| Full language images (`python:3.12`, `node:22`) | A whole distribution plus compilers, hundreds of MB | Fine for build stages, rarely right for the final one |
+
+### The musl question
+
+Alpine is small partly because it uses **musl** instead of **glibc**, the C library that Debian, Ubuntu and Red Hat use. Most software does not notice. Some does:
+
+- **Prebuilt binaries** linked against glibc do not run on Alpine. Python's common `manylinux` wheels are glibc builds, so `pip` may compile packages from source instead, which is slower and can make the image larger.
+- **DNS resolution** differs from glibc; for example, older musl versions did not retry over TCP when an answer was too big for UDP. Kubernetes leans heavily on DNS search domains (Chapter 18), so this shows up there first.
+- **Memory allocation** behaves differently, and some heavily multi-threaded programs run slower with musl's default allocator.
+
+So "smallest" is not automatically "best"; distroless or slim Debian is often the less surprising choice.
+
+### Why small images start faster
+
+A Pod cannot start until its pull finishes, and the cost of a pull grows with three things:
+
+- **Bytes to download.** Only missing layers are fetched, so shared base layers already on the node cost nothing.
+- **Decompression.** gzip decompresses largely on a single core; zstd decompresses faster, which is one reason it was added to the spec.
+- **Unpacking.** Every file in every layer is written to disk, so a layer with a hundred thousand small files is slow even if it compresses well.
+
+You feel this most when autoscaling adds an empty node (Chapter 25, Chapter 37) and every Pod on it pulls from nothing. Make images smaller, and share base layers across services so most bytes are already cached. For images that cannot be small, **lazy-pulling** snapshotters such as the stargz snapshotter and AWS's SOCI snapshotter start the container before all layers arrive and fetch file contents on demand.
+
+<p class="analogy">Layered images work like flat-pack furniture kits that share most of their screws and panels. The first kit is a big delivery; after that, each new kit only needs the parts you do not already have in the garage.</p>
+
+<Takeaway>
+Multi-stage builds keep compilers and source code out of the final image. Pick the smallest base that still behaves predictably for your software: `scratch` or distroless for static binaries, slim Debian for software that expects glibc, Alpine when you understand musl. Small, shared layers mean fast pulls on fresh nodes.
+</Takeaway>
+
+## Multi-Architecture Images
+
+An image holds machine code, so it is tied to a CPU architecture: Chapter 01 noted that an `amd64` image will not run on an ARM node. A **multi-architecture image** solves this with the image index from sec 2: one name, one index and one manifest per platform. The runtime on each node picks the entry that matches it (step 4 in sec 4), so `nginx:1.27` gives an x86 node x86 code and a Graviton node arm64 code without anyone changing the Pod spec.
+
+The `platform` of each entry has an `os` (almost always `linux`), an `architecture` using Go's `GOARCH` names (`amd64`, `arm64`, `ppc64le`, …) and an optional `variant` for CPU generations, such as `v7` for 32-bit `arm`.
+
+### Building one
+
+`docker buildx` builds every platform and pushes the manifests and the index in one command. Foreign platforms are produced in one of three ways:
+
+- **Emulation.** QEMU, registered through the kernel's `binfmt_misc`, runs foreign binaries in `RUN` steps. No Dockerfile changes, but CPU-heavy steps can be many times slower.
+- **Cross-compilation.** The build stage runs natively and tells the compiler which target to produce, using the `BUILDPLATFORM`, `TARGETOS` and `TARGETARCH` values BuildKit provides.
+- **Native builders.** An arm64 machine joins buildx as a second builder node.
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM --platform=$BUILDPLATFORM golang:1.25 AS build
+ARG TARGETOS TARGETARCH
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/server ./cmd/server
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/server /server
+ENTRYPOINT ["/server"]
+```
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t registry.example.com/team/server:1.4.0 --push .
+
+docker buildx imagetools inspect registry.example.com/team/server:1.4.0
+# Name:      registry.example.com/team/server:1.4.0
+# MediaType: application/vnd.oci.image.index.v1+json
+# Digest:    sha256:…
+#
+# Manifests:
+#   Name:      registry.example.com/team/server:1.4.0@sha256:…
+#   MediaType: application/vnd.oci.image.manifest.v1+json
+#   Platform:  linux/amd64
+#   …
+```
+
+If you also see entries with platform `unknown/unknown`, those are not images. Recent BuildKit versions attach build attestations (provenance, and SBOMs when requested) to the index as extra manifests, and runtimes ignore them when picking a platform.
+
+<Callout title="The signature of a wrong-architecture image" kind="warn">
+A container that crashes immediately with <code>exec format error</code> is almost always running a binary built for another CPU. Inspect the image with <code>docker buildx imagetools inspect</code> or <code>crane manifest</code>. If the index has no entry for the node's architecture, the pull fails with an error such as <code>no match for platform in manifest</code>; if the image is single-platform, it may pull fine and then crash. Compare with the node's <code>kubernetes.io/arch</code> label.
+</Callout>
+
+Chapter 42 moves workloads to AWS Graviton (arm64) to save cost, and the first prerequisite is that every image they use, sidecars and init containers included, has an arm64 entry in its index.
+
+<Takeaway>
+A multi-architecture image is an index with one manifest per platform, and each node pulls only its own. Build them with buildx, preferably by cross-compiling, and treat `exec format error` as a missing platform until proven otherwise.
+</Takeaway>
+
+## Image Security Basics
+
+Three practices answer three questions about an image you are about to run: **scanning** (does it contain known vulnerabilities?), **SBOMs** (what exactly is in it?) and **signing** (who built it, and has it changed since?).
+
+### Scanning
+
+A scanner such as Trivy, Grype, Docker Scout or Amazon ECR's image scanning reads the package databases inside the layers (`dpkg`, `apk`, `rpm`) along with language lock files, builds a list of components, and matches it against vulnerability databases. It only finds known, reported problems in software it can identify.
+
+```bash
+trivy image --severity HIGH,CRITICAL registry.example.com/team/server:1.4.0
+grype registry.example.com/team/server:1.4.0
+```
+
+Most findings in a typical image come from the **base image**, so a smaller base (sec 7) cuts the noise most. And a clean image becomes vulnerable as new CVEs are published, so rescan registry images on a schedule, not only in CI.
+
+### SBOMs
+
+A **software bill of materials (SBOM)** is a machine-readable inventory of every component in the image, in a standard format: **SPDX** or **CycloneDX**. Generate it once at build time, and when the next widely used library has a critical bug, "which of our images contain it?" becomes a query instead of a fire drill.
+
+```bash
+syft registry.example.com/team/server:1.4.0 -o spdx-json > sbom.spdx.json
+```
+
+### Signing with cosign and Sigstore
+
+A **signature** binds an identity to an image digest; signing a tag would be meaningless, because tags move. It proves who built the image, not that the code is safe. **cosign**, part of the **Sigstore** project, supports keyless signing (Notation, from the Notary Project, is the main alternative). In CI it uses the job's OIDC identity (for example, a GitHub Actions workflow) to get a short-lived certificate from Sigstore's **Fulcio** certificate authority, signs with it, and records the signature in **Rekor**, a public transparency log.
+
+```bash
+# In CI, after pushing: sign the digest, not the tag.
+cosign sign --yes registry.example.com/team/server@sha256:…
+
+# Attach the SBOM as a signed attestation.
+cosign attest --yes --type spdxjson --predicate sbom.spdx.json \
+  registry.example.com/team/server@sha256:…
+
+# Anyone can then check who signed it.
+cosign verify \
+  --certificate-identity https://github.com/example/server/.github/workflows/release.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  registry.example.com/team/server@sha256:…
+```
+
+Signatures and attestations are stored in the registry next to the image. Older cosign versions push them under a tag derived from the digest (`sha256-<hex>.sig`). The OCI 1.1 approach is a separate manifest whose `subject` field points at the image, discoverable through the referrers API from sec 4.
+
+<Callout title="Signing only helps if something checks" kind="ok">
+A signature nobody verifies protects nothing. In Kubernetes, verification belongs in <strong>admission control</strong>, the step where the API server can reject a Pod before it is stored. Policy engines such as Kyverno and Sigstore's policy-controller can require that every image comes from an approved registry, is referenced by digest and carries a valid signature from your CI. Chapter 26 covers admission control.
+</Callout>
+
+<Takeaway>
+Scan to find known vulnerabilities, keep an SBOM to know what you shipped, and sign digests so a cluster can prove where an image came from. Small base images make all three easier, and signatures only matter when admission control enforces them.
+</Takeaway>
+
+## How Kubernetes Uses Images
+
+Kubernetes itself never downloads an image. The **kubelet** on each node decides *whether* a pull is needed and with which credentials, then asks the container runtime to do it over the **Container Runtime Interface (CRI)**, the gRPC API that Chapter 04 covers.
+
+<Diagram caption="From the image field to a running container">
+	<KubeletPull />
+</Diagram>
+
+### The image field and the pull policy
+
+A container's `image` field is an ordinary reference: `nginx:1.27`, `registry.example.com/team/server:1.4.0`, or either of those with `@sha256:…` added. `imagePullPolicy` decides when the kubelet asks the runtime to pull:
+
+| `imagePullPolicy` | Behaviour |
+|---|---|
+| `Always` | Resolve the reference with the registry every time a container starts. If that digest is already on the node, no layers are downloaded. |
+| `IfNotPresent` | Pull only if the image is not already on the node. |
+| `Never` | Never pull. If the image is missing, the container fails with `ErrImageNeverPull`. |
+
+If you leave the field out, the API server fills in a default when the Pod is created: **`Always`** if the tag is `:latest` or there is no tag, and **`IfNotPresent`** otherwise, including for digest references. The default is set once, at creation; changing the tag later does not change it.
+
+<Callout title="Rule of thumb: digest plus IfNotPresent" kind="ok">
+A digest reference with <code>IfNotPresent</code> is the most predictable combination: the node either has those exact bytes or fetches them, and never asks the registry again about an image it already has. A mutable tag with <code>IfNotPresent</code> is exactly the combination that produces the drift in sec 3.
+</Callout>
+
+### What the kubelet does
+
+<Steps>
+
+1. **Check the node.** The kubelet calls the CRI `ImageStatus` method. With `IfNotPresent` and the image present, it skips to step 4.
+2. **Find credentials.** It collects credentials for the image's registry: the Pod's `imagePullSecrets`, those on the Pod's ServiceAccount, and any **kubelet credential provider** plugin on the node. On EKS, such a plugin fetches short-lived Amazon ECR credentials with the node's IAM role (Chapter 32).
+3. **Pull.** It calls CRI `PullImage`. containerd runs the sequence from sec 4 and stores the result in its `k8s.io` namespace. The kubelet records `Pulling` and `Pulled` events.
+4. **Create the container.** It calls `CreateContainer`. The runtime prepares a fresh writable snapshot on top of the image's layers, mounted with overlayfs as in sec 5.
+
+</Steps>
+
+By default the kubelet pulls one image at a time (`serializeImagePulls: true`); setting it to `false`, optionally with `maxParallelImagePulls`, allows parallel pulls.
+
+### Private registries
+
+An **image pull secret** is a Secret of type `kubernetes.io/dockerconfigjson` that holds the same JSON `docker login` writes. Reference it from the Pod, or attach it to a ServiceAccount so that every Pod using that account gets it.
+
+<CodeTabs labels={['kubectl', 'YAML']}>
+
+```bash
+kubectl create secret docker-registry regcred \
+  --docker-server=registry.example.com \
+  --docker-username=ci-reader \
+  --docker-password="$REGISTRY_TOKEN"
+
+# Give it to every Pod that uses the default ServiceAccount in this namespace.
+kubectl patch serviceaccount default \
+  -p '{"imagePullSecrets": [{"name": "regcred"}]}'
+```
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: server
+spec:
+  imagePullSecrets:
+    - name: regcred
+  containers:
+    - name: server
+      image: registry.example.com/team/server:1.4.0@sha256:…
+      imagePullPolicy: IfNotPresent
+```
+
+</CodeTabs>
+
+<Callout title="A cached private image is a shared private image" kind="warn">
+Credentials are checked when an image is <strong>pulled</strong>, not when it is <strong>used</strong>. Once a private image is on a node, another Pod there with <code>IfNotPresent</code> can start it without any pull secret. In multi-tenant clusters, force <code>Always</code> (the <code>AlwaysPullImages</code> admission plugin does this cluster-wide), or check whether your Kubernetes version offers the kubelet feature that re-verifies credentials for cached images.
+</Callout>
+
+### Image garbage collection
+
+The kubelet's **image garbage collector** watches the disk that holds images. When usage passes `imageGCHighThresholdPercent` (85% by default), it deletes images that no container is using, least recently used first, until usage falls below `imageGCLowThresholdPercent` (80% by default). Images newer than `imageMinimumGCAge` are spared, and **pinned** images, such as the runtime's `pause` image that every Pod uses (Chapter 11), are never removed.
+
+If that cannot free enough space, the kubelet reports **disk pressure** and evicts Pods (Chapter 23). Large images cost disk as well as pull time.
+
+### When a pull fails
+
+| Status or event | What it means | Usual causes |
+|---|---|---|
+| `ErrImagePull` | The most recent pull attempt failed | Any of the failures in sec 4 |
+| `ImagePullBackOff` | The kubelet is waiting before it tries again, with a delay that grows after each failure | The same failure, repeating |
+| `ErrImageNeverPull` | `imagePullPolicy: Never` and the image is not on the node | Image not pre-loaded on that node |
+| `InvalidImageName` | The reference cannot be parsed | Typo or uppercase letters in the name |
+| `CrashLoopBackOff` with `exec format error` in the logs | The pull worked, but the binary is for another CPU | A missing platform in a multi-arch image (sec 8) |
+
+`kubectl describe pod` shows the registry's answer in the events, which is usually all you need:
+
+```bash
+kubectl describe pod server-7c9d…
+# Events:
+#   Type     Reason   Age  From     Message
+#   ----     ------   ---  ----     -------
+#   Normal   Pulling  14s  kubelet  Pulling image "registry.example.com/team/server:1.4.1"
+#   Warning  Failed   13s  kubelet  Failed to pull image "registry.example.com/team/server:1.4.1": … not found
+#   Warning  Failed   13s  kubelet  Error: ErrImagePull
+#   Normal   BackOff  12s  kubelet  Back-off pulling image "registry.example.com/team/server:1.4.1"
+#   Warning  Failed   12s  kubelet  Error: ImagePullBackOff
+```
+
+### Looking from the node
+
+A Kubernetes node usually has no Docker. Use `crictl`, which speaks CRI like the kubelet, or `ctr`, containerd's own client. Kubernetes images live in containerd's `k8s.io` namespace, so `ctr` needs `-n k8s.io` to see them.
+
+<CodeTabs labels={['crictl', 'ctr']}>
+
+```bash
+sudo crictl images                       # images the kubelet can see
+# IMAGE                          TAG      IMAGE ID   SIZE
+# docker.io/library/nginx        1.27     …          …
+# registry.k8s.io/pause          3.10     …          …
+
+sudo crictl images --digests             # add the manifest digests
+sudo crictl pull nginx:1.27              # pull the way the kubelet would
+sudo crictl inspecti nginx:1.27          # the full image record, including the config
+sudo crictl rmi --prune                  # remove images no container uses
+```
+
+```bash
+sudo ctr -n k8s.io images ls -q          # image references only
+sudo ctr -n k8s.io content ls | head     # raw blobs in the content store
+sudo ctr -n k8s.io snapshots ls | head   # unpacked layers and their parents
+sudo ctr -n k8s.io images pull --platform linux/arm64 docker.io/library/nginx:1.27
+```
+
+</CodeTabs>
+
+<Takeaway>
+The kubelet decides when to pull and with which credentials; containerd does the pull. Pull policy, pull secrets, garbage collection and pull errors are thin layers over the same image format and pull protocol, so the error message usually names the exact step that failed.
+</Takeaway>
+
+Putting the chapter together:
+
+<Takeaway>
+An image is a content-addressed graph: an index per name, a manifest per platform, a config for how to run, and layer tarballs for the files. Registries serve it over a small HTTP API, digests make every byte verifiable, overlayfs stacks the layers without copying them, and Kubernetes asks the runtime to fetch exactly the bytes the Pod names. Pin by digest and keep images small, and the path from `image:` to a running process becomes predictable.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| What a tag points at right now | `crane digest <image>` or `skopeo inspect docker://<image> \| jq .Digest` |
+| Which platforms an image supports | `docker buildx imagetools inspect <image>` |
+| The manifest or config for one platform | `crane manifest --platform linux/arm64 <image>` (or `crane config`) |
+| Which Dockerfile step made an image big | `docker history --no-trunc <image>` |
+| Which images are on a node, with digests | `sudo crictl images --digests` |
+| Why a Pod cannot pull | `kubectl describe pod <pod>` (read the `Failed` events) |
+| Whether credentials work for a registry | `sudo crictl pull --creds <user>:<token> <image>` on the node |
+| A container's overlay layers | `sudo grep overlay /proc/<pid>/mountinfo` |
+| Disk used by images on a node | `sudo crictl imagefsinfo` |
+| Who signed an image | `cosign verify --certificate-identity … --certificate-oidc-issuer … <image>@sha256:…` |
+
+### Check yourself
+
+1. A manifest lists a digest for a layer, and the config lists a `diff_id` for the same layer. Why are they different, and which one does the runtime check after decompressing?
+2. Two nodes run `app:1.4` but behave differently. How would you prove they are running different images, and how would you stop it happening again?
+3. A Dockerfile downloads a 500 MB archive in one `RUN` and deletes it in the next. Why is the image still over 500 MB, and how do you fix it?
+4. Walk through what happens on the wire when a fresh arm64 node pulls a multi-arch image by tag. At which step does the architecture matter?
+5. A one-line code change makes CI reinstall every dependency. What is wrong with the Dockerfile?
+6. A Pod shows `ImagePullBackOff`. Name three different causes and the message you would expect in `kubectl describe` for each.

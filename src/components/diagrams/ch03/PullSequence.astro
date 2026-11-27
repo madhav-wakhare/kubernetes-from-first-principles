@@ -1,0 +1,60 @@
+<svg viewBox="0 0 720 410" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Sequence of a pull: containerd is challenged by the registry, fetches a token from the auth server, resolves the tag to an index, fetches the platform manifest, fetches config and layer blobs, verifies digests and unpacks the layers into the snapshotter">
+	<defs>
+		<linearGradient id="ch03-pull-client" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch03-pull-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+		<marker id="ch03-pull-reply" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<g text-anchor="middle" font-size="13" font-weight="700">
+		<rect x="20" y="14" width="120" height="36" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="80" y="37" fill="var(--dg-ink)">auth server</text>
+		<rect x="210" y="14" width="120" height="36" rx="9" fill="url(#ch03-pull-client)" />
+		<text x="270" y="37" fill="var(--dg-on-accent)">containerd</text>
+		<rect x="420" y="14" width="120" height="36" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="480" y="37" fill="var(--dg-ink)">registry</text>
+		<rect x="580" y="14" width="120" height="36" rx="9" fill="var(--dg-surface)" stroke="var(--dg-ok)" />
+		<text x="640" y="37" fill="var(--dg-ok)">snapshotter</text>
+	</g>
+
+	<g stroke="var(--dg-line)" stroke-width="1.2" stroke-dasharray="3 4">
+		<line x1="80" y1="50" x2="80" y2="398" />
+		<line x1="270" y1="50" x2="270" y2="398" />
+		<line x1="480" y1="50" x2="480" y2="398" />
+		<line x1="640" y1="50" x2="640" y2="398" />
+	</g>
+
+	<g class="mono" font-size="10.5" text-anchor="middle">
+		<line x1="270" y1="84" x2="478" y2="84" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch03-pull-arrow)" />
+		<text x="375" y="78" fill="var(--dg-ink)">GET /v2/</text>
+		<line x1="480" y1="108" x2="272" y2="108" stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ch03-pull-reply)" />
+		<text x="375" y="102" fill="var(--dg-ink-2)">401 + WWW-Authenticate</text>
+
+		<line x1="270" y1="140" x2="82" y2="140" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch03-pull-arrow)" />
+		<text x="175" y="134" fill="var(--dg-ink)">GET token, scope …:pull</text>
+		<line x1="80" y1="164" x2="268" y2="164" stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ch03-pull-reply)" />
+		<text x="175" y="158" fill="var(--dg-ink-2)">bearer token</text>
+
+		<line x1="270" y1="196" x2="478" y2="196" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch03-pull-arrow)" />
+		<text x="375" y="190" fill="var(--dg-ink)">GET …/manifests/1.27</text>
+		<line x1="480" y1="220" x2="272" y2="220" stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ch03-pull-reply)" />
+		<text x="375" y="214" fill="var(--dg-ink-2)">image index</text>
+
+		<line x1="270" y1="252" x2="478" y2="252" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch03-pull-arrow)" />
+		<text x="375" y="246" fill="var(--dg-ink)">GET …/manifests/sha256:…</text>
+		<line x1="480" y1="276" x2="272" y2="276" stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ch03-pull-reply)" />
+		<text x="375" y="270" fill="var(--dg-ink-2)">manifest for linux/amd64</text>
+
+		<line x1="270" y1="308" x2="478" y2="308" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch03-pull-arrow)" />
+		<text x="375" y="302" fill="var(--dg-ink)">GET …/blobs/sha256:… (×N)</text>
+		<line x1="480" y1="332" x2="272" y2="332" stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ch03-pull-reply)" />
+		<text x="375" y="326" fill="var(--dg-ink-2)">config + layers</text>
+
+		<line x1="270" y1="372" x2="638" y2="372" stroke="var(--dg-ok)" stroke-width="1.4" marker-end="url(#ch03-pull-reply)" />
+		<text x="560" y="366" fill="var(--dg-ok)">verify, unpack in order</text>
+	</g>
+
+	<g class="mono" font-size="9.5" fill="var(--dg-ink-2)" text-anchor="end">
+		<text x="262" y="240">pick platform</text>
+		<text x="262" y="336">sha256 checked while streaming</text>
+	</g>
+</svg>

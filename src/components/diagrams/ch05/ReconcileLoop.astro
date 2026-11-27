@@ -1,0 +1,53 @@
+<svg viewBox="0 0 720 270" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A reconcile loop reads the desired state, observes the actual state, compares them and acts to close the difference, then repeats">
+	<defs>
+		<linearGradient id="ch05-loop" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch05-loop-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+		<marker id="ch05-loop-arrow-mute" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<!-- Desired -->
+	<rect x="20" y="60" width="190" height="120" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" />
+	<text x="36" y="84" class="mono" font-size="11" font-weight="700" fill="var(--dg-accent)" letter-spacing="1.2">DESIRED</text>
+	<g class="mono" font-size="11" fill="var(--dg-ink)">
+		<text x="36" y="110">replicas: 6</text>
+		<text x="36" y="130">image: billing:2.0.0</text>
+		<text x="36" y="150">spread over 3 zones</text>
+	</g>
+	<text x="36" y="170" font-size="10" fill="var(--dg-ink-2)">written once, kept as a record</text>
+
+	<!-- Actual -->
+	<rect x="510" y="60" width="190" height="120" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="526" y="84" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ACTUAL</text>
+	<g class="mono" font-size="11" fill="var(--dg-ink)">
+		<text x="526" y="110">running: 5</text>
+		<text x="526" y="130">1 still on 1.9.0</text>
+		<text x="526" y="150" fill="var(--dg-warn)">zone c: node lost</text>
+	</g>
+	<text x="526" y="170" font-size="10" fill="var(--dg-ink-2)">changes on its own, all the time</text>
+
+	<!-- Loop -->
+	<circle cx="360" cy="120" r="70" fill="none" stroke="var(--dg-accent)" stroke-width="1.6" />
+	<g stroke="var(--dg-accent)" stroke-width="1.6">
+		<line x1="300.4" y1="83.3" x2="298.4" y2="86.7" marker-end="url(#ch05-loop-arrow)" />
+		<line x1="358" y1="190" x2="362" y2="190" marker-end="url(#ch05-loop-arrow)" />
+		<line x1="421.6" y1="86.7" x2="419.6" y2="83.3" marker-end="url(#ch05-loop-arrow)" />
+	</g>
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)" text-anchor="middle">
+		<rect x="321" y="37" width="78" height="26" rx="8" fill="var(--dg-surface)" stroke="var(--dg-accent)" /><text x="360" y="54">observe</text>
+		<rect x="260" y="142" width="80" height="26" rx="8" fill="var(--dg-surface)" stroke="var(--dg-accent)" /><text x="300" y="159">compare</text>
+		<rect x="390" y="142" width="60" height="26" rx="8" fill="var(--dg-surface)" stroke="var(--dg-accent)" /><text x="420" y="159">act</text>
+	</g>
+
+	<!-- Links to the two states -->
+	<line x1="212" y1="155" x2="256" y2="155" stroke="var(--dg-ink-2)" stroke-width="1.3" marker-end="url(#ch05-loop-arrow-mute)" />
+	<line x1="508" y1="80" x2="403" y2="52" stroke="var(--dg-ink-2)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#ch05-loop-arrow-mute)" />
+	<line x1="452" y1="160" x2="506" y2="160" stroke="var(--dg-accent)" stroke-width="1.6" marker-end="url(#ch05-loop-arrow)" />
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)" text-anchor="middle">
+		<text x="234" y="148">read</text>
+		<text x="462" y="58">look</text>
+		<text x="479" y="152">change</text>
+	</g>
+
+	<rect x="20" y="214" width="680" height="38" rx="9" fill="url(#ch05-loop)" />
+	<text x="360" y="238" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">Repeat forever. The loop never finishes; it keeps actual moving towards desired.</text>
+</svg>

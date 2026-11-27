@@ -1,28 +1,461 @@
 ---
-title: "Why orchestration"
-summary: "Running one container is easy. Running a thousand across a hundred machines is the real problem."
+title: "Why Orchestration"
+summary: "A first-principles walkthrough of what it takes to run containers on a fleet of machines, built from the five questions a fleet raises: placement, failure, discovery, rollouts and scaling. Each one starts with the obvious fix and shows where it breaks, until one shared answer appears: declare the state you want and run a loop that keeps making it true. Written to close Part I and to explain why Kubernetes has the shape it has before Part II takes it apart."
 chapter: 5
 duration: "1-2 hours"
 part: foundations
-status: outline
 ---
 
-## Placement: which machine runs what
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import BinPacking from '../../components/diagrams/ch05/BinPacking.astro';
+import SlowOrDead from '../../components/diagrams/ch05/SlowOrDead.astro';
+import VirtualAddress from '../../components/diagrams/ch05/VirtualAddress.astro';
+import RolloutStrategies from '../../components/diagrams/ch05/RolloutStrategies.astro';
+import ReconcileLoop from '../../components/diagrams/ch05/ReconcileLoop.astro';
+import ComponentMap from '../../components/diagrams/ch05/ComponentMap.astro';
 
-_To be written._
+## From One Machine to a Fleet
 
-## Failure: machines die, processes crash
+Chapters 01 to 04 built a container from the bottom up: a process, namespaces, cgroups, an image and a runtime. All of that happens on **one machine**. A runtime has no idea that other machines exist.
 
-_To be written._
+A **fleet** is a group of machines that together run a set of applications. Once you have one, a new kind of work appears that no single machine can do: deciding which machine runs what, noticing when something breaks, and keeping the whole thing in the shape you want while the world changes underneath it. An **orchestrator** is the software that does that work.
 
-## Discovery: how services find each other
+Chapter 01 ended with five questions that every fleet raises. This chapter takes them one at a time. For each, we try the obvious fix first and watch where it breaks. The breakages have a common cause, and the fix for that cause is the idea that Kubernetes is built on.
 
-_To be written._
+| # | Question | The short name |
+|---|---|---|
+| 1 | Which machine should each container run on? | **Placement** (sec 2) |
+| 2 | A machine dies. Who notices, and who restarts its work? | **Failure** (sec 3) |
+| 3 | Containers move and change IP. How does anything find them? | **Discovery** (sec 4) |
+| 4 | How do you replace version 1 with version 2 without dropping requests? | **Rollouts** (sec 5) |
+| 5 | Load changes. Who adds and removes copies, and machines? | **Scaling** (sec 6) |
 
-## Rollouts: changing software without downtime
+<Takeaway>
+A container runtime manages one machine. An orchestrator manages a fleet: it owns the decisions that only make sense when you can see every machine at once.
+</Takeaway>
 
-_To be written._
+## Placement: Packing Work onto Machines
 
-## The core idea: declare what you want, let a loop make it true
+**Placement** is the decision of which machine runs each container. It looks like a lookup and turns out to be a puzzle. Each container needs some amount of CPU and memory; each machine has a fixed amount of both. Fitting items of different sizes into bins of fixed capacity is the classic **bin-packing problem**, and finding the best packing is NP-hard even with a single resource. Real schedulers do not search for the best answer; they use fast rules that give a good one.
 
-_To be written._
+### Why it is harder than it looks
+
+Three things make fleet placement harder than the textbook version.
+
+- **Many resources at once.** A container needs CPU *and* memory, sometimes GPUs, local disk or a free network port. A machine can be full on one and nearly empty on another. A memory-heavy cache and a CPU-heavy encoder pack well together; two caches do not.
+- **Fragmentation.** Free capacity scattered in small pieces is often useless. The diagram below shows a fleet with four free cores that still cannot run a container that needs two.
+- **Constraints.** Some rules are about *where*, not *how much*.
+
+<Diagram caption="Enough capacity in total, nowhere to put it">
+	<BinPacking />
+</Diagram>
+
+### Constraints that are not about size
+
+| Constraint | Example | Why it exists |
+|---|---|---|
+| **Spread** | Keep the copies of `billing-api` evenly spread across availability zones | A zone outage should take out a third of your copies, not all of them |
+| **Affinity** | Run the cache on the same machine as the app that reads it | Lower latency, shared local disk |
+| **Anti-affinity** | Never run two database replicas on the same machine | One machine failure must not lose two replicas |
+| **Hardware** | This model-serving job needs a GPU node | Only some machines have the device |
+| **Ports** | Only one container per machine can bind host port 443 | A port on a host can have one listener |
+| **Exclusion** | Nothing else runs on the machines reserved for payments | Compliance, or a noisy workload kept apart |
+
+Some of these are hard rules (never break them) and some are preferences (follow them if you can). A good placement system needs both kinds.
+
+### The naive fixes
+
+The first fix is **a spreadsheet**: someone writes down which service runs on which machine. This works for ten services. As the fleet grows, every new service means a person solving a packing puzzle by hand, and every machine failure means solving it again at 3 a.m.
+
+The second fix is **static assignment**: each service owns a fixed set of machines, sized for its peak. It is simple, and at any normal moment most of those machines are idle. This is the utilisation problem from Chapter 01, sec 2, moved up from processes to services.
+
+#### Why placement has to be a program, not a plan
+
+A placement plan is correct for one moment. Machines come and go, services grow, and failures take capacity away without warning. So placement has to be a **decision made at the moment work needs a home**, by a component that knows every machine's free capacity, every container's needs and every constraint. In Kubernetes that component is the **scheduler** (Chapter 10), and containers declare their size through **requests** (Chapter 23).
+
+<Takeaway>
+Placement is multi-dimensional bin packing with rules attached, and the inputs change all the time. It cannot be solved once by hand; it has to be decided by software each time new work appears.
+</Takeaway>
+
+## Failure: Noticing Death and Acting Once
+
+In a fleet of any size, something is always broken. **Failure handling** has two halves: **detecting** that something has failed, and **recovering** by putting its work somewhere healthy. The first half is harder than it sounds, and the second is dangerous if the first gets it wrong.
+
+### Detecting failure: heartbeats and timeouts
+
+There is no message a machine sends when it dies. A dead machine sends nothing. So failure detection works the other way round: each machine sends a small **heartbeat** at a regular interval ("I am still here"), and a monitor declares it failed when no heartbeat arrives within some **timeout**.
+
+Choosing that timeout is a trade with no free side:
+
+- **Short timeout:** fast recovery, but a brief network hiccup or a long garbage-collection pause looks like a death. You get **false positives**, and you move work that did not need moving.
+- **Long timeout:** few false alarms, but real failures take longer to act on, and the work on a dead machine is down for the whole wait.
+
+### Slow or dead?
+
+The deeper problem is that silence has more than one cause. From the monitor's side, a crashed machine, a machine frozen by a long stall, and a healthy machine on the far side of a broken network link all look the same: no heartbeat.
+
+<Diagram caption="Three different failures, one identical signal">
+	<SlowOrDead />
+</Diagram>
+
+This is not a weakness of any one tool. In a network where messages can be delayed by an unknown amount, **no observer can reliably tell a very slow process from a dead one**. Distributed-systems theory builds on exactly this fact (the FLP impossibility result of 1985 is the best-known example), and every orchestrator has to live with it. A timeout is a guess, not a fact.
+
+### Recovering: restart elsewhere
+
+Once you decide a machine is gone, recovery means placing its containers again on healthy machines. That only works if two things from earlier chapters are true: the image can be pulled anywhere (it lives in a registry, Chapter 03), and the container keeps no important data on its own disk (Chapter 01, sec 6). A container that meets both can be killed and recreated anywhere. That is why "replace, do not repair" is the default model.
+
+A single crashed container is a smaller, local version of the same problem. The agent on that machine sees the process exit and simply starts it again, with a growing delay so that a program which crashes on start-up does not spin. Kubernetes does this on each node (Chapter 11).
+
+### The danger of acting twice
+
+Now combine the two halves. The monitor guesses that node-3 is dead and starts its database replica on node-5. But node-3 was only cut off by a network split. It is still running, still has its copy of the replica, and still accepts writes from clients on its side of the split. You now have **two** instances that both believe they are the one writer. This is **split brain**, and it corrupts data in ways that are very hard to repair.
+
+For stateless web servers, running a copy twice for a minute is harmless. For anything that writes data or holds a lock, it is the worst outcome on offer. The defences all share one idea: **make it impossible for the old instance to keep acting once the new one starts.**
+
+- **Leases.** Permission to act is granted for a fixed time and must be renewed. A node that cannot reach the cluster cannot renew, and must stop when its lease runs out. The replacement waits until the old lease has certainly expired.
+- **Fencing.** Each new holder gets a higher number (a fencing token), and storage rejects writes carrying an older number. The old instance can try, but its writes bounce.
+- **Quorum.** A decision needs a majority. In a split, at most one side can have a majority, so at most one side can act. This is how etcd stays consistent (Chapter 08).
+
+Kubernetes uses all three ideas. Each node renews a lease object to prove it is alive. When a node stops renewing, it is marked not ready and, after a grace period, its Pods are evicted and replaced elsewhere. And for workloads where two copies would be dangerous, the StatefulSet controller deliberately **does not** start a replacement until it knows the old Pod is really gone (Chapter 13). It chooses being down over being doubled.
+
+<Callout title="Rule of thumb: decide what is worse, gone or doubled" kind="warn">
+For every workload, ask which failure you would rather have: <strong>no copy running</strong> for a few minutes, or <strong>two copies running</strong> at once. Stateless services usually prefer two. Databases, leaders and anything holding a lock must prefer none. Kubernetes gives you different objects for the two answers.
+</Callout>
+
+<Takeaway>
+Failure is detected by missing heartbeats, and a missing heartbeat cannot tell slow from dead. Restarting work elsewhere is easy; making sure the old copy has stopped is the hard part.
+</Takeaway>
+
+## Discovery: Finding Things That Move
+
+**Service discovery** is how one program finds the network address of another. On a single server, the answer is "localhost, port 5432", and it never changes. In a fleet, the thing you want to talk to runs as several copies, on machines chosen by the scheduler, and every restart or move gives a copy a new IP address. Discovery has to answer a moving question.
+
+### Naive fix 1: hard-coded addresses
+
+Put the IPs in a config file: `BILLING_HOSTS=10.0.1.17,10.0.2.31,10.0.3.9`. This breaks the first time sec 3 does its job. A copy moves to a new machine, and every client keeps the old address until someone edits the file and redeploys every client. Recovery from a failure now needs a human, which defeats the point of automatic recovery.
+
+### Naive fix 2: DNS
+
+Give the service a name, `billing.internal`, and keep a DNS record listing the current IPs. This is better, because clients look up the name instead of storing the IP. But ordinary DNS was built for addresses that change rarely, and it shows.
+
+- **Caching.** Every DNS answer carries a **TTL** (time to live) that says how long it may be cached. A long TTL means clients keep using a dead IP after the record changes. A very short TTL means a flood of lookups.
+- **Clients that ignore the TTL.** Some language runtimes and libraries cache answers for longer than the TTL, sometimes for the life of the process. You do not control every client.
+- **No idea of health.** A DNS server returns whatever is in the record. If one of three IPs points at a crashed copy, about a third of new connections fail until someone removes it.
+
+### Health-aware registration
+
+The next step is a **service registry**: a database of live instances. Each instance **registers** itself when it starts, is checked regularly, and is **removed** when it fails its check or stops. Clients ask the registry for the current list. Tools such as ZooKeeper, Consul and Netflix's Eureka have played this role.
+
+This fixes freshness and health, but moves work into every client: each needs a library that talks to the registry and spreads requests across the list, in every language your company uses.
+
+### The fix: a stable virtual address
+
+The approach Kubernetes takes is to give each service **one stable virtual address** that never changes for the life of the service, and to make the network itself forward traffic sent to that address to one of the currently healthy instances. Clients learn one address (usually through a DNS name that points at it) and never see an instance IP.
+
+<Diagram caption="One address that never moves, in front of instances that do">
+	<VirtualAddress />
+</Diagram>
+
+Because the address never changes, DNS caching stops mattering: the cached answer is still correct. The cluster keeps the list behind it fresh, and an instance only joins once it reports that it is **ready** (Chapter 24 covers readiness probes). In Kubernetes the address is a **Service**, the live list is a set of **EndpointSlices**, and the forwarding on each node is done by **kube-proxy** (Chapter 17), with cluster DNS giving the Service a name (Chapter 18).
+
+<Callout title="Where this matters for you">
+Never put a Pod IP in a config file, an environment variable or a firewall rule. Pod IPs are as disposable as the Pods. Point at the Service name, and let the cluster keep the list behind it correct.
+</Callout>
+
+<Takeaway>
+Instances move, so clients must never depend on where an instance is. Put a stable address in front of them and keep the list behind it limited to instances that are alive and ready.
+</Takeaway>
+
+## Rollouts: Changing Software Without Downtime
+
+A **rollout** replaces the running version of a service with a new one. Done carelessly, it is one of the most common causes of outages, because so many incidents start with a change. A good rollout strategy answers three questions: how much capacity is serving during the change, how you know the new version is healthy, and how you get back if it is not.
+
+<Diagram caption="Three ways to replace version 1 with version 2">
+	<RolloutStrategies />
+</Diagram>
+
+### The three basic strategies
+
+| Strategy | How it works | Cost | Main risk |
+|---|---|---|---|
+| **In place** | Stop every old copy, start every new copy | No extra machines | Downtime between stop and start; a bad version hits everyone |
+| **Rolling** | Replace a few copies at a time, checking health between steps | Little or no extra capacity | Old and new versions run side by side for a while |
+| **Blue/green** | Start a full new set beside the old one, test it, then switch all traffic at once | Double capacity during the switch | The switch is all at once, so problems the tests missed hit everyone |
+
+**Canary** releases refine the rolling approach: send a small share of traffic to the new version, watch error rates and latency, and only continue if they stay normal. Chapter 12 shows how each of these maps onto Kubernetes objects.
+
+#### Why "both versions at once" is a design constraint
+
+During a rolling update, version 1 and version 2 serve traffic together against the same database. If version 2 renames a column that version 1 still reads, the rollout itself causes errors. So schema changes are split into steps both versions tolerate: add the new column, deploy the code that uses it, and only later remove the old one.
+
+### Health gates and rollback
+
+Each step of a rollout needs a **health gate**: a check that must pass before the next step starts. "The process started" is not enough. The new copy has to report that it is ready to serve, and ideally the error rate has to stay normal for a while. If the gate fails, the rollout must **stop**, so a bad version reaches two copies instead of all fifty.
+
+**Rollback** is a rollout in reverse. It is only quick if the previous version's exact image and settings were recorded; "whatever was there before" is not a version you can return to.
+
+### The halfway problem
+
+Here is the case that breaks the obvious approach. A deploy script replaces six copies one at a time. On the fourth copy the new version fails its health check, or the network drops, or the laptop running the script goes to sleep. The script stops.
+
+What is the state of the fleet now? Three copies on version 2, one copy stopped, two on version 1, and a load balancer that may or may not still send traffic to the stopped one. Nothing is running the script any more, so nothing knows this, and nothing will fix it. Sec 7 shows why this is not a bug in one script but a property of every script.
+
+<Takeaway>
+A safe rollout replaces copies in steps, checks health between steps, stops on failure and can return to a recorded previous version. The hard case is the rollout that fails halfway, and a tool that runs once cannot handle it.
+</Takeaway>
+
+## Scaling: Instances and Machines
+
+**Scaling** is changing how much capacity a service has so that it matches the load. It happens at two levels, and they move at very different speeds.
+
+- **Scaling instances** means running more or fewer copies of a service on the machines you already have. A new container can start in seconds. Adding copies is **horizontal** scaling; making each copy bigger is **vertical** scaling.
+- **Scaling machines** means adding machines to the fleet or removing them. A new virtual machine takes minutes to boot and join, and removing one means first moving its work elsewhere.
+
+### Naive fix: scale by hand, or by the clock
+
+The first approach is a person watching a dashboard. The second is a schedule: twelve copies from 08:00, four from 20:00. Both fail for unpredictable load, which is the load that matters most. A product launch or a retry storm does not follow your schedule.
+
+### Scaling as feedback
+
+The working approach is a **feedback loop**. Measure a signal that tracks load, compare it with a target, and change the number of copies to close the gap. If each copy should run at 60 percent CPU and the copies average 90 percent, you need about one and a half times as many copies. In general:
+
+```text
+desired copies = ceil( current copies × current metric ÷ target metric )
+```
+
+This is the core rule the Kubernetes Horizontal Pod Autoscaler uses (Chapter 25). The loop needs two safety features to be usable:
+
+- **Stabilisation.** Metrics are noisy. A loop that reacts to every wobble adds and removes copies constantly. Real autoscalers smooth the signal and wait before scaling down.
+- **Limits.** A minimum and a maximum number of copies, so a broken metric cannot scale a service to zero or to a thousand.
+
+### When the machines run out
+
+Scaling instances eventually hits the wall from sec 2: the new copies do not fit on any machine. They wait, unplaced. That waiting work is exactly the signal the machine level needs. A **node autoscaler** watches for work that cannot be placed and adds machines of a suitable size; later it removes machines that are mostly empty, after moving their work elsewhere. In Kubernetes this is the Cluster Autoscaler or Karpenter (Chapters 25 and 37). Scaling on queue length and other events, rather than CPU, is covered by KEDA in Chapter 38.
+
+<Takeaway>
+Scaling is a feedback loop: measure, compare with a target, adjust. It runs at two speeds, copies in seconds and machines in minutes, and work that cannot be placed at the first level is the trigger for the second.
+</Takeaway>
+
+## Why Deploy Scripts Break
+
+Look back at the naive fixes. Almost every one was **a script that performs steps**: run these containers on these hosts; edit the DNS record; replace copies one by one; add three copies at noon. This is the **imperative** style. You describe *how* to get somewhere, as a list of actions, and a tool executes them once.
+
+Here is that style at its most typical, a deploy script for the halfway problem of sec 5, beside the alternative this chapter is heading towards.
+
+<CodeTabs labels={['Imperative: a deploy script', 'Declarative: a Deployment']}>
+
+```bash
+#!/usr/bin/env bash
+# deploy.sh: put billing-api 2.0.0 on six hosts, one at a time.
+set -euo pipefail
+IMAGE=registry.example.com/billing-api:2.0.0
+HOSTS="10.0.1.11 10.0.1.12 10.0.2.11 10.0.2.12 10.0.3.11 10.0.3.12"
+
+for host in $HOSTS; do
+  ssh "$host" "docker pull $IMAGE"
+  lb-ctl disable "$host"        # your load balancer's CLI: stop sending traffic
+  ssh "$host" "docker rm -f billing-api"
+  ssh "$host" "docker run -d --name billing-api -p 8080:8080 $IMAGE"
+  curl --fail --retry 10 --retry-delay 3 "http://$host:8080/healthz"
+  lb-ctl enable "$host"         # send traffic again
+done
+# If any line fails, set -e stops the script right there.
+# Nothing records how far it got, and nothing will carry on.
+```
+
+```yaml
+# billing-api.yaml: describe the end state, not the steps.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-api
+spec:
+  replicas: 6
+  selector:
+    matchLabels:
+      app: billing-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1          # at most one extra copy during the rollout
+      maxUnavailable: 0    # never drop below six ready copies
+  template:
+    metadata:
+      labels:
+        app: billing-api
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: billing-api
+      containers:
+        - name: api
+          image: registry.example.com/billing-api:2.0.0
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+```
+
+</CodeTabs>
+
+The script is not badly written: it drains each host, waits for a health check and stops on the first error. The problem is structural.
+
+| Failure | What happens | Why |
+|---|---|---|
+| **Partial failure** | Stops on host 4, leaving the fleet in a mixed state that nobody chose | It only knows the next step, not the goal |
+| **The runner dies** | The laptop sleeps or the CI job times out; the fleet stays half-changed | The script's progress lived in the script's memory |
+| **Later drift** | A host dies tomorrow; nothing replaces its copy | The script finished; it is not running any more |
+| **Two runs at once** | Two engineers deploy at the same time; the steps interleave | Each run assumes it is alone |
+| **Re-running** | `docker rm -f` on hosts 1 to 3 drops their traffic again for no reason | The steps do not check whether they are still needed |
+
+You can patch each row. Make steps **idempotent** (safe to run twice) so re-running is harmless. Write progress to a file so a restart can resume. Add a lock so two runs cannot overlap. Run the script on a timer so it catches drift. Do all of that and look at what you have built: a program that runs again and again, checks what is already true before acting, and only does what is missing. That is no longer a script. It is the idea in the next section.
+
+<Takeaway>
+An imperative script describes a path and runs once, so any failure partway leaves the system in a state nobody chose, with nothing left running to notice. Every fix for this turns the script into a loop.
+</Takeaway>
+
+## Declare the Goal, Loop Until It Is True
+
+The alternative has two parts. First, **declare** the state you want: six copies of `billing-api` at version 2.0.0, spread over three zones, each asking for half a CPU. That is the **desired state**. It is data, not a procedure: it says *what*, never *how*. Second, run a **reconciliation loop**: a program that repeatedly observes the **actual state** of the world, compares it with the desired state, and takes whatever action makes the difference smaller. Then it does it again, and again, for as long as the system exists.
+
+<Diagram caption="Observe, compare, act, repeat">
+	<ReconcileLoop />
+</Diagram>
+
+<p class="analogy">A thermostat works this way. You set a temperature, not a timetable for the boiler. It checks the room, compares, and switches the heating on or off, all day. Open a window and it simply works harder; it does not need a new instruction.</p>
+
+### Why the loop handles what the script could not
+
+Go back through the failure table with a loop in mind.
+
+- **Partial failure** is just another actual state. If the rollout stopped at copy four, the next pass sees the copies still on the old version and replaces the next one.
+- **The loop dying** loses nothing, because the goal is stored outside the loop. Restart it and it reads the same desired state and carries on.
+- **Drift** is what the loop is for. A lost node means fewer running copies than desired, and the next pass starts more.
+- **Re-running** is harmless, because the loop only acts on a difference. If actual already equals desired, it does nothing.
+- **Two writers** are handled where the desired state is stored: each change is checked against the version it was based on, and a stale change is rejected and retried.
+
+### Level-triggered, not edge-triggered
+
+An **edge-triggered** system reacts to *events*: "node-3 died", "copy 4 failed". If it misses an event, because it was restarting or the message was lost, it never acts on it. A **level-triggered** system reacts to *state*: "there are five copies and there should be six". It does not matter how the system got there or which events it missed; the current state holds everything it needs to know.
+
+Reconciliation loops are level-triggered by design, so they recover from their own crashes, lost messages and changes they never heard about. The same mechanism covers a crashed container, a lost machine and a half-finished rollout, because to the loop they are all the same thing: a gap between desired and actual.
+
+#### What changes for you as an operator
+
+Your job stops being "run the right commands in the right order" and becomes "write down the right desired state". A deploy is an edit to one field, `2.0.0` replacing `1.9.0`; a rollback is the same edit backwards. Because the desired state is a file, it can live in Git and be reviewed like code (Chapter 31).
+
+Chapter 06 builds a reconcile loop from scratch and works through the edge cases this section skips. For now, the point is the shape: **a stored goal, plus a loop that never stops comparing it with reality**.
+
+<Takeaway>
+Declare the desired state as data, and run a loop that keeps observing, comparing and acting. Because it reacts to state rather than events, the loop handles partial failure, its own crashes and later drift with one mechanism.
+</Takeaway>
+
+## A Short History of Orchestrators
+
+None of these ideas started with Kubernetes. Several teams reached similar answers, and the differences between them show which choices matter.
+
+### Borg and Omega
+
+Google ran its workloads on an internal cluster manager called **Borg** for more than a decade before describing it publicly in a 2015 paper. Borg established many of the ideas in this chapter: users declare jobs with resource requests and constraints, a central scheduler packs them onto shared machines, and failed tasks are restarted automatically. It also mixed long-running services and batch jobs on the same machines to raise utilisation.
+
+**Omega**, described in a 2013 paper, was Google's experiment with a different structure. Instead of one monolithic scheduler, several independent schedulers worked from a **shared copy of the cluster state**, and conflicts were resolved optimistically: write your change, and retry if someone else changed the same thing first.
+
+Kubernetes was designed by engineers who had worked on both, and it took ideas from each. From Borg: declared resource requests, labels to group things, and a dedicated scheduler. From Omega: a central store of state that many independent components read and write, with conflicts handled optimistically rather than by locks. A 2016 article by some of the same engineers, "Borg, Omega, and Kubernetes", tells this story first-hand.
+
+### The orchestrators of the 2010s
+
+| System | Origin | What it chose |
+|---|---|---|
+| **Apache Mesos** + **Marathon** | Research at UC Berkeley, later an Apache project; Marathon came from Mesosphere | **Two-level scheduling**: Mesos offered spare resources to separate frameworks, each of which did its own placement. Marathon was the framework for long-running services. Flexible, but you assembled a platform from parts |
+| **Docker Swarm** | Docker, Inc.; swarm mode built into the Docker Engine in 2016 | **Simplicity and familiarity**: the same Docker CLI and Compose-style files, consensus built in, very little to install. Fewer extension points |
+| **HashiCorp Nomad** | HashiCorp, 2015 | **A small, general scheduler**: a single binary that runs containers and also plain executables and VMs, relying on Consul for discovery and Vault for secrets |
+| **Amazon ECS** | AWS, announced in 2014 | **A managed, AWS-only service**: AWS runs the control plane, and tasks plug directly into AWS load balancers, IAM and networking. Not portable outside AWS |
+| **Kubernetes** | Google, open-sourced in 2014 | **A declarative API at the centre**: everything is a stored object, components are reconcile loops, and the API can be extended with new object types |
+
+### Kubernetes
+
+Google announced Kubernetes as an open-source project in 2014. Version 1.0 was released in July 2015, and alongside it Google announced that it was donating the project to the newly formed **Cloud Native Computing Foundation (CNCF)**, part of the Linux Foundation. A neutral home made it easier for competing vendors to contribute, and Red Hat, Microsoft, AWS and many others did. In 2018 Kubernetes became the first project to graduate from the CNCF, and in the same year AWS launched EKS, its managed Kubernetes service, alongside ECS.
+
+#### Why the API, not the scheduler, decided the outcome
+
+The schedulers in these systems were all good enough. What set Kubernetes apart was that every concept is an object in one consistent API, managed by a loop. That let other people add their own objects and loops (Chapter 29) without changing Kubernetes itself. Much of this course, from Ingress controllers to Karpenter, is an example.
+
+<Takeaway>
+Kubernetes inherited declared jobs and central scheduling from Borg, and a shared state store with many independent writers from Omega. Its lasting difference from its rivals was a single, extensible, declarative API.
+</Takeaway>
+
+## The Map of Kubernetes
+
+Part II takes Kubernetes apart piece by piece. Before that, here is the map, with each piece named by the job it does and tied to one of the five problems. Apart from the API server and the etcd store behind it, every piece reads and writes objects only through the API server, and most of them are reconcile loops.
+
+<Diagram caption="Each component, and the problem from this chapter it answers">
+	<ComponentMap />
+</Diagram>
+
+| Component | Its job | Problem it answers | Chapter |
+|---|---|---|---|
+| **API server** | The only front door. Accepts, checks and stores desired state; lets everything else watch for changes | The declarative fix (sec 8) | 07 |
+| **etcd** | A consistent key-value store that holds every object, using quorum so a split cannot create two truths | Acting once (sec 3) | 08 |
+| **Scheduler** | Picks a node for each Pod that has none, using requests and constraints | Placement (sec 2) | 10 |
+| **Controllers** | Reconcile loops, one per kind of object: keep N replicas, roll out new versions, notice lost nodes, scale copies | Failure, rollouts, scaling (secs 3, 5, 6) | 09, 12, 25 |
+| **kubelet** | The agent on each node: starts the Pods assigned to it, restarts crashed containers, reports status and renews the node's lease | Failure detection (sec 3) | 11 |
+| **kube-proxy** | Runs on each node and makes traffic sent to a Service's stable address reach a ready Pod | Discovery (sec 4) | 17 |
+
+Here is the deploy from sec 7, traced through the map, assuming a Service already selects the `billing-api` Pods:
+
+<Steps>
+
+1. **You apply the manifest.** The API server checks the Deployment and stores it in etcd.
+2. **The Deployment controller notices** a new template, creates a ReplicaSet for it and scales it up within the `maxSurge` and `maxUnavailable` limits.
+3. **The ReplicaSet controller notices** it has fewer Pods than it wants and creates Pod objects with no node yet.
+4. **The scheduler notices** Pods without a node, picks one for each, and writes the node name into the Pod.
+5. **The kubelet on that node notices** a Pod assigned to it, starts its containers through the runtime from Chapter 04, and reports when the readiness probe passes.
+6. **The EndpointSlice controller notices** the Pod is ready and marks its address as ready in the Service's EndpointSlices. kube-proxy on every node updates its forwarding rules.
+7. **The Deployment controller notices** the new Pod is ready, scales the old ReplicaSet down by one, and the cycle repeats until all six copies run 2.0.0.
+
+</Steps>
+
+Notice what is missing: no component calls another. Each one watches the API server, acts on what it sees and writes back what it observed. That is the idea of sec 8 applied to the design of the system itself.
+
+<Takeaway>
+An orchestrator exists to answer five questions that no single machine can: where work runs, what happens when it fails, how it is found, how it changes and how it grows. Scripts that perform steps break on partial failure. Kubernetes answers all five the same way: you store the state you want, and independent loops around one API keep making it true.
+</Takeaway>
+
+## Cheat-Sheet
+
+| Problem | What answers it in Kubernetes | Chapter |
+|---|---|---|
+| Which node runs this container? | Scheduler, using `resources.requests` | 10, 23 |
+| Spread copies across zones | `topologySpreadConstraints`, pod anti-affinity | 10 |
+| A container crashes | kubelet restarts it (`restartPolicy`) | 11 |
+| A node dies | Node lease, node lifecycle controller, eviction, ReplicaSet | 09, 12 |
+| Two copies must never run at once | StatefulSet, leader election | 13, 09 |
+| Find a service whose Pods move | Service, EndpointSlices, kube-proxy, cluster DNS | 17, 18 |
+| Only send traffic to healthy copies | Readiness probes | 24 |
+| Roll out a new version safely | Deployment with `RollingUpdate`, `kubectl rollout undo` | 12 |
+| Scale copies with load | HorizontalPodAutoscaler, KEDA | 25, 38 |
+| Scale machines | Cluster Autoscaler, Karpenter | 25, 37 |
+| Keep the desired state safe | API server and etcd | 07, 08 |
+
+### Check yourself
+
+1. A fleet has 6 free cores spread across three machines, and a container that needs 3 cores stays unplaced. Explain how, and name one placement rule that would have prevented it.
+2. Why can a monitor never be certain that a silent machine is dead? Give two situations that look identical to a crash.
+3. A database replica is restarted elsewhere while the original is still running behind a network split. What goes wrong, and which two mechanisms prevent it?
+4. Why does a stable virtual address make DNS caching harmless, when DNS pointing straight at instance IPs does not?
+5. A deploy script stops after updating three of six hosts. Describe the state of the fleet, and what a reconcile loop would do on its next pass.
+6. Explain the difference between edge-triggered and level-triggered in one sentence, and why it matters when a component restarts.

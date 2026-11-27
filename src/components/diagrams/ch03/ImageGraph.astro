@@ -1,0 +1,61 @@
+<svg viewBox="0 0 720 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A tag points at an image index; the index lists one image manifest per platform; each manifest points at one config blob and an ordered list of layer blobs, every link being a digest">
+	<defs>
+		<linearGradient id="ch03-graph-index" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch03-graph-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">NAME</text>
+	<text x="160" y="20" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">INDEX</text>
+	<text x="350" y="20" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">MANIFESTS</text>
+	<text x="550" y="20" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">BLOBS</text>
+
+	<rect x="20" y="146" width="112" height="40" rx="20" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="76" y="171" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="var(--dg-ink)">nginx:1.27</text>
+	<text x="76" y="204" text-anchor="middle" font-size="10.5" fill="var(--dg-ink-2)">tag (movable)</text>
+
+	<rect x="160" y="122" width="152" height="88" rx="10" fill="url(#ch03-graph-index)" />
+	<text x="176" y="148" font-size="14" font-weight="700" fill="var(--dg-on-accent)">image index</text>
+	<text x="176" y="168" class="mono" font-size="10" fill="var(--dg-on-accent)">one entry per</text>
+	<text x="176" y="182" class="mono" font-size="10" fill="var(--dg-on-accent)">os/architecture</text>
+	<text x="176" y="200" class="mono" font-size="10" font-weight="700" fill="var(--dg-on-accent)">sha256:a1b2…</text>
+
+	<rect x="350" y="40" width="166" height="76" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<text x="366" y="64" font-size="13.5" font-weight="700" fill="var(--dg-ink)">image manifest</text>
+	<text x="366" y="83" class="mono" font-size="10.5" fill="var(--dg-accent)">linux/amd64</text>
+	<text x="366" y="102" class="mono" font-size="10" fill="var(--dg-ink-2)">sha256:c3d4…</text>
+
+	<rect x="350" y="216" width="166" height="76" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="366" y="240" font-size="13.5" font-weight="700" fill="var(--dg-ink)">image manifest</text>
+	<text x="366" y="259" class="mono" font-size="10.5" fill="var(--dg-ink-2)">linux/arm64</text>
+	<text x="366" y="278" class="mono" font-size="10" fill="var(--dg-ink-2)">sha256:e5f6…</text>
+
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<rect x="550" y="32" width="160" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-info)" />
+		<text x="564" y="50" fill="var(--dg-info)">config (JSON)</text>
+		<text x="564" y="64" class="mono" font-size="9.5" font-weight="400" fill="var(--dg-ink-2)">cmd, env, user, diff_ids</text>
+
+		<rect x="550" y="80" width="160" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="564" y="102">layer 1 · tar+gzip</text>
+		<rect x="550" y="120" width="160" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="564" y="142">layer 2 · tar+gzip</text>
+		<rect x="550" y="160" width="160" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="564" y="182">layer 3 · tar+gzip</text>
+
+		<rect x="550" y="226" width="160" height="56" rx="8" fill="none" stroke="var(--dg-line)" stroke-dasharray="4 3" />
+		<text x="564" y="250" font-weight="400" font-size="11.5" fill="var(--dg-ink-2)">its own config</text>
+		<text x="564" y="268" font-weight="400" font-size="11.5" fill="var(--dg-ink-2)">and arm64 layers</text>
+	</g>
+
+	<g fill="none" stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch03-graph-arrow)">
+		<line x1="132" y1="166" x2="158" y2="166" />
+		<path d="M312 150 C332 150 330 78 348 78" />
+		<path d="M312 182 C332 182 330 254 348 254" />
+		<path d="M516 70 C532 70 532 52 548 52" />
+		<path d="M516 78 C534 78 532 97 548 97" />
+		<path d="M516 84 C536 84 530 137 548 137" />
+		<path d="M516 90 C538 90 528 177 548 177" />
+		<line x1="516" y1="254" x2="548" y2="254" />
+	</g>
+
+	<text x="360" y="320" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">every arrow is a descriptor: mediaType + digest + size</text>
+</svg>

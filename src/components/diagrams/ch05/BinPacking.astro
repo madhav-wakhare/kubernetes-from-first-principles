@@ -1,0 +1,78 @@
+<svg viewBox="0 0 720 280" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Three nodes with 4 CPU each have 4 free cores in total, but no single node has the 2 free cores a new pod needs">
+	<defs>
+		<linearGradient id="ch05-pack" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">THREE NODES · 4 CPU · 16 GiB EACH</text>
+
+	<!-- Node frames -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="34" width="200" height="150" rx="10" />
+		<rect x="260" y="34" width="200" height="150" rx="10" />
+		<rect x="500" y="34" width="200" height="150" rx="10" />
+	</g>
+	<g font-size="13" font-weight="700" fill="var(--dg-ink)">
+		<text x="36" y="58">node-1</text>
+		<text x="276" y="58">node-2</text>
+		<text x="516" y="58">node-3</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)" text-anchor="end">
+		<text x="204" y="58">zone a</text>
+		<text x="444" y="58">zone b</text>
+		<text x="684" y="58">zone c</text>
+	</g>
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)">
+		<text x="36" y="82">CPU</text><text x="36" y="130">memory</text>
+		<text x="276" y="82">CPU</text><text x="276" y="130">memory</text>
+		<text x="516" y="82">CPU</text><text x="516" y="130">memory</text>
+	</g>
+
+	<!-- node-1: api 1 CPU / 2 GiB, worker 1.5 CPU / 6 GiB -->
+	<rect x="36" y="88" width="42" height="24" rx="4" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="78" y="88" width="63" height="24" rx="4" fill="var(--dg-ok)" opacity="0.85" />
+	<rect x="141" y="88" width="63" height="24" rx="4" fill="none" stroke="var(--dg-line)" stroke-dasharray="3 3" />
+	<rect x="36" y="136" width="21" height="24" rx="4" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="57" y="136" width="63" height="24" rx="4" fill="var(--dg-ok)" opacity="0.85" />
+	<rect x="120" y="136" width="84" height="24" rx="4" fill="none" stroke="var(--dg-line)" stroke-dasharray="3 3" />
+
+	<!-- node-2: db 2 CPU / 8 GiB, cache 1 CPU / 4 GiB -->
+	<rect x="276" y="88" width="84" height="24" rx="4" fill="var(--dg-warn)" opacity="0.85" />
+	<rect x="360" y="88" width="42" height="24" rx="4" fill="var(--dg-info)" opacity="0.55" />
+	<rect x="402" y="88" width="42" height="24" rx="4" fill="none" stroke="var(--dg-line)" stroke-dasharray="3 3" />
+	<rect x="276" y="136" width="84" height="24" rx="4" fill="var(--dg-warn)" opacity="0.85" />
+	<rect x="360" y="136" width="42" height="24" rx="4" fill="var(--dg-info)" opacity="0.55" />
+	<rect x="402" y="136" width="42" height="24" rx="4" fill="none" stroke="var(--dg-line)" stroke-dasharray="3 3" />
+
+	<!-- node-3: api 1 CPU / 2 GiB, web 1.5 CPU / 3 GiB -->
+	<rect x="516" y="88" width="42" height="24" rx="4" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="558" y="88" width="63" height="24" rx="4" fill="var(--dg-ok)" opacity="0.55" />
+	<rect x="621" y="88" width="63" height="24" rx="4" fill="none" stroke="var(--dg-line)" stroke-dasharray="3 3" />
+	<rect x="516" y="136" width="21" height="24" rx="4" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="537" y="136" width="31" height="24" rx="4" fill="var(--dg-ok)" opacity="0.55" />
+	<rect x="568" y="136" width="116" height="24" rx="4" fill="none" stroke="var(--dg-line)" stroke-dasharray="3 3" />
+
+	<!-- Segment labels (CPU bars) -->
+	<g class="mono" font-size="10" font-weight="700" fill="var(--dg-on-accent)" text-anchor="middle">
+		<text x="57" y="104">api</text>
+		<text x="109" y="104">worker</text>
+		<text x="318" y="104">db</text>
+		<text x="381" y="104">cache</text>
+		<text x="537" y="104">api</text>
+		<text x="589" y="104">web</text>
+	</g>
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)" text-anchor="middle">
+		<text x="172" y="104">1.5 free</text>
+		<text x="423" y="104">1 free</text>
+		<text x="652" y="104">1.5 free</text>
+	</g>
+
+	<!-- Pending pod -->
+	<rect x="20" y="206" width="220" height="56" rx="10" fill="url(#ch05-pack)" />
+	<text x="130" y="229" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--dg-on-accent)">new pod: pending</text>
+	<text x="130" y="248" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">needs 2 CPU · 2 GiB</text>
+
+	<g font-size="12.5">
+		<text x="264" y="222" fill="var(--dg-ink)">Free CPU in the fleet: 1.5 + 1 + 1.5 = 4 cores.</text>
+		<text x="264" y="242" fill="var(--dg-warn)" font-weight="700">Largest free block on any one node: 1.5 cores.</text>
+		<text x="264" y="262" fill="var(--dg-ink-2)">Total capacity is not the same as usable capacity.</text>
+	</g>
+</svg>

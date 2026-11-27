@@ -1,0 +1,39 @@
+<svg viewBox="0 0 720 270" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The four memory thresholds of a cgroup from low to high: memory.min is hard protection, memory.low is best-effort protection, memory.high throttles and reclaims, memory.max is the hard limit where the OOM killer runs inside the cgroup">
+	<defs>
+		<linearGradient id="ch02-mem-hl" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE CGROUP'S MEMORY USAGE (memory.current) →</text>
+
+	<rect x="20" y="58" width="100" height="40" fill="var(--dg-ok)" opacity="0.85" />
+	<rect x="120" y="58" width="140" height="40" fill="var(--dg-ok)" opacity="0.45" />
+	<rect x="260" y="58" width="260" height="40" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="520" y="58" width="120" height="40" fill="url(#ch02-mem-hl)" opacity="0.8" />
+	<rect x="20" y="58" width="620" height="40" rx="2" fill="none" stroke="var(--dg-ink-2)" />
+
+	<g stroke-width="2">
+		<line x1="120" y1="44" x2="120" y2="104" stroke="var(--dg-ok)" />
+		<line x1="260" y1="44" x2="260" y2="104" stroke="var(--dg-ok)" />
+		<line x1="520" y1="44" x2="520" y2="104" stroke="var(--dg-warn)" />
+		<line x1="640" y1="40" x2="640" y2="108" stroke="var(--dg-accent)" stroke-width="3" />
+	</g>
+	<g class="mono" font-size="11.5" font-weight="700" text-anchor="middle">
+		<text x="120" y="38" fill="var(--dg-ok)">memory.min</text>
+		<text x="260" y="38" fill="var(--dg-ok)">memory.low</text>
+		<text x="520" y="38" fill="var(--dg-warn)">memory.high</text>
+		<text x="640" y="34" fill="var(--dg-accent)">memory.max</text>
+	</g>
+	<text x="672" y="83" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">wall</text>
+
+	<g font-size="12" fill="var(--dg-ink)">
+		<text x="20" y="138" class="mono" font-weight="700" fill="var(--dg-ok)">below min</text>
+		<text x="170" y="138">Protected. The kernel will not reclaim this memory, even under node-wide pressure.</text>
+		<text x="20" y="162" class="mono" font-weight="700" fill="var(--dg-ok)">below low</text>
+		<text x="170" y="162">Protected on a best-effort basis: reclaimed only if unprotected memory has run out.</text>
+		<text x="20" y="186" class="mono" font-weight="700" fill="var(--dg-ink-2)">normal</text>
+		<text x="170" y="186">Ordinary memory. Reclaimed when the whole machine (or a parent) is short.</text>
+		<text x="20" y="210" class="mono" font-weight="700" fill="var(--dg-warn)">above high</text>
+		<text x="170" y="210">The group's own tasks are slowed and forced to reclaim. Nobody is killed.</text>
+		<text x="20" y="234" class="mono" font-weight="700" fill="var(--dg-accent)">at max</text>
+		<text x="170" y="234">Reclaim fails, so the OOM killer picks a victim from this cgroup only.</text>
+	</g>
+</svg>

@@ -1,0 +1,62 @@
+<svg viewBox="0 0 720 270" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="An OCI bundle is a directory holding config.json and a rootfs folder. runc create moves a container from creating to created, runc start moves it to running, the process exiting or runc kill moves it to stopped, and runc delete removes it.">
+	<defs>
+		<linearGradient id="ch04-oci-acc" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch04-oci-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">THE BUNDLE</text>
+	<text x="240" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">THE LIFECYCLE</text>
+
+	<!-- bundle -->
+	<rect x="20" y="34" width="180" height="170" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="36" y="58" class="mono" font-size="12" font-weight="700" fill="var(--dg-ink)">mybox/</text>
+	<rect x="36" y="72" width="148" height="52" rx="8" fill="none" stroke="var(--dg-info)" />
+	<text x="110" y="94" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="var(--dg-info)">config.json</text>
+	<text x="110" y="112" text-anchor="middle" font-size="10.5" fill="var(--dg-ink-2)">what to run, and how</text>
+	<rect x="36" y="136" width="148" height="52" rx="8" fill="none" stroke="var(--dg-warn)" />
+	<text x="110" y="158" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="var(--dg-warn)">rootfs/</text>
+	<text x="110" y="176" text-anchor="middle" class="mono" font-size="10" fill="var(--dg-ink-2)">bin etc proc usr ...</text>
+
+	<!-- states -->
+	<g font-size="13" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<rect x="240" y="96" width="95" height="44" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-dasharray="4 3" /><text x="287" y="123">creating</text>
+		<rect x="365" y="96" width="95" height="44" rx="8" fill="var(--dg-surface)" stroke="var(--dg-info)" /><text x="412" y="123">created</text>
+		<rect x="490" y="96" width="95" height="44" rx="8" fill="url(#ch04-oci-acc)" /><text x="537" y="123" fill="var(--dg-on-accent)">running</text>
+		<rect x="615" y="96" width="95" height="44" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="662" y="123">stopped</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="200" y1="118" x2="238" y2="118" marker-end="url(#ch04-oci-arrow)" />
+		<line x1="335" y1="118" x2="363" y2="118" marker-end="url(#ch04-oci-arrow)" />
+		<line x1="460" y1="118" x2="488" y2="118" marker-end="url(#ch04-oci-arrow)" />
+		<line x1="585" y1="118" x2="613" y2="118" marker-end="url(#ch04-oci-arrow)" />
+		<line x1="662" y1="140" x2="662" y2="196" marker-end="url(#ch04-oci-arrow)" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-accent)" font-weight="700" text-anchor="middle">
+		<text x="349" y="70">runc create</text>
+		<text x="474" y="70">runc start</text>
+		<text x="600" y="70">exit / runc kill</text>
+		<text x="606" y="219" text-anchor="end">runc delete</text>
+	</g>
+	<g stroke="var(--dg-line)" stroke-width="1">
+		<line x1="349" y1="76" x2="349" y2="114" />
+		<line x1="474" y1="76" x2="474" y2="114" />
+		<line x1="600" y1="76" x2="600" y2="114" />
+	</g>
+
+	<rect x="615" y="198" width="95" height="34" rx="8" fill="none" stroke="var(--dg-ink-2)" stroke-dasharray="4 3" />
+	<text x="662" y="219" text-anchor="middle" font-size="12" fill="var(--dg-ink-2)">removed</text>
+
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)" text-anchor="middle">
+		<text x="287" y="162">namespaces,</text>
+		<text x="287" y="176">cgroup, mounts</text>
+		<text x="287" y="190">being set up</text>
+		<text x="412" y="162">all set up;</text>
+		<text x="412" y="176">"runc init" waits,</text>
+		<text x="412" y="190">your program not run</text>
+		<text x="537" y="162">your program</text>
+		<text x="537" y="176">has been exec'd</text>
+		<text x="537" y="190">and is PID 1</text>
+	</g>
+
+	<text x="360" y="258" text-anchor="middle" class="mono" font-size="11" fill="var(--dg-ink-2)">create and start are separate so a caller can prepare everything first, then start the program</text>
+</svg>

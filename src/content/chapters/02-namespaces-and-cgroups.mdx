@@ -1,28 +1,644 @@
 ---
 title: "Namespaces and cgroups"
-summary: "The two kernel features that turn an ordinary process into a container."
+summary: "A first-principles walkthrough of the two kernel features behind every container: namespaces, which decide what a process can see, and cgroups v2, which decide what it can use. Covers every namespace type, veth pairs, user namespaces, CPU throttling, the OOM killer and the cgroup tree the kubelet builds. Written so that when a Pod is throttled, OOM-killed or cut off from the network, you know which kernel file to read."
 chapter: 2
 duration: "3-4 hours"
 part: foundations
-status: outline
 ---
 
-## What a namespace isolates: pid, net, mnt, uts, ipc, user, cgroup
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import NamespaceSyscalls from '../../components/diagrams/ch02/NamespaceSyscalls.astro';
+import VethPair from '../../components/diagrams/ch02/VethPair.astro';
+import UidMap from '../../components/diagrams/ch02/UidMap.astro';
+import CpuThrottle from '../../components/diagrams/ch02/CpuThrottle.astro';
+import MemoryLevels from '../../components/diagrams/ch02/MemoryLevels.astro';
+import KubeletCgroups from '../../components/diagrams/ch02/KubeletCgroups.astro';
 
-_To be written._
+## Namespaces in Detail
 
-## Build a container by hand with unshare and nsenter
+Chapter 01 gave you the short version: a container is a process with its own view of the system (namespaces), its own budget (cgroups) and its own root filesystem. This chapter opens up the first two, because most strange behaviour on a Kubernetes node is explained by a file we read here.
 
-_To be written._
+A **namespace** is a kernel object that holds one private copy of one kind of global resource. Every process points at exactly one namespace of each type. Processes that point at the same namespace share the resource; processes that point at different ones cannot see each other's copy. There is no "container" field in the kernel, only these eight pointers per process.
 
-## cgroups v2: limiting CPU and memory
+### What a fresh namespace contains
 
-_To be written._
+Chapter 01 listed what each type isolates. The more useful question is what a process finds when it lands in a **new** one:
 
-## What the OOM killer does when a limit is hit
+| Namespace | Flag | A fresh one contains |
+|---|---|---|
+| **pid** | `CLONE_NEWPID` | Nothing. The first process to enter becomes PID 1 |
+| **net** | `CLONE_NEWNET` | Only a loopback interface, and it is down (sec 3) |
+| **mnt** | `CLONE_NEWNS` | A copy of the parent's mount table |
+| **uts** | `CLONE_NEWUTS` | A copy of the parent's hostname |
+| **ipc** | `CLONE_NEWIPC` | No shared-memory segments, semaphores or message queues |
+| **user** | `CLONE_NEWUSER` | No UID or GID mappings until someone writes them (sec 4) |
+| **cgroup** | `CLONE_NEWCGROUP` | A view in which the current cgroup looks like the root |
+| **time** | `CLONE_NEWTIME` | Zero offsets for the monotonic and boot-time clocks |
 
-_To be written._
+The copies matter. A new mount namespace starts with every host mount, so the runtime must mount the image and pivot into it before the program runs. systemd marks host mounts as *shared*, meaning new mounts spread to every copy, so `unshare --mount` and runtimes first switch the new namespace's mounts to *private*.
 
-## Why a container is still just a process on the host
+### How the kernel names a namespace
 
-_To be written._
+Each namespace has an identity: an inode number on a small internal filesystem called **nsfs**. The kernel shows a process's namespaces as links under `/proc/<pid>/ns/`, and two processes share a namespace exactly when their links point at the same inode.
+
+```bash
+readlink /proc/$$/ns/net            # your shell
+# net:[4026531840]
+sudo readlink /proc/1/ns/net        # systemd: same inode, same namespace
+# net:[4026531840]
+
+# lsns lists every namespace and one process inside it.
+sudo lsns -t net -o NS,TYPE,NPROCS,PID,COMMAND
+#         NS TYPE NPROCS   PID COMMAND
+# 4026531840 net     188     1 /sbin/init
+# 4026532713 net       2  8812 /pause
+# 4026532801 net       1  9105 nginx: master process nginx
+```
+
+One namespace holds nearly every process (the host's), and small ones hold a container each. A `/pause` process marks a Pod's network namespace (Chapter 11 explains why).
+
+A namespace lives as long as something references it: a **member process**, an **open file descriptor** on its `/proc/<pid>/ns/` link, or a **bind mount** of that link. When the last reference goes, the kernel destroys it along with everything inside: interfaces, routes, IPC objects, mounts.
+
+### PID namespaces nest
+
+A process in a child PID namespace has a PID there and another in every ancestor namespace. That is why the host sees every container's processes but a container cannot see the host's:
+
+```bash
+sudo grep NSpid /proc/23817/status
+# NSpid:	23817	1      <- PID 23817 on the host, PID 1 inside
+```
+
+PID 1 of a namespace has one more rule on top of those in Chapter 01: when it exits, **the kernel sends SIGKILL to every other process in the namespace**. A container lives exactly as long as its first process.
+
+<Takeaway>
+A namespace is one private copy of one kernel resource, identified by an inode under `/proc/<pid>/ns/`. Two processes share a resource exactly when those inodes match, and a namespace lives as long as something references it.
+</Takeaway>
+
+## Creating and Joining Namespaces
+
+`unshare`, `nsenter`, Docker and runc look different, but only **three system calls** touch namespaces. Knowing which one a tool uses explains most of its behaviour, including its surprises.
+
+<Diagram caption="Create a child in new namespaces, move yourself into new ones, or join existing ones">
+	<NamespaceSyscalls />
+</Diagram>
+
+| System call | What it does | Who uses it |
+|---|---|---|
+| `clone()` / `clone3()` | Creates a child; each `CLONE_NEW*` flag gives it a fresh namespace of that type | runc, when it starts a container's first process |
+| `unshare()` | Moves the **calling** process into fresh namespaces | The `unshare` command |
+| `setns()` | Moves the caller into an **existing** namespace, named by a file descriptor (usually opened from `/proc/<pid>/ns/`) | `nsenter`, `docker exec`, `kubectl exec`, CNI plugins |
+
+<CodeTabs labels={['Plain Linux', 'Seen from the host']}>
+
+```bash
+# strace shows the system call behind the command.
+sudo strace -e trace=unshare,setns unshare --uts hostname
+# unshare(CLONE_NEWUTS)                   = 0
+# my-laptop
+
+# Rename the machine inside a new UTS namespace; the host is untouched.
+sudo unshare --uts sh -c 'hostname box && hostname'
+# box
+hostname
+# my-laptop
+```
+
+```bash
+# Join only a running container's network namespace. The host's 'ip'
+# binary runs, so this works even if the image has no tools at all.
+PID=$(docker inspect -f '{{.State.Pid}}' web)
+sudo nsenter --target "$PID" --net ip -brief addr
+# lo               UNKNOWN        127.0.0.1/8 ::1/128
+# eth0@if23        UP             172.17.0.2/16
+```
+
+</CodeTabs>
+
+#### Why the PID namespace is the odd one out
+
+`unshare(CLONE_NEWPID)` does **not** move the caller. A PID is fixed for life, so the call affects only **future children**: the next process forked becomes PID 1 in the new namespace. `setns()` into a PID namespace works the same way, and so do time namespaces. That is why `unshare --pid` needs `--fork`, and why `nsenter` forks by default when it enters a PID namespace. Without the fork, the shell's first command becomes PID 1, exits and takes the namespace with it, and the next command fails with `fork: Cannot allocate memory`.
+
+### What `kubectl exec` actually does
+
+`docker exec` and `kubectl exec` do not start a container. They add a process to one:
+
+<Steps>
+
+1. **Open the namespace links** of the container's main process, one file descriptor per type.
+2. **Call `setns()` for each**, so the new process sees the container's view of the system.
+3. **Join the container's cgroup** and apply its capabilities, seccomp filter and user (sec 9).
+4. **Exec the command.** Your shell is now one more process in the container.
+
+</Steps>
+
+Step 3 has a consequence: memory used by a heavy command you run through `exec` counts against the container's limit. A large `pg_dump` run that way can OOM-kill the database you were backing up.
+
+<Takeaway>
+Every namespace tool is built on `clone()`, `unshare()` or `setns()`. Creating means new namespaces; joining means `setns()` on a file descriptor from `/proc/<pid>/ns/`. PID and time namespaces only apply to children, which is why `--fork` exists.
+</Takeaway>
+
+## The Network Namespace and veth Pairs
+
+A **network namespace** holds a complete network stack: interfaces, IP addresses, routing table, firewall rules, sockets and port numbers. Two processes in different network namespaces can both listen on port 8080 because, to the kernel, they are on different machines.
+
+A fresh one is useless on its own: it has only `lo`, which is down, and no routes. The work is connecting it back to the world without giving the isolation up.
+
+### The virtual cable
+
+The tool is a **veth pair**: two virtual Ethernet interfaces created together and joined like the ends of a cable. A frame sent into one end comes out of the other. Each end is an ordinary interface that can be moved into a different network namespace, so one end in the container and one on the host makes a link through the wall.
+
+<Diagram caption="A veth pair is a virtual cable with one end in each namespace">
+	<VethPair />
+</Diagram>
+
+### Build it by hand
+
+`ip netns` (part of iproute2) creates **named** network namespaces and keeps them alive by bind-mounting them under `/run/netns/`. `ip -n red` is short for `ip netns exec red ip`.
+
+```bash
+sudo ip netns add red
+sudo ip -n red link
+# 1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN mode DEFAULT group default qlen 1000
+
+# A veth pair; push one end into red.
+sudo ip link add veth-host type veth peer name veth-red
+sudo ip link set veth-red netns red
+
+# Address both ends and bring them up, plus red's loopback.
+sudo ip addr add 10.200.0.1/24 dev veth-host
+sudo ip link set veth-host up
+sudo ip -n red addr add 10.200.0.2/24 dev veth-red
+sudo ip -n red link set veth-red up
+sudo ip -n red link set lo up
+
+ping -c1 10.200.0.2
+# 64 bytes from 10.200.0.2: icmp_seq=1 ttl=64 time=0.051 ms
+sudo ip -n red route
+# 10.200.0.0/24 dev veth-red proto kernel scope link src 10.200.0.2
+
+# Deleting the namespace destroys veth-red, and a veth cannot
+# exist with one end, so veth-host goes too.
+sudo ip netns del red
+```
+
+<Callout title="Trap: the namespace that cannot reach the internet" kind="warn">
+<code>red</code> can reach the host but nothing beyond it. Two things are missing: a <strong>default route</strong> inside the namespace pointing at the host end, and <strong>forwarding plus NAT</strong> on the host so its packets can leave through <code>eth0</code>. When a container has an IP but no outside connectivity, check those two first.
+</Callout>
+
+### From one namespace to a Pod network
+
+Docker's default network is this exercise plus two additions: the host ends of all the veth pairs plug into a Linux **bridge** (`docker0`), a virtual switch, and an iptables rule masquerades outgoing traffic. In Kubernetes, the runtime creates each Pod's network namespace and a **CNI plugin** creates the veth pair, assigns the IP and adds routes. On a containerd node those namespaces are bind-mounted under `/var/run/netns/` as `cni-...`, so `ip netns list` shows them. Chapter 15 builds the full Pod network from these parts, Chapter 16 opens up the plugins, and Chapter 11 explains why all containers in a Pod share one network namespace.
+
+<Takeaway>
+A network namespace is a separate network stack that starts empty. A veth pair is a virtual cable whose ends sit in different namespaces; add a bridge, routes and NAT and you have the basis of every container network, Kubernetes Pods included.
+</Takeaway>
+
+## User Namespaces and Rootless Containers
+
+The namespaces so far change what a process sees, not **who it is**. Without a user namespace, UID 0 in a container is UID 0 on the host. Dropped capabilities and seccomp make that root much weaker, but if a kernel bug lets it out, it gets out as the real root.
+
+A **user namespace** gives a process its own user and group IDs plus a **mapping** to IDs on the host. Root inside can be an unprivileged user outside.
+
+<Diagram caption="A uid_map line maps a range of IDs inside to a range on the host">
+	<UidMap />
+</Diagram>
+
+### The mapping files
+
+`/proc/<pid>/uid_map` and `gid_map` hold lines of three numbers: first ID inside, first ID outside, and range length. `0 100000 65536` maps 0 to 65535 inside onto 100000 to 165535 on the host. Each file can be written **once**, and an unprivileged user may map only their own UID. Host IDs that are not mapped appear inside as the **overflow ID** 65534, shown as `nobody`.
+
+### Capabilities belong to a user namespace
+
+A process that creates a user namespace gets a full set of **capabilities** (sec 9) inside it, but they apply only to resources that user namespace owns: the network, mount and other namespaces created under it. Nothing on the host. This is how an ordinary user can build a network namespace: as "root" of their own user namespace.
+
+<CodeTabs labels={['Plain Linux', 'Docker', 'Kubernetes']}>
+
+```bash
+# No sudo. --map-root-user writes the mapping "0 <your uid> 1".
+unshare --user --map-root-user --net bash
+id -u
+# 0
+cat /proc/self/uid_map
+#          0       1000          1
+
+ip link set lo up            # allowed: this user namespace owns this net namespace
+stat -c '%U' /etc/shadow     # the host's root is not mapped
+# nobody
+touch /etc/hello
+# touch: cannot touch '/etc/hello': Permission denied
+```
+
+```bash
+# Rootless Podman or Docker: each user gets a range from /etc/subuid.
+grep alice /etc/subuid
+# alice:100000:65536
+podman unshare cat /proc/self/uid_map
+#          0       1000          1
+#          1     100000      65536
+```
+
+```yaml
+# One user namespace per Pod. Needs recent kernel, runtime and Kubernetes versions.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: userns-demo
+spec:
+  hostUsers: false        # root in this Pod is not root on the node
+  containers:
+  - name: app
+    image: alpine:3.20
+    command: ["sleep", "infinity"]
+```
+
+</CodeTabs>
+
+A **rootless** runtime runs entirely as an ordinary user. Setuid helpers (`newuidmap`, `newgidmap`) write mappings from the ranges in `/etc/subuid` and `/etc/subgid`. Networking goes through a user-space stack such as `slirp4netns` or `pasta`, because an unprivileged user cannot plug a veth end into the host's network namespace. Limits need a cgroup subtree that systemd has **delegated** to the user (sec 5).
+
+<Callout title="User namespaces are also attack surface" kind="warn">
+Letting any user become "root" in their own namespace exposes kernel code that used to be reachable only by real root, and many privilege-escalation bugs have needed exactly that. Some distributions restrict unprivileged user namespaces (recent Ubuntu releases do it through AppArmor), so <code>unshare --user</code> may fail or have fewer powers than shown. Runtimes' default seccomp profiles block creating user namespaces from inside a container.
+</Callout>
+
+<Takeaway>
+A user namespace maps IDs inside to different IDs outside, so root in a container can be nobody special on the host. Capabilities inside a user namespace cover only what it owns, which is what makes rootless containers possible.
+</Takeaway>
+
+## cgroups v2: One Unified Tree
+
+A **control group (cgroup)** is a set of processes that the kernel accounts for and limits as one unit. Chapter 01 showed a few of its files. Here we look at the structure that holds them, because the structure explains rules that otherwise look arbitrary.
+
+### Why there is a version 2
+
+cgroup v1 had a **separate tree per controller**, so a process could be in `/web` for memory and `/batch` for CPU. Controllers could not cooperate, and tools had to manage several trees. **cgroup v2** has one **unified hierarchy**: each process is in exactly one cgroup, and every enabled controller applies to it. Current major distributions boot with v2 by default, and Kubernetes treats v1 as legacy.
+
+```bash
+stat -fc %T /sys/fs/cgroup
+# cgroup2fs          <- v2 ("tmpfs" means the old v1 layout)
+cat /proc/self/cgroup
+# 0::/user.slice/user-1000.slice/session-3.scope
+```
+
+### The core files and three rules
+
+| File | Purpose |
+|---|---|
+| `cgroup.procs` | PIDs in this group. Write a PID here to move that process in |
+| `cgroup.controllers` | Controllers available here, granted by the parent |
+| `cgroup.subtree_control` | Controllers this group turns on for its **children** |
+| `cgroup.events` | `populated 1` while any process is in the subtree |
+| `cgroup.freeze` | `1` freezes every process in the subtree, `0` thaws |
+| `cgroup.kill` | `1` SIGKILLs every process in the subtree at once |
+
+- **Controllers flow top-down.** A group can use only controllers its parent lists in `cgroup.subtree_control`.
+- **No internal processes.** A group that hands controllers to children cannot hold processes itself. Processes live in **leaves** (the root is the only exception).
+- **Limits nest.** Children together can never exceed their parent's limit, whatever their own settings say.
+
+<CodeTabs labels={['Plain Linux', 'systemd']}>
+
+```bash
+cd /sys/fs/cgroup
+cat cgroup.controllers
+# cpuset cpu io memory hugetlb pids rdma misc
+
+sudo mkdir shop
+echo "+cpu +io +memory +pids" | sudo tee shop/cgroup.subtree_control
+sudo mkdir shop/web shop/batch
+cat shop/web/cgroup.controllers
+# cpu io memory pids
+
+echo $$ | sudo tee shop/web/cgroup.procs     # leaves can hold processes
+echo $$ | sudo tee shop/cgroup.procs         # the parent cannot
+# tee: shop/cgroup.procs: Device or resource busy
+```
+
+```bash
+# systemd builds the same thing as a transient "scope".
+sudo systemd-run --scope -p MemoryMax=200M -p CPUQuota=50% -p TasksMax=64 bash
+# Running scope as unit: run-r8c1f0e2b9a4d4f0c9e3b1a7d5c2e6f80.scope
+cat /sys/fs/cgroup/system.slice/run-r8c1f0e2b9a4d4f0c9e3b1a7d5c2e6f80.scope/cpu.max
+# 50000 100000
+```
+
+</CodeTabs>
+
+#### Why "no internal processes" is a deliberate design, not a detail
+
+If a parent held processes and child groups at once, the kernel would have to decide how its own processes compete with its children. v1 answered differently for each controller. v2 removes the question: resources are divided only among child groups. It is also why the kubelet gives even the tiny pause process its own leaf (sec 8).
+
+A **delegated** subtree is one whose files are handed to an unprivileged user or service, so it can create children and set limits without root; systemd does this for user sessions and for units with `Delegate=yes`.
+
+<Takeaway>
+cgroup v2 is one tree of plain files. Controllers are enabled from the top down, processes live only in leaves, and a child can never exceed its parent. Move a process by writing its PID; kill a whole group by writing `1` to `cgroup.kill`.
+</Takeaway>
+
+## CPU: Weights, Quotas and Throttling
+
+CPU is **compressible**: a process given less of it runs slower but loses nothing. The `cpu` controller has two separate tools for it, and confusing them causes a whole family of latency problems.
+
+**`cpu.weight`** is a cgroup's **relative** share compared with its siblings: 1 to 10000, default 100. Weight 200 gets twice the CPU of weight 100, but **only when both want more than is available**. An idle CPU can be used by anyone. This is called **work-conserving**.
+
+**`cpu.max`** is a hard ceiling: a **quota** and a **period** in microseconds. `50000 100000` means 50 ms of CPU time every 100 ms, which is half a CPU; the default `max 100000` means no ceiling. It is enforced by the scheduler's **bandwidth control**, still often called the **CFS quota** even though newer kernels replaced CFS's task-picking logic with EEVDF. When a group has spent its quota, its threads are **throttled** until the next period, even if every other core is idle.
+
+| | `cpu.weight` | `cpu.max` |
+|---|---|---|
+| **Kind** | Relative share | Absolute ceiling |
+| **Acts** | Only under contention | Every period |
+| **Failure mode** | Slower when the node is busy | Throttled even on an idle node |
+| **Docker** | `--cpu-shares` (converted) | `--cpus` |
+| **Kubernetes** | `requests.cpu` (converted) | `limits.cpu` |
+
+### Why throttling surprises people
+
+The quota is CPU time summed over **all** of a group's threads on all cores, so a multithreaded program can spend a whole period's quota early and sit throttled for the rest.
+
+<Diagram caption="Four busy threads use a one-CPU quota in 25 ms, then wait 75 ms">
+	<CpuThrottle />
+</Diagram>
+
+Take a web server with `cpu.max` of `100000 100000` (one CPU) and four worker threads. A burst arrives, all four threads run on four cores, and the 100 ms quota is gone after 25 ms of wall time. The group is then frozen for 75 ms. Its average looks healthy, yet a request landing in a throttled window waits up to 75 ms. This is the classic cause of bad tail latency in containers with low average CPU.
+
+<CodeTabs labels={['Plain Linux', 'Kubernetes']}>
+
+```bash
+# A group capped at 20% of one CPU, with a busy loop inside.
+sudo mkdir /sys/fs/cgroup/cpudemo
+echo "20000 100000" | sudo tee /sys/fs/cgroup/cpudemo/cpu.max
+sudo sh -c 'echo $$ > /sys/fs/cgroup/cpudemo/cgroup.procs && exec yes > /dev/null' &
+
+cat /sys/fs/cgroup/cpudemo/cpu.stat      # cumulative counters (trimmed)
+# usage_usec 2004113
+# nr_periods 101
+# nr_throttled 100
+# throttled_usec 7981234
+```
+
+```yaml
+resources:
+  requests:
+    cpu: 250m     # becomes cpu.weight, via a conversion formula
+  limits:
+    cpu: 500m     # becomes cpu.max = "50000 100000"
+```
+
+</CodeTabs>
+
+**`nr_periods`** counts periods in which the group had work, **`nr_throttled`** counts those in which it hit the ceiling, and **`throttled_usec`** is the total time spent waiting. A throttled ratio above a few percent on a latency-sensitive service deserves a look. A Kubernetes request cannot be read back from `cpu.weight` directly, because it passes through a conversion formula. Chapter 23 covers that path and whether to set CPU limits at all.
+
+<Callout title="Rule of thumb: weight for fairness, max for hard caps">
+Use <strong>weights</strong> (requests) to decide who wins when the CPU is busy; they cost nothing when it is not. Use <strong>ceilings</strong> (limits) only when you need a hard cap, and watch <code>cpu.stat</code> for throttling when you do.
+</Callout>
+
+<Takeaway>
+`cpu.weight` is a share that only matters under contention; `cpu.max` is a hard quota per period that throttles even on an idle node. Multithreaded programs can burn a period's quota early, so a low average can hide long stalls, and `cpu.stat` shows whether it is happening.
+</Takeaway>
+
+## Memory, the OOM Killer and the Other Controllers
+
+Memory is **incompressible**. The kernel cannot slow memory down; it can only take pages back (**reclaim**) or, when that fails, kill something. So the memory controller is a set of **thresholds** deciding when reclaim starts and who is spared.
+
+<Diagram caption="Four thresholds: two protect a group, two hold it back">
+	<MemoryLevels />
+</Diagram>
+
+| File | Kind | At the threshold |
+|---|---|---|
+| `memory.min` | Hard protection | Never reclaimed below this |
+| `memory.low` | Soft protection | Reclaimed only when unprotected memory has run out |
+| `memory.high` | Throttle | Tasks are slowed and made to reclaim their own pages. Nobody is killed |
+| `memory.max` | Hard limit | Reclaim, then the OOM killer, inside this cgroup |
+| `memory.swap.max` | Swap limit | How much swap the group may use |
+
+### What counts as used
+
+`memory.current` includes process memory (**anonymous** pages: heap, stacks), the **page cache** for files the group touched, and kernel memory spent on its behalf, such as socket buffers. `memory.stat` breaks it down. The page cache misleads people: a container that reads a large log file once can sit near its limit in no danger, because clean cache can be dropped instantly. That is why Kubernetes reports a **working set** (usage minus inactive file cache), the better predictor of an OOM kill.
+
+### The OOM killer inside a cgroup
+
+At `memory.max`, the kernel first reclaims from the group: drops cache, writes back dirty pages, swaps if allowed. Only if that fails does it run the **OOM killer**, choosing **only from that cgroup** the process with the highest badness score (roughly its memory use, adjusted by `/proc/<pid>/oom_score_adj`).
+
+```bash
+sudo dmesg | grep -A1 CONSTRAINT_MEMCG      # trimmed
+# oom-kill:constraint=CONSTRAINT_MEMCG,...,oom_memcg=/demo,task_memcg=/demo,task=python3,pid=51234,uid=0
+# Memory cgroup out of memory: Killed process 51234 (python3) total-vm:... anon-rss:...
+
+cat /sys/fs/cgroup/demo/memory.events
+# low 0
+# high 0
+# max 14
+# oom 1
+# oom_kill 1
+# oom_group_kill 0
+```
+
+`CONSTRAINT_MEMCG` means a cgroup hit its limit; the machine as a whole was fine. In `memory.events`, `max` counts hits on the limit (most rescued by reclaim), `oom` counts failed reclaims, `oom_kill` counts processes killed, and a rising `high` means throttling at `memory.high`.
+
+By default the killer removes **one** process, which can leave a multi-process application half alive. **`memory.oom.group`** set to `1` kills the whole group together; on cgroup v2 nodes, recent kubelets set it for every container. Kubernetes then reports `Reason: OOMKilled` and exit code 137 (128 plus 9, for SIGKILL). The kubelet also sets `oom_score_adj` by QoS class, so when the **whole node** runs out, BestEffort Pods die before Guaranteed ones (Chapter 23).
+
+<Callout title="memory.high is the gentler limit" kind="ok">
+A group at <code>memory.max</code> gets killed; one above <code>memory.high</code> only gets slowed while the kernel reclaims. Setting <code>memory.high</code> a little below <code>memory.max</code> gives a warning zone, visible as <code>high</code> events and in PSI, before anything dies.
+</Callout>
+
+### pids, io and pressure
+
+**`pids.max`** caps the number of processes and threads in a group, which stops a fork bomb from filling the kernel's process table and locking everyone out of the node:
+
+```bash
+sudo mkdir /sys/fs/cgroup/pidsdemo
+echo 20 | sudo tee /sys/fs/cgroup/pidsdemo/pids.max
+echo $$ | sudo tee /sys/fs/cgroup/pidsdemo/cgroup.procs
+:(){ :|:& };:                 # a fork bomb
+# bash: fork: retry: Resource temporarily unavailable
+# From another terminal, end it in one write:
+echo 1 | sudo tee /sys/fs/cgroup/pidsdemo/cgroup.kill
+```
+
+Threads count, so a Java or Go service needs more headroom than its process count suggests. Docker sets this with `--pids-limit`, the kubelet with `podPidsLimit`.
+
+**`io.max`** caps block-device bandwidth or operations per device, for example `8:0 wbps=10485760` for 10 MiB/s of writes to the disk with major:minor `8:0` (from `lsblk`). `io.weight` is the proportional version, effective only with an IO scheduler or cost model that supports it. Unlike v1, v2 charges **buffered writes** to the group that dirtied the pages.
+
+**Pressure Stall Information (PSI)** measures how much time work spent waiting. Every cgroup has `cpu.pressure`, `memory.pressure` and `io.pressure`; the machine has the same under `/proc/pressure/`.
+
+```bash
+cat /sys/fs/cgroup/shop/web/memory.pressure
+# some avg10=12.40 avg60=8.05 avg300=2.91 total=48211932
+# full avg10=3.10 avg60=1.96 avg300=0.71 total=11593210
+```
+
+**`some`** is the share of time at least one task was stalled on the resource; **`full`** is the share when all non-idle tasks were stalled at once. The averages cover 10, 60 and 300 seconds, and `total` is in microseconds. Memory pressure usually rises well before an OOM kill, which is why systemd-oomd acts on it.
+
+<Takeaway>
+Memory has four thresholds: `min` and `low` protect, `high` throttles, `max` kills, and the OOM killer looks only inside the cgroup that hit its limit. `pids.max` stops fork bombs, `io.max` caps disk bandwidth, and PSI shows how long work waits before anything breaks.
+</Takeaway>
+
+## systemd Slices and the Kubelet's Layout
+
+On a modern Linux machine, **systemd** is PID 1 and owns the root of the cgroup tree. It expects to be the only program arranging that tree, so runtimes and the kubelet work through it, and a Kubernetes node's cgroup layout is a systemd layout.
+
+| Unit | What it is | Example |
+|---|---|---|
+| **Slice** | An inner node that divides resources among groups | `system.slice`, `kubepods.slice` |
+| **Service** | A leaf for processes systemd started | `containerd.service`, `kubelet.service` |
+| **Scope** | A leaf for processes someone else started and handed over | `session-3.scope`, `docker-<id>.scope` |
+
+Slice names encode nesting: `kubepods-burstable.slice` is a child of `kubepods.slice`, one dash per level. Unit properties map to cgroup files: `MemoryMax=` to `memory.max`, `CPUQuota=` to `cpu.max`, `CPUWeight=` to `cpu.weight`, `TasksMax=` to `pids.max`.
+
+### The cgroup driver
+
+A runtime can write `/sys/fs/cgroup` directly (the **cgroupfs driver**) or ask systemd to create slices and scopes (the **systemd driver**). Two managers editing one tree without knowing about each other is a recipe for lost limits and unstable nodes, so **on a systemd host the kubelet and the runtime should both use the systemd driver**: `cgroupDriver: systemd` in the kubelet's configuration and `SystemdCgroup = true` in containerd's runc options.
+
+### How the kubelet lays out a node
+
+<Diagram caption="The cgroup tree on a Kubernetes node with the systemd driver">
+	<KubeletCgroups />
+</Diagram>
+
+Every Pod lives under **`kubepods.slice`**, whose limits are the node's **allocatable** resources: capacity minus what is reserved for the system and Kubernetes daemons. containerd, the kubelet and sshd live in `system.slice`, outside it, so a node full of Pods cannot starve the processes that manage it.
+
+Inside, Pods are grouped by **QoS class**. **Guaranteed** Pods sit directly under `kubepods.slice`; **Burstable** and **BestEffort** Pods go under their own slices. Each Pod gets a slice named after its UID (dashes become underscores, since systemd uses dashes for nesting) whose limits are the sum of its containers'. Each container, including the pause sandbox, gets its own scope. Chapter 23 explains how the classes are chosen, and Chapter 25 shows these files changing when a Pod is resized in place.
+
+<CodeTabs labels={['Kubernetes', 'Seen from the host']}>
+
+```bash
+kubectl get pod web-6c9f -o jsonpath='{.metadata.uid} {.status.qosClass}{"\n"}'
+# 3f2a9c4e-1b7d-4e55-a0c2-8d6b1f0e9a13 Burstable
+
+# On the node: container ID, then its host PID.
+sudo crictl ps --name web -q
+# 9b41e0c7d2f8a...
+sudo crictl inspect 9b41e0c7d2f8a | grep -m1 '"pid"'
+#     "pid": 48213,
+```
+
+```bash
+cat /proc/48213/cgroup
+# 0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod3f2a9c4e_1b7d_4e55_a0c2_8d6b1f0e9a13.slice/cri-containerd-9b41e0c7d2f8a....scope
+
+cd /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod3f2a9c4e_1b7d_4e55_a0c2_8d6b1f0e9a13.slice
+cat cri-containerd-9b41e0c7d2f8a*.scope/memory.max
+# 536870912          <- limits.memory: 512Mi
+cat cri-containerd-9b41e0c7d2f8a*.scope/cpu.max
+# 50000 100000       <- limits.cpu: 500m
+```
+
+</CodeTabs>
+
+CRI-O uses a `crio-` prefix instead of `cri-containerd-`. With the cgroupfs driver the names are plain, such as `/kubepods/burstable/pod<uid>/<container-id>`.
+
+<Takeaway>
+systemd owns the cgroup tree, so the kubelet and the runtime should both use the systemd driver. Every Pod lives under `kubepods.slice`, grouped by QoS class, with one slice per Pod and one scope per container, and every Kubernetes limit ends up as a plain file in that tree.
+</Takeaway>
+
+## Capabilities and seccomp
+
+Namespaces and cgroups decide what a process sees and uses. They do not decide **which kernel operations it may request**. Host root inside fresh namespaces could still load a kernel module, set the clock or reboot the machine. Two more layers close that gap.
+
+### Capabilities: root split into pieces
+
+Linux splits root's power into about forty **capabilities**, each a single privilege: `CAP_NET_BIND_SERVICE` binds ports below 1024, `CAP_SYS_TIME` sets the clock, and `CAP_SYS_ADMIN` covers a large mixed set of operations, including most mounts. A process's **effective** set is what it can do now; its **bounding** set is the most it can ever gain, even through a setuid program. Runtimes shrink both.
+
+```bash
+docker run --rm alpine grep -E 'CapEff|CapBnd' /proc/self/status
+# CapEff:	00000000a80425fb
+# CapBnd:	00000000a80425fb
+capsh --decode=00000000a80425fb          # on the host, from libcap
+# 0x00000000a80425fb=cap_chown,cap_dac_override,cap_fowner,cap_fsetid,cap_kill,
+#   cap_setgid,cap_setuid,cap_setpcap,cap_net_bind_service,cap_net_raw,
+#   cap_sys_chroot,cap_mknod,cap_audit_write,cap_setfcap
+```
+
+Fourteen capabilities. `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_TIME` and `CAP_NET_ADMIN` are missing, which is why `mount`, `insmod`, `date -s` and `ip link add` fail in a default container even though `id` says root.
+
+### seccomp: a filter on system calls
+
+**seccomp** lets a process install a small BPF filter that the kernel runs on **every system call**. It can allow the call, fail it with an error, or kill the process. Filters are inherited and can only be tightened, never removed. A runtime's **default profile** allows the calls ordinary programs use and blocks calls such as `reboot`, `kexec_load` and `init_module`, shrinking the part of the shared kernel a compromised container can reach. `grep Seccomp /proc/self/status` shows `2` when a filter is active.
+
+<CodeTabs labels={['Docker', 'Kubernetes']}>
+
+```bash
+docker run --rm --cap-drop ALL --cap-add NET_BIND_SERVICE \
+  --security-opt no-new-privileges --user 10001:10001 my-web:1.0
+```
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false   # no_new_privs: setuid binaries gain nothing
+  capabilities:
+    drop: ["ALL"]
+    add: ["NET_BIND_SERVICE"]
+  seccompProfile:
+    type: RuntimeDefault            # not applied unless you ask for it
+```
+
+</CodeTabs>
+
+That last comment is a real trap. Unlike `docker run`, Kubernetes runs containers **without** the runtime's default seccomp profile unless the Pod asks for it or the kubelet sets `seccompDefault: true`. The **restricted** Pod Security Standard requires these settings (Chapter 26). AppArmor and SELinux add a further label- and path-based layer where the host supports them.
+
+<Callout title="privileged: true removes almost all of this" kind="warn">
+A <strong>privileged</strong> container gets every capability, no seccomp filter, no AppArmor or SELinux confinement, and the host's devices. It still has namespaces, but leaving them becomes easy. Treat <code>privileged: true</code>, <code>hostPID</code>, <code>hostNetwork</code> and a <code>hostPath</code> mount of <code>/</code> as root on the node.
+</Callout>
+
+<Takeaway>
+Capabilities split root into pieces and runtimes keep only a few. seccomp filters every system call. Together they limit what a process may ask the shared kernel to do, which namespaces and cgroups do not.
+</Takeaway>
+
+## Still Just a Process
+
+A container is now fully taken apart: an ordinary process, created by `clone()` with namespace flags, placed in a cgroup leaf, given fewer capabilities and a seccomp filter, and started on a root filesystem from an image.
+
+| Layer | Question it answers | Where to look |
+|---|---|---|
+| **Namespaces** | What can it see? | `/proc/<pid>/ns/`, `lsns` |
+| **User namespace** | Who is it, really? | `/proc/<pid>/uid_map` |
+| **cgroups** | How much can it use? | `/proc/<pid>/cgroup`, then `/sys/fs/cgroup/...` |
+| **Capabilities** | Which privileged operations may it perform? | `CapEff` in `/proc/<pid>/status` |
+| **seccomp** | Which system calls may it make? | `Seccomp` in `/proc/<pid>/status` |
+| **Root filesystem** | Which files does it start from? | `/proc/<pid>/root` |
+
+Every row is a property of **one process**, readable from the host. The host lists it with `ps`, signals it with `kill`, traces it with `strace`, and can even read its files through `/proc/<pid>/root`:
+
+```bash
+sudo head -2 /proc/48213/root/etc/os-release    # the container's file, from the host
+# NAME="Alpine Linux"
+# ID=alpine
+```
+
+<p class="analogy">A container is like a hotel room. The guest has a key, a bill and house rules, and it feels private. But it is one room in one building, with shared plumbing and wiring, and staff whose master key opens every door.</p>
+
+The consequences run through the rest of the course. Containers share one kernel, one scheduler and one page cache. Host root sees everything, including every container's secrets, so node access is cluster access. Escaping takes a kernel bug or a misconfiguration, because the walls are kernel checks. And deep debugging happens on the node, in `/proc` and `/sys/fs/cgroup`.
+
+Chapter 03 covers the image that becomes the root filesystem, and Chapter 04 the runtimes, containerd and runc, that perform this chapter's steps each time Kubernetes starts a container.
+
+<Takeaway>
+A container is one Linux process with a private view (namespaces), an identity mapping (user namespaces), a budget (cgroups) and reduced permissions (capabilities and seccomp). Each is a kernel feature applied to that process, and all of them can be read from the host under `/proc` and `/sys/fs/cgroup`.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this (on the node) |
+|---|---|
+| Every namespace and who is in it | `sudo lsns` (add `-t net` for one type) |
+| Whether two processes share a namespace | `sudo readlink /proc/<pid1>/ns/net /proc/<pid2>/ns/net` |
+| A process's PID inside its container | `grep NSpid /proc/<pid>/status` |
+| Run a host tool in a container's network | `sudo nsenter --target <pid> --net ip addr` |
+| Pod network namespaces (containerd) | `ip netns list` (names start with `cni-`) |
+| Which cgroup a process is in | `cat /proc/<pid>/cgroup` |
+| The Pod cgroup tree | `systemd-cgls -u kubepods.slice` |
+| Whether a container is CPU-throttled | `cat <cgroup>/cpu.stat` (`nr_throttled` vs `nr_periods`) |
+| Why a container was OOM-killed | `cat <cgroup>/memory.events`, then `dmesg \| grep CONSTRAINT_MEMCG` |
+| Whether a group is stalled on a resource | `cat <cgroup>/memory.pressure` (also `cpu.`, `io.`) |
+| A process's capabilities | `grep CapEff /proc/<pid>/status`, then `capsh --decode=<hex>` |
+| Whether seccomp is active | `grep Seccomp /proc/<pid>/status` (`2` means filtered) |
+
+### Check yourself
+
+1. You run `sudo unshare --pid bash` without `--fork`, and your second command fails. Why, and what does `--fork` change?
+2. A Pod has an IP but cannot reach anything outside the node. Using the veth example from sec 3, name two things that might be missing.
+3. In an unprivileged user namespace you are UID 0, yet you cannot edit `/etc/shadow`. What can root inside that namespace do, and why not this?
+4. A service with a CPU limit of 2 averages 0.8 CPU but has bad p99 latency. Which file confirms throttling, and how can it happen below the limit?
+5. A container's `memory.current` sits near `memory.max`, but it is never OOM-killed. Give a likely reason, and name the better predictor of an OOM kill.
+6. Where in `/sys/fs/cgroup` would a Burstable Pod's container be on a containerd node using the systemd driver, and how would the path differ for a Guaranteed Pod?

@@ -1,0 +1,71 @@
+<svg viewBox="0 0 720 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two runtime stacks side by side. Docker: docker CLI, dockerd, containerd, containerd-shim-runc-v2, runc, your process. Kubernetes: kubelet, the CRI gRPC API, containerd or CRI-O, a shim or conmon, runc or crun, your process. Both end in the same low-level runtime and the same kind of process.">
+	<defs>
+		<linearGradient id="ch04-stack-acc" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch04-stack-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<g class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2" text-anchor="middle">
+		<text x="150" y="22">DOCKER ON A WORKSTATION</text>
+		<text x="570" y="22">KUBERNETES NODE</text>
+	</g>
+
+	<!-- middle layer labels -->
+	<g class="mono" font-size="9.5" fill="var(--dg-ink-2)" letter-spacing="1" text-anchor="middle">
+		<text x="360" y="62">CALLER</text>
+		<text x="360" y="124">DAEMON / API</text>
+		<text x="360" y="186" fill="var(--dg-info)">HIGH-LEVEL RUNTIME</text>
+		<text x="360" y="248">SHIM</text>
+		<text x="360" y="310" fill="var(--dg-warn)">LOW-LEVEL RUNTIME</text>
+		<text x="360" y="372">CONTAINER</text>
+	</g>
+
+	<!-- Docker column -->
+	<g font-size="13" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<rect x="40" y="40" width="220" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="150" y="63">docker CLI</text>
+		<rect x="40" y="102" width="220" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="150" y="125">dockerd</text>
+		<rect x="40" y="164" width="220" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-info)" /><text x="150" y="187">containerd</text>
+		<rect x="40" y="226" width="220" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="150" y="249" class="mono" font-size="12">containerd-shim-runc-v2</text>
+		<rect x="40" y="288" width="220" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-warn)" /><text x="150" y="311">runc</text>
+		<rect x="40" y="350" width="220" height="36" rx="8" fill="url(#ch04-stack-acc)" /><text x="150" y="373" fill="var(--dg-on-accent)">your process</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="70" y1="76" x2="70" y2="100" marker-end="url(#ch04-stack-arrow)" />
+		<line x1="70" y1="138" x2="70" y2="162" marker-end="url(#ch04-stack-arrow)" />
+		<line x1="70" y1="200" x2="70" y2="224" marker-end="url(#ch04-stack-arrow)" />
+		<line x1="70" y1="262" x2="70" y2="286" marker-end="url(#ch04-stack-arrow)" />
+		<line x1="70" y1="324" x2="70" y2="348" marker-end="url(#ch04-stack-arrow)" />
+	</g>
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)">
+		<text x="80" y="93">HTTP on /var/run/docker.sock</text>
+		<text x="80" y="155">gRPC on containerd.sock</text>
+		<text x="80" y="217">starts shim, talks ttrpc</text>
+		<text x="80" y="279">runs runc with a bundle</text>
+		<text x="80" y="341">clone + exec</text>
+	</g>
+
+	<!-- Kubernetes column -->
+	<g font-size="13" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<rect x="460" y="40" width="220" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="570" y="63">kubelet</text>
+		<rect x="460" y="102" width="220" height="36" rx="8" fill="none" stroke="var(--dg-ink-2)" stroke-dasharray="5 4" /><text x="570" y="125">CRI (a gRPC API)</text>
+		<rect x="460" y="164" width="220" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-info)" /><text x="570" y="187">containerd  or  CRI-O</text>
+		<rect x="460" y="226" width="220" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="570" y="249">shim  or  conmon</text>
+		<rect x="460" y="288" width="220" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-warn)" /><text x="570" y="311">runc  or  crun</text>
+		<rect x="460" y="350" width="220" height="36" rx="8" fill="url(#ch04-stack-acc)" /><text x="570" y="373" fill="var(--dg-on-accent)">your process</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="490" y1="76" x2="490" y2="100" marker-end="url(#ch04-stack-arrow)" />
+		<line x1="490" y1="138" x2="490" y2="162" marker-end="url(#ch04-stack-arrow)" />
+		<line x1="490" y1="200" x2="490" y2="224" marker-end="url(#ch04-stack-arrow)" />
+		<line x1="490" y1="262" x2="490" y2="286" marker-end="url(#ch04-stack-arrow)" />
+		<line x1="490" y1="324" x2="490" y2="348" marker-end="url(#ch04-stack-arrow)" />
+	</g>
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)">
+		<text x="500" y="93">RunPodSandbox, CreateContainer...</text>
+		<text x="500" y="155">served over a unix socket</text>
+		<text x="500" y="217">one shim per Pod (containerd)</text>
+		<text x="500" y="279">runs the runtime with a bundle</text>
+		<text x="500" y="341">clone + exec</text>
+	</g>
+
+	<text x="360" y="410" text-anchor="middle" class="mono" font-size="11" fill="var(--dg-ink-2)">different front doors, the same bottom half: an OCI runtime building one Linux process</text>
+</svg>

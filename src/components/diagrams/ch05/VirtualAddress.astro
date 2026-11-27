@@ -1,0 +1,50 @@
+<svg viewBox="0 0 720 270" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A client talks to one stable virtual address, which forwards only to instances that pass their health check; a registry keeps the list of healthy instances up to date">
+	<defs>
+		<linearGradient id="ch05-vip" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch05-va-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+		<marker id="ch05-va-arrow-mute" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<!-- Client -->
+	<rect x="20" y="96" width="130" height="64" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="85" y="124" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--dg-ink)">checkout</text>
+	<text x="85" y="143" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">the client</text>
+	<line x1="152" y1="128" x2="206" y2="128" stroke="var(--dg-accent)" stroke-width="1.6" marker-end="url(#ch05-va-arrow)" />
+
+	<!-- Stable address -->
+	<rect x="210" y="88" width="190" height="80" rx="10" fill="url(#ch05-vip)" />
+	<text x="305" y="114" text-anchor="middle" font-size="14" font-weight="700" fill="var(--dg-on-accent)">billing</text>
+	<text x="305" y="134" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">stable virtual address</text>
+	<text x="305" y="153" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="var(--dg-on-accent)">10.96.0.20:80</text>
+
+	<!-- Instances -->
+	<g stroke-width="1.6">
+		<line x1="402" y1="118" x2="496" y2="58" stroke="var(--dg-accent)" marker-end="url(#ch05-va-arrow)" />
+		<line x1="402" y1="128" x2="496" y2="128" stroke="var(--dg-accent)" marker-end="url(#ch05-va-arrow)" />
+		<line x1="402" y1="138" x2="470" y2="181" stroke="var(--dg-line)" stroke-dasharray="4 4" />
+	</g>
+	<text x="486" y="196" text-anchor="middle" font-size="16" font-weight="700" fill="var(--dg-warn)">×</text>
+
+	<g font-size="12.5" font-weight="700">
+		<rect x="500" y="34" width="200" height="48" rx="9" fill="var(--dg-surface)" stroke="var(--dg-ok)" />
+		<text x="516" y="54" class="mono" fill="var(--dg-ink)">10.0.1.17:8080</text>
+		<text x="516" y="72" font-size="10.5" font-weight="400" fill="var(--dg-ok)">ready · receives traffic</text>
+
+		<rect x="500" y="104" width="200" height="48" rx="9" fill="var(--dg-surface)" stroke="var(--dg-ok)" />
+		<text x="516" y="124" class="mono" fill="var(--dg-ink)">10.0.2.31:8080</text>
+		<text x="516" y="142" font-size="10.5" font-weight="400" fill="var(--dg-ok)">ready · receives traffic</text>
+
+		<rect x="500" y="174" width="200" height="48" rx="9" fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-dasharray="4 4" />
+		<text x="516" y="194" class="mono" fill="var(--dg-ink-2)">10.0.3.9:8080</text>
+		<text x="516" y="212" font-size="10.5" font-weight="400" fill="var(--dg-warn)">failing check · removed</text>
+	</g>
+
+	<!-- Registry -->
+	<rect x="210" y="200" width="190" height="52" rx="10" fill="var(--dg-surface)" stroke="var(--dg-info)" />
+	<text x="305" y="222" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-info)">registry</text>
+	<text x="305" y="240" text-anchor="middle" class="mono" font-size="10" fill="var(--dg-ink-2)">live list of healthy endpoints</text>
+	<line x1="305" y1="198" x2="305" y2="172" stroke="var(--dg-ink-2)" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#ch05-va-arrow-mute)" />
+
+	<text x="20" y="26" class="mono" font-size="10.5" fill="var(--dg-ink-2)">The client never learns an instance IP.</text>
+	<text x="20" y="44" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Instances come and go behind the address.</text>
+</svg>
