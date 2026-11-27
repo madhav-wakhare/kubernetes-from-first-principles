@@ -1,0 +1,49 @@
+<svg viewBox="0 0 720 290" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A closed feedback loop: the goal and the observed state meet at a comparison, the difference drives a decision and an action on the world, disturbances push the world off course, and a sensor feeds the new state back">
+	<defs>
+		<linearGradient id="ch06-fb" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch06-fb-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+		<marker id="ch06-fb-arrow-mute" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+		<marker id="ch06-fb-arrow-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-warn)" /></marker>
+	</defs>
+
+	<!-- Disturbance -->
+	<text x="590" y="24" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-warn)">disturbance: crashes, lost nodes</text>
+	<line x1="590" y1="32" x2="590" y2="66" stroke="var(--dg-warn)" stroke-width="1.4" marker-end="url(#ch06-fb-arrow-warn)" />
+
+	<!-- Forward path -->
+	<rect x="20" y="70" width="130" height="56" rx="10" fill="url(#ch06-fb)" />
+	<text x="85" y="94" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">goal</text>
+	<text x="85" y="113" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">setpoint / spec</text>
+
+	<circle cx="205" cy="98" r="25" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<text x="205" y="103" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">diff</text>
+
+	<rect x="260" y="70" width="170" height="56" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" />
+	<text x="345" y="94" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">decide and act</text>
+	<text x="345" y="113" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">rudder / controller</text>
+
+	<rect x="480" y="70" width="220" height="56" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="590" y="94" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">the world</text>
+	<text x="590" y="113" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">the ship / Pods, nodes</text>
+
+	<g stroke="var(--dg-accent)" stroke-width="1.5">
+		<line x1="152" y1="98" x2="176" y2="98" marker-end="url(#ch06-fb-arrow)" />
+		<line x1="232" y1="98" x2="256" y2="98" marker-end="url(#ch06-fb-arrow)" />
+		<line x1="432" y1="98" x2="476" y2="98" marker-end="url(#ch06-fb-arrow)" />
+	</g>
+
+	<!-- Feedback path -->
+	<rect x="260" y="164" width="170" height="52" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="345" y="186" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">observe</text>
+	<text x="345" y="205" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">compass / watch</text>
+	<polyline points="590,128 590,190 434,190" fill="none" stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch06-fb-arrow-mute)" />
+	<polyline points="258,190 205,190 205,127" fill="none" stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch06-fb-arrow-mute)" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="170" y="90" text-anchor="middle">+</text>
+		<text x="196" y="146" text-anchor="end">-</text>
+		<text x="512" y="182" text-anchor="middle">actual</text>
+	</g>
+
+	<rect x="20" y="238" width="680" height="38" rx="9" fill="url(#ch06-fb)" />
+	<text x="360" y="262" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">The loop never needs to know why the world drifted, only how far.</text>
+</svg>

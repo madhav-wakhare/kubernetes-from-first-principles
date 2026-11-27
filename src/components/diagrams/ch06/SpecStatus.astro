@@ -1,0 +1,60 @@
+<svg viewBox="0 0 720 362" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="One Deployment object split into metadata, spec and status. People and the autoscaler write spec, the API server bumps metadata.generation when spec changes, and the Deployment controller reads spec and writes status">
+	<defs>
+		<linearGradient id="ch06-ss" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch06-ss-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+		<marker id="ch06-ss-arrow-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+		<marker id="ch06-ss-arrow-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ok)" /></marker>
+	</defs>
+
+	<g class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">
+		<text x="20" y="20">WRITES SPEC</text>
+		<text x="210" y="20">ONE OBJECT</text>
+		<text x="540" y="20">WRITES THE REST</text>
+	</g>
+
+	<!-- The object -->
+	<rect x="210" y="30" width="300" height="270" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="226" y="54" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Deployment web</text>
+
+	<rect x="226" y="66" width="268" height="44" rx="8" fill="none" stroke="var(--dg-line)" />
+	<text x="240" y="93" class="mono" font-size="10.5" fill="var(--dg-ink)">metadata.generation: 4</text>
+
+	<rect x="226" y="122" width="268" height="70" rx="8" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<text x="240" y="143" font-size="12.5" font-weight="700" fill="var(--dg-accent)">spec (desired)</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="240" y="163">replicas: 5</text>
+		<text x="240" y="181">image: nginx:1.27</text>
+	</g>
+
+	<rect x="226" y="204" width="268" height="84" rx="8" fill="none" stroke="var(--dg-ok)" stroke-width="1.5" />
+	<text x="240" y="225" font-size="12.5" font-weight="700" fill="var(--dg-ok)">status (observed)</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="240" y="245">observedGeneration: 4</text>
+		<text x="240" y="263">readyReplicas: 5</text>
+		<text x="240" y="281">condition Available: True</text>
+	</g>
+
+	<!-- Spec writers -->
+	<rect x="20" y="126" width="164" height="30" rx="8" fill="url(#ch06-ss)" />
+	<text x="102" y="145" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">you: kubectl apply</text>
+	<rect x="20" y="164" width="164" height="30" rx="8" fill="var(--dg-surface)" stroke="var(--dg-accent)" />
+	<text x="102" y="183" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">HPA: replicas only</text>
+	<line x1="186" y1="141" x2="222" y2="146" stroke="var(--dg-accent)" stroke-width="1.5" marker-end="url(#ch06-ss-arrow-acc)" />
+	<line x1="186" y1="179" x2="222" y2="166" stroke="var(--dg-accent)" stroke-width="1.5" marker-end="url(#ch06-ss-arrow-acc)" />
+
+	<!-- Other writers -->
+	<rect x="540" y="66" width="160" height="48" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="620" y="86" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">API server</text>
+	<text x="620" y="104" text-anchor="middle" class="mono" font-size="10" fill="var(--dg-ink-2)">+1 on each spec change</text>
+	<line x1="538" y1="88" x2="498" y2="88" stroke="var(--dg-ink-2)" stroke-width="1.3" marker-end="url(#ch06-ss-arrow)" />
+
+	<rect x="540" y="212" width="160" height="48" rx="9" fill="var(--dg-surface)" stroke="var(--dg-ok)" />
+	<text x="620" y="232" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">controller</text>
+	<text x="620" y="250" text-anchor="middle" class="mono" font-size="10" fill="var(--dg-ink-2)">via /status</text>
+	<line x1="538" y1="246" x2="498" y2="246" stroke="var(--dg-ok)" stroke-width="1.5" marker-end="url(#ch06-ss-arrow-ok)" />
+	<line x1="498" y1="160" x2="600" y2="208" stroke="var(--dg-ink-2)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#ch06-ss-arrow)" />
+	<text x="566" y="172" class="mono" font-size="10" fill="var(--dg-ink-2)">reads spec</text>
+
+	<rect x="20" y="316" width="680" height="36" rx="9" fill="url(#ch06-ss)" />
+	<text x="360" y="339" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">spec is what someone wants. status is what a controller last saw.</text>
+</svg>

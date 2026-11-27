@@ -1,24 +1,803 @@
 ---
 title: "Desired State and Reconciliation"
-summary: "The one idea everything in Kubernetes is built on: observe, compare, act, repeat."
+summary: "A first-principles walkthrough of the control loop, the one idea every part of Kubernetes is built on: store a description of what you want, then run a loop that observes the world, compares, acts and repeats. You write a working reconcile loop from scratch, break it, and then watch the real one in a cluster recreate a Pod you deleted. Written so that every later chapter, from the API server to Karpenter, reads as a variation on a loop you already understand."
 chapter: 6
 duration: "2-3 hours"
 part: control-loop
-status: outline
 ---
 
-## Imperative vs declarative systems
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import CommandsVsRecord from '../../components/diagrams/ch06/CommandsVsRecord.astro';
+import FeedbackLoop from '../../components/diagrams/ch06/FeedbackLoop.astro';
+import LevelVsEdge from '../../components/diagrams/ch06/LevelVsEdge.astro';
+import SpecStatus from '../../components/diagrams/ch06/SpecStatus.astro';
+import DeletePodTrace from '../../components/diagrams/ch06/DeletePodTrace.astro';
+import FightingWriters from '../../components/diagrams/ch06/FightingWriters.astro';
 
-_To be written._
+## Two Ways to Tell a System What to Do
 
-## Writing a reconcile loop in 30 lines
+Chapter 05 ended with a short promise: store the state you want, and run a loop that keeps making it true. This chapter keeps that promise in full. We start by making the two styles of control exact, because the rest of the chapter depends on the difference.
 
-_To be written._
+An **imperative** interface accepts **commands**. Each command is a verb with arguments, such as "start a copy" or "stop process 4411". The system carries it out once and then forgets it. What the machine looks like afterwards is the sum of every command that ever ran on it, in the order they ran.
 
-## Level-triggered vs edge-triggered
+A **declarative** interface accepts a **description of the goal**. The description is a noun, not a verb: "three copies of `web`, version 2". The system stores it, and some other part of the system works out which commands are needed to make it true, now and later.
 
-_To be written._
+<Diagram caption="Commands are consumed; a record is kept">
+	<CommandsVsRecord />
+</Diagram>
 
-## Why reconciliation makes the system self-healing
+### What each style remembers
 
-_To be written._
+The deepest difference is not syntax. It is **where the intent lives**.
+
+| | Imperative | Declarative |
+|---|---|---|
+| **Unit of input** | A command: do this now | A document: this is what should be true |
+| **Where the goal lives** | In the operator's head, a runbook, shell history | In a stored record the system can read |
+| **What happens after** | Nothing; the command is finished | The record keeps being compared with reality |
+| **Running it twice** | Usually does the work twice | Changes nothing if the world already matches |
+| **Answering "what should be running?"** | Reconstruct it from history | Read the record |
+| **Familiar examples** | `docker run`, `ip route add`, `systemctl start` | SQL `SELECT`, a `package.json`, a Terraform file, a Kubernetes manifest |
+
+Neither style is wrong. Underneath every declarative system there are imperative commands, because something eventually has to start a process or open a socket. The question is who issues them. In an imperative system, you do. In a declarative system, a program does, and it decides which ones to issue by reading your record.
+
+### The record must outlive the workers
+
+For this to work, the record of what you want needs three properties.
+
+- **Durable.** It must survive a crash of anything that reads it. If the goal lived in the memory of the program that enforces it, a restart would erase the goal along with the program.
+- **Separate from the workers.** The things doing the work (processes, containers, machines) fail all the time. If the goal were stored on one of them, losing that worker would lose the instruction to replace it. The goal must live somewhere that a failure of the work cannot touch.
+- **Readable by everyone involved.** Many independent components need to see the same goal: the part that places work, the part that starts it, the part that routes traffic to it. One shared, authoritative copy means they cannot disagree about what is wanted.
+
+#### Why separation is a deliberate design, not a detail
+
+A process supervisor such as `systemd` restarts a crashed service, which looks like the same idea. But `systemd` stores its goal on the very machine it supervises. When that machine dies, the goal dies with it, and nothing anywhere knows that a service is now missing. Kubernetes keeps the record in its API server, backed by etcd (Chapters 07 and 08), on machines that do not need to run your workloads. A worker node can vanish and the record of what it was running is untouched. That is what makes replacing the lost work possible at all.
+
+<Takeaway>
+Imperative systems take commands and forget them; declarative systems store a description of the goal. The stored goal is only useful if it is durable, kept apart from the things that fail, and readable by every component that needs it.
+</Takeaway>
+
+## The Control Loop
+
+A stored goal does nothing on its own. Something has to compare it with the world and act. That something is a **control loop**: a program that repeatedly **observes** the current state, computes the **difference** from the desired state, **acts** to reduce that difference, and then **repeats**. Kubernetes calls each such program a **controller**, and one pass through the loop a **reconcile**.
+
+### An idea older than computers
+
+The name Kubernetes comes from the Greek word for a ship's helmsman or pilot. The choice fits better than it first appears. In 1948 the mathematician Norbert Wiener named the study of feedback and control **cybernetics**, from the same Greek root, because the helmsman is the classic example of a feedback controller.
+
+<p class="analogy">A helmsman is given a course, not a list of rudder movements. Every few seconds they look at the compass, see how far the ship has swung off course, and move the wheel to bring it back. Wind and current push the ship off line all day. The helmsman never needs to know which gust did it; the compass shows the error, and the error is enough.</p>
+
+Control engineers draw this as a **closed loop**, with a standard set of parts. Each has a direct counterpart in Kubernetes.
+
+<Diagram caption="A closed feedback loop, with its parts named on a ship and in Kubernetes">
+	<FeedbackLoop />
+</Diagram>
+
+| Control theory | On a ship | In Kubernetes |
+|---|---|---|
+| **Setpoint** (the goal) | The course | An object's `spec` (sec 6) |
+| **Sensor** | The compass | Watching objects through the API server |
+| **Error** | Degrees off course | Desired minus actual, such as "want 3 Pods, have 2" |
+| **Controller** | The helmsman | A controller, such as the ReplicaSet controller |
+| **Actuator** | The rudder | API writes: create, update or delete an object |
+| **Disturbance** | Wind, current | Crashes, lost nodes, people running commands |
+| **Plant** (the thing controlled) | The ship | Pods, nodes, load balancers, volumes |
+
+### Open loops and closed loops
+
+The opposite of a closed loop is an **open loop**: a controller that acts without looking at the result. A garden sprinkler on a timer is open-loop. It waters at six every morning, whether it rained all night or not. A deploy script is open-loop too: it runs its steps and never checks whether the world still looks the way it left it.
+
+A closed loop feeds the result back in. That single change buys three things:
+
+- **It corrects errors it did not cause.** The loop does not care whether a Pod died because of a bug, a kernel panic or a human. All of them show up as the same error.
+- **It does not need a perfect model of the world.** The helmsman does not predict the wind. The loop does not predict failures. Both just measure and correct.
+- **It never finishes.** There is no "done" state where the loop stops watching. A goal that was true a minute ago can become false at any moment, so the loop keeps going.
+
+#### Where Kubernetes differs from a ship's autopilot
+
+Classic controllers deal with continuous quantities, such as a heading or a speed, so they can overshoot and oscillate, and engineers tune them carefully. Most Kubernetes controllers deal with **discrete** quantities, such as a count of Pods or whether a load balancer exists. They can compute the exact difference and close it in one step: two missing Pods means create two Pods. The tuning problems of control theory return mainly in autoscaling (Chapter 25), where the goal is computed from a noisy measurement like CPU use.
+
+<Takeaway>
+A control loop observes, diffs, acts and repeats. It is a closed loop: it measures the result of its own actions, so it corrects any error regardless of cause, and it never stops.
+</Takeaway>
+
+## A Reconcile Loop from Scratch
+
+The fastest way to understand a controller is to write one. The program below keeps a number of copies of a local process running. The desired state is a small JSON file. The actual state is whatever the operating system says is running. It uses only the Python standard library (Python 3.7 or later) and runs on Linux and macOS.
+
+### The desired state
+
+```json
+{"name": "web", "version": "1", "replicas": 3}
+```
+
+Save that as `desired.json`. It is our whole API: three copies of something called `web`, at version 1.
+
+### The loop
+
+```python
+#!/usr/bin/env python3
+"""reconcile.py: keep the copies described in desired.json running."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+DESIRED_FILE = "desired.json"
+INTERVAL = 2  # seconds between passes
+
+
+def read_desired():
+    with open(DESIRED_FILE) as f:
+        spec = json.load(f)
+    return spec["name"], str(spec["version"]), int(spec["replicas"])
+
+
+def observe(name):
+    """Ask the OS which copies exist. Returns {pid: version}."""
+    out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=", "-o", "args="],
+                         capture_output=True, text=True, check=True).stdout
+    copies = {}
+    for line in out.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        words = args.split()
+        if "app=" + name in words:
+            versions = [w[8:] for w in words if w.startswith("version=")]
+            copies[int(pid)] = versions[0] if versions else ""
+    return copies
+
+
+def start(name, version):
+    # The worker is a stand-in for a real program: it sleeps forever.
+    # Its labels ride along as arguments so that observe() can find it.
+    cmd = [sys.executable, "-c", "import time; time.sleep(10**8)",
+           "app=" + name, "version=" + version]
+    p = subprocess.Popen(cmd, start_new_session=True)
+    print(f"  started pid {p.pid} (version {version})")
+
+
+def stop(pid, why):
+    try:
+        os.kill(pid, signal.SIGTERM)
+        print(f"  stopped pid {pid} ({why})")
+    except ProcessLookupError:
+        pass  # already gone: the goal is met, so this is not an error
+
+
+def reap():
+    # Collect exit codes of children that died, so they do not linger as zombies.
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+
+
+def reconcile():
+    name, version, replicas = read_desired()          # 1. read the goal
+    actual = observe(name)                            # 2. observe the world
+    good = sorted(p for p, v in actual.items() if v == version)
+    old = sorted(p for p, v in actual.items() if v != version)
+    print(f"{time.strftime('%H:%M:%S')} want {replicas} x v{version}, "
+          f"have {len(good)}" + (f" (+{len(old)} old)" if old else ""))
+    for pid in old:                                   # 3. act on the diff
+        stop(pid, "wrong version")
+    for pid in good[replicas:]:
+        stop(pid, "too many")
+    for _ in range(replicas - len(good)):
+        start(name, version)
+
+
+def main():
+    while True:                                       # 4. repeat
+        try:
+            reap()
+            reconcile()
+        except Exception as err:
+            # A half-written file or a failed command: report it and retry.
+            print("reconcile failed:", err)
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Four choices in this program are worth reading twice, because Kubernetes makes the same ones.
+
+- **Actual state comes from the world, not from memory.** `observe()` asks `ps` what is running on every pass. The loop never keeps a list of "processes I started". If it did, a copy killed behind its back, or a restart of the loop itself, would leave that list wrong.
+- **Workers carry labels.** Each copy is started with `app=web` and `version=1` in its arguments, so the loop can find its copies among everything else on the machine. Kubernetes does the same with **labels** and **label selectors** (Chapter 12).
+- **Every action is safe to repeat.** Stopping a process that has already exited counts as success. How many copies to start depends only on how many are missing right now.
+- **Errors do not end the loop.** A bad file or a failed `ps` call is logged, and the next pass tries again. A controller that crashes on bad input stops protecting everything else.
+
+### Run it
+
+Start the loop in one terminal and leave it running. Use a second terminal for the experiments.
+
+```bash
+$ python3 reconcile.py
+16:49:02 want 3 x v1, have 0
+  started pid 22432 (version 1)
+  started pid 22433 (version 1)
+  started pid 22434 (version 1)
+16:49:05 want 3 x v1, have 3
+16:49:07 want 3 x v1, have 3
+```
+
+The first pass found nothing and started three copies. Every pass after that found the world matching the goal and did nothing. That quiet line, repeated forever, is what a healthy controller looks like most of the time.
+
+Now disturb it. Each tab is one experiment; the commented output is what appears in the first terminal. Your PIDs and times will differ.
+
+<CodeTabs labels={['Crash a copy', 'Scale up and down', 'Change the version', 'Restart the loop']}>
+
+```bash
+# Terminal 2: kill one copy behind the loop's back.
+pgrep -f app=web
+# 22432
+# 22433
+# 22434
+kill 22432
+
+# Terminal 1, on the next pass:
+# 16:49:09 want 3 x v1, have 2
+#   started pid 22457 (version 1)
+# 16:49:11 want 3 x v1, have 3
+```
+
+```bash
+# Terminal 2: edit the goal, not the processes.
+echo '{"name": "web", "version": "1", "replicas": 5}' > desired.json
+# Terminal 1:
+# 16:49:13 want 5 x v1, have 3
+#   started pid 22465 (version 1)
+#   started pid 22466 (version 1)
+
+echo '{"name": "web", "version": "1", "replicas": 2}' > desired.json
+# Terminal 1:
+# 16:49:17 want 2 x v1, have 5
+#   stopped pid 22457 (too many)
+#   stopped pid 22465 (too many)
+#   stopped pid 22466 (too many)
+```
+
+```bash
+# Terminal 2: ask for a new version.
+echo '{"name": "web", "version": "2", "replicas": 2}' > desired.json
+# Terminal 1:
+# 16:49:21 want 2 x v2, have 0 (+2 old)
+#   stopped pid 22433 (wrong version)
+#   stopped pid 22434 (wrong version)
+#   started pid 22479 (version 2)
+#   started pid 22480 (version 2)
+# 16:49:23 want 2 x v2, have 2
+```
+
+```bash
+# Terminal 1: press Ctrl-C. The loop exits, the copies do not:
+# start_new_session=True put them outside the terminal's process group.
+pgrep -f app=web
+# 22479
+# 22480
+
+# Start the loop again. It adopts what is already there.
+python3 reconcile.py
+# 16:49:40 want 2 x v2, have 2
+# 16:49:42 want 2 x v2, have 2
+```
+
+</CodeTabs>
+
+Look at what you never had to do. You never told the loop "a copy crashed" or "please scale". You changed the goal, or the world changed on its own, and the next pass noticed the difference. The restart experiment matters most: the loop died and came back with no memory, and still did the right thing, because the goal was in a file and the truth was in the process table. If you write half a line of JSON into the file, the loop prints `reconcile failed:` on each pass and leaves the running copies alone until the file is valid again.
+
+<Takeaway>
+A working controller fits on one screen: read the goal, observe the world from scratch, act on the difference with actions that are safe to repeat, and loop. Because it keeps no memory of its own, it survives its own restarts.
+</Takeaway>
+
+## What the Toy Loop Gets Wrong
+
+The toy loop has the right shape. It would still fall over in a real cluster, and each way it falls over explains a piece of machinery you will meet in the next few chapters.
+
+### Polling is expensive
+
+Every two seconds the loop lists every process on the machine, whether anything changed or not. That is fine for one loop and one machine. Now imagine thirty controllers, each listing thousands of objects across a cluster every two seconds. Almost all of that work would find nothing new, and the store holding the objects would spend its time answering the same question over and over.
+
+Kubernetes avoids this with **watches**. A controller lists the objects it cares about once, then asks the API server to stream every later change to it. It keeps a local, in-memory copy of those objects, kept current by that stream and called an **informer cache**, and reads from that copy instead of asking the API server each time. Chapter 07 covers watches and Chapter 09 covers informers.
+
+### Two copies of the loop fight
+
+Run two copies of `reconcile.py` on the same machine and the problems start. If both see "want 3, have 2" in the same instant, both start a copy and you get 4. Worse is when they disagree about the goal. Here are two copies with different `desired.json` files, one asking for version 2 and one for version 3, captured from a real run:
+
+```text
+loop A: 16:50:32 want 2 x v2, have 0 (+2 old)
+loop A:   stopped pid 22821 (wrong version)
+loop A:   stopped pid 22822 (wrong version)
+loop A:   started pid 22827 (version 2)
+loop A:   started pid 22828 (version 2)
+loop B: 16:50:33 want 2 x v3, have 0 (+2 old)
+loop B:   stopped pid 22827 (wrong version)
+loop B:   stopped pid 22828 (wrong version)
+loop B:   started pid 22831 (version 3)
+loop B:   started pid 22832 (version 3)
+```
+
+That pattern continued for as long as both ran. Each loop is correct by its own goal, and together they destroy every copy every two seconds. Kubernetes prevents the first problem with **leader election**, so only one copy of each controller acts at a time (Chapter 09), and the second with **one stored goal per object** that every controller reads. Sec 8 returns to fights between different controllers.
+
+### Acting on stale reads
+
+The loop reads the world, then acts a moment later. In between, the world can change. With `ps` the gap is tiny. With an informer cache it is larger: a controller may create a Pod, then on its next pass read a cache that has not yet received the news, conclude the Pod is still missing, and create another.
+
+Kubernetes attacks this from two sides. Every object carries a **`resourceVersion`**, and an update based on an old version is rejected with a conflict instead of silently overwriting newer data, so the controller has to read again and retry (Chapter 07). And controllers that create things, like the ReplicaSet controller, remember what they have just asked for and wait to see it in the cache before acting on that object again (Chapter 09).
+
+### The rest of the list
+
+| Flaw in the toy | Symptom | What Kubernetes does instead | Chapter |
+|---|---|---|---|
+| Anyone can fake the label | A stranger's process with `app=web` in its arguments gets counted, or killed | Owner references record which controller created which object | 09 |
+| No record of what it saw | You cannot ask the loop "are you done?" without reading its log | Every object has a `status` that its controller writes (sec 6) | 09 |
+| Version change is all at once | Both copies stop before new ones start: a short outage | A Deployment replaces copies gradually, within `maxSurge` and `maxUnavailable` | 12 |
+| No backoff | A program that exits instantly is restarted every pass, forever | The kubelet waits longer between each restart: `CrashLoopBackOff` | 11 |
+| One machine | It cannot place work anywhere else | The scheduler chooses a node for every Pod | 10 |
+
+<Takeaway>
+The toy loop has the right shape and the wrong plumbing. Polling becomes watches and caches, rival copies become leader election, stale reads are caught by resource versions, and private logs become a public `status`.
+</Takeaway>
+
+## Level-Triggered and Edge-Triggered
+
+Chapter 05 named this distinction. Here we make it precise and see why it decides whether a loop survives the real world.
+
+The terms come from electronics. An **edge-triggered** circuit acts at the moment a signal *changes*, on its rising or falling edge. A **level-triggered** circuit acts on what the signal *is*, for as long as it stays that way. In software, an edge-triggered program reacts to **events**: "copy 2 exited". A level-triggered program reacts to **state**: "there are two copies and there should be three".
+
+### The same job, written both ways
+
+<CodeTabs labels={['Edge-triggered', 'Level-triggered']}>
+
+```python
+# A sketch, not part of reconcile.py: react to each exit event.
+def on_exit(pid):            # called once per "a copy exited" event
+    start(name, version)     # replace the one that left
+
+# Correct only if every event arrives, exactly once,
+# and the program is running when it does.
+```
+
+```python
+# The shape of reconcile.py: ignore events, compare whole states.
+def reconcile():
+    actual = observe(name)              # the full current state
+    missing = replicas - len(actual)
+    for _ in range(missing):            # however we got here
+        start(name, version)
+
+# Correct as long as it eventually runs once more.
+```
+
+</CodeTabs>
+
+The edge-triggered version is shorter and reacts faster. It is also fragile in three specific ways.
+
+- **Missed events.** If the program is restarting when copy 2 exits, the event goes nowhere. Nothing will ever mention it again, so the copy is never replaced.
+- **Duplicate events.** If a message is delivered twice, which networks and queues do, the handler starts two replacements for one loss.
+- **Events out of context.** An event says what changed, not what is true. "Copy 2 exited" says nothing about whether someone already replaced it, or whether the goal was lowered a second earlier.
+
+<Diagram caption="One missed event: the edge-triggered loop never recovers, the level-triggered loop does on its next pass">
+	<LevelVsEdge />
+</Diagram>
+
+The level-triggered version has none of these problems, because it never relies on history. Each pass starts from the full current state, so a missed event is simply seen on the next pass, a duplicate event leads to a pass that finds nothing to do, and a stale event cannot mislead it because it does not read events at all.
+
+### Idempotent actions
+
+Level triggering only works if the actions are **idempotent**: doing them twice has the same effect as doing them once. "Make sure there are three copies" is idempotent. "Start a copy" is not.
+
+The trick is to phrase every action relative to the goal, not relative to the last step.
+
+| Not idempotent | Idempotent version |
+|---|---|
+| Start one more copy | Start copies until there are N |
+| Create a load balancer | Create the load balancer named X if none exists |
+| Append this line to the config | Make sure the config contains this line |
+| `kubectl create -f web.yaml` | `kubectl apply -f web.yaml` (sec 9) |
+| Kill process 4411, failing if it is gone | Make sure process 4411 is not running |
+
+Names are what make most real actions idempotent. A loop that creates "a load balancer" cannot tell whether its last attempt worked, so it may create a second one. A loop that creates "the load balancer named `web-lb`" can look first, and the system can refuse a duplicate name.
+
+### How Kubernetes combines the two
+
+Watching for events is cheap and fast. Rereading everything is safe but slow. Kubernetes controllers use both: **events wake the loop up, but the full state decides what it does.** A watch event about a Pod only puts the name of its owner on a work queue. A worker later takes that name, reads the current state of the owner and its Pods from the cache, and reconciles from scratch. If ten events arrive for the same object before a worker gets to it, the queue holds one entry, not ten. Informers can also be configured to **resync** periodically, handing every cached object to the controller again so that anything missed is reconsidered. Chapter 09 builds this machinery.
+
+<Callout title="Rule of thumb: events are hints, state is truth">
+When you write or debug a controller, do not ask "which event caused this?". Ask "given the state the controller could see, what should it have done?". If the answer depends on the order or the number of events, the design has an edge-triggered bug in it.
+</Callout>
+
+<Takeaway>
+Edge-triggered logic reacts to events and breaks when events are missed, repeated or out of date. Level-triggered logic reacts to the full current state with idempotent actions, so it recovers from all three. Kubernetes uses events only to decide when to look.
+</Takeaway>
+
+## Spec and Status: Two Halves of Every Object
+
+Our toy loop kept its goal in one file and its observations in a log. Kubernetes puts both in one place. Almost every Kubernetes object has two top-level fields: **`spec`**, the desired state, and **`status`**, the most recently observed actual state. Together with `metadata` (name, labels and bookkeeping), they make up the object.
+
+<Diagram caption="One object, two halves, and who writes each">
+	<SpecStatus />
+</Diagram>
+
+### Who writes which field
+
+The split only works if each half has a clear owner.
+
+| Part | Means | Written by | Read by |
+|---|---|---|---|
+| `spec` | What someone wants | People and pipelines (`kubectl apply`), and sometimes other controllers, such as an HPA setting `spec.replicas` | The controller responsible for the object |
+| `status` | What the controller last saw and did | The controller responsible for the object, or the kubelet for a Pod | People, dashboards, other controllers |
+| `metadata.generation` | A counter of changes to the desired state | The API server, which increases it when `spec` changes | Controllers, which copy it into `status` |
+| `status.observedGeneration` | Which generation the controller last acted on | The controller | Anyone asking "has my change been seen yet?" |
+
+The API server enforces part of this split. For most built-in kinds, `status` is a separate **subresource**: writes to the main object ignore changes to `status`, and writes to the `/status` path ignore changes to `spec`. Your `kubectl apply` cannot overwrite what a controller observed, and the controller's status update cannot overwrite your goal. Chapter 07 shows these paths.
+
+### generation and observedGeneration
+
+There is always a delay between you changing `spec` and the controller noticing. During that window, `status` describes the world relative to the *old* goal, and can look perfectly healthy while your change has not even been seen. Two counters close that gap.
+
+- You change `spec`. The API server increases `metadata.generation`, say from 3 to 4.
+- Until the controller processes the change, `status.observedGeneration` still says 3. Every "ready" number in `status` is about generation 3.
+- Once the controller has acted on the new spec, it writes `status.observedGeneration: 4`.
+
+So the first question about any status is: **does `observedGeneration` equal `generation`?** If not, the status is about an older goal. `kubectl rollout status` checks this for you.
+
+### Conditions
+
+Counts like `readyReplicas` answer narrow questions. **Conditions** answer broader ones in a standard shape that tools can read without knowing the kind. A condition is an entry in the `status.conditions` list with these fields:
+
+| Field | Meaning | Example |
+|---|---|---|
+| `type` | The question being answered | `Available`, `Progressing`, `Ready` |
+| `status` | The answer | `"True"`, `"False"` or `"Unknown"` |
+| `reason` | A short machine-readable cause, in CamelCase | `MinimumReplicasAvailable` |
+| `message` | A sentence for humans | `Deployment has minimum availability.` |
+| `lastTransitionTime` | When `status` last changed between True, False and Unknown | A timestamp |
+
+`Unknown` is a real answer, not an error: it means the controller cannot tell, for example because a node has stopped reporting. Treat it differently from `False`.
+
+<Takeaway>
+Every object carries its goal in `spec` and its last observation in `status`, with separate writers for each. Compare `metadata.generation` with `status.observedGeneration` before trusting any status, and read conditions for the overall answer.
+</Takeaway>
+
+## Reconciliation in a Real Cluster
+
+Now watch the real thing. Any cluster works: a local one from `kind` or `minikube`, or a cloud cluster. Save this as `web.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+```
+
+A Deployment does not manage Pods directly. It creates a **ReplicaSet**, and the ReplicaSet controller keeps the right number of Pods running. That is two control loops stacked: the Deployment controller reconciles ReplicaSets, and the ReplicaSet controller reconciles Pods. Chapter 12 explains why there are two layers.
+
+### Apply, then look
+
+```bash
+kubectl apply -f web.yaml
+# deployment.apps/web created
+
+kubectl get deploy,rs,pods -l app=web
+# NAME                  READY   UP-TO-DATE   AVAILABLE   AGE
+# deployment.apps/web   3/3     3            3           25s
+#
+# NAME                             DESIRED   CURRENT   READY   AGE
+# replicaset.apps/web-7c5ddbdf54   3         3         3       25s
+#
+# NAME                       READY   STATUS    RESTARTS   AGE
+# pod/web-7c5ddbdf54-4xk2p   1/1     Running   0          25s
+# pod/web-7c5ddbdf54-9tq7m   1/1     Running   0          25s
+# pod/web-7c5ddbdf54-kz8wd   1/1     Running   0          25s
+```
+
+The `deploy,rs,pods` form lists several kinds at once, and `-l app=web` keeps only objects with that label. The hash in the ReplicaSet and Pod names comes from the Pod template, so yours will differ.
+
+### Delete a Pod by hand
+
+In a second terminal, start a watch. `-w` prints the current list, then a new line every time a matching Pod changes:
+
+```bash
+kubectl get pods -l app=web -w
+```
+
+In the first terminal, delete one Pod:
+
+```bash
+kubectl delete pod web-7c5ddbdf54-4xk2p
+```
+
+The watch shows the old Pod terminating and a new one, with a new random suffix, appearing almost at once. Trimmed, it looks like this (the exact intermediate lines vary between versions):
+
+```text
+NAME                   READY   STATUS              RESTARTS   AGE
+web-7c5ddbdf54-4xk2p   1/1     Running             0          2m
+web-7c5ddbdf54-9tq7m   1/1     Running             0          2m
+web-7c5ddbdf54-kz8wd   1/1     Running             0          2m
+web-7c5ddbdf54-4xk2p   1/1     Terminating         0          2m
+web-7c5ddbdf54-r2hvn   0/1     Pending             0          0s
+web-7c5ddbdf54-r2hvn   0/1     ContainerCreating   0          0s
+web-7c5ddbdf54-r2hvn   1/1     Running             0          2s
+```
+
+Here is what happened between those lines.
+
+<Diagram caption="Self-healing after a manual delete: every arrow goes through the API server">
+	<DeletePodTrace />
+</Diagram>
+
+<Steps>
+
+1. **`kubectl` asks the API server to delete the Pod.** Pods are deleted gracefully: the API server sets `metadata.deletionTimestamp` on the Pod and stores the change. The Pod still exists, marked as terminating.
+2. **The kubelet on that Pod's node sees the change** through its watch, sends the container `SIGTERM`, and waits up to the Pod's grace period (30 seconds unless `terminationGracePeriodSeconds` says otherwise) before killing it. Once the containers have stopped, the Pod object is removed.
+3. **The ReplicaSet controller sees the change** through its own watch. It finds the Pod's owner, the ReplicaSet, and queues it for reconciling.
+4. **The ReplicaSet controller reconciles.** It counts the Pods that match its selector and are not being deleted: two. Its `spec.replicas` says three. It creates one new Pod from its template. It does not wait for the old Pod to finish terminating, because a terminating Pod no longer counts towards the goal.
+5. **The scheduler sees a Pod with no node**, chooses one (Chapter 10), and binds the Pod to it.
+6. **The kubelet on that node sees a Pod assigned to it**, starts the container through the runtime, and writes the Pod's `status` as it goes: Pending, then Running and ready.
+7. **The controllers update their own status.** The ReplicaSet reports three ready replicas, and the Deployment controller carries the picture up into the Deployment's `status`.
+
+</Steps>
+
+No component called another. Each one watched the API server, compared what it saw with what it wanted, and wrote its result back. The ReplicaSet controller was never told that a human deleted a Pod. It saw two where there should be three, which is exactly what it would see after a crash or a lost node.
+
+### Scale by editing the goal
+
+To change the number of copies, change the desired state. Three ways reach the same field:
+
+<CodeTabs labels={['kubectl edit', 'kubectl scale', 'Edit the file']}>
+
+```bash
+# Opens the live object in $KUBE_EDITOR or $EDITOR.
+kubectl edit deployment web
+# change   replicas: 3   to   replicas: 5, save and quit
+# deployment.apps/web edited
+```
+
+```bash
+# Sets spec.replicas through the scale subresource.
+kubectl scale deployment web --replicas=5
+# deployment.apps/web scaled
+```
+
+```bash
+# Change replicas: 3 to replicas: 5 in web.yaml, then:
+kubectl apply -f web.yaml
+# deployment.apps/web configured
+```
+
+</CodeTabs>
+
+The third way is the one to prefer, because the file stays the true record of what you want. The first two change the live object and leave `web.yaml` saying 3, which matters the next time someone applies the file (sec 8 and sec 9).
+
+### Read spec and status side by side
+
+```bash
+kubectl get deploy web -o yaml
+```
+
+```yaml
+# Trimmed. kubectl prints keys in alphabetical order.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  generation: 2              # increased when replicas changed from 3 to 5
+  labels:
+    app: web
+  name: web
+  namespace: default
+spec:
+  replicas: 5                # what you asked for
+  # selector, strategy, template ...
+status:
+  availableReplicas: 5
+  conditions:
+  - message: Deployment has minimum availability.
+    reason: MinimumReplicasAvailable
+    status: "True"
+    type: Available
+  - message: ReplicaSet "web-7c5ddbdf54" has successfully progressed.
+    reason: NewReplicaSetAvailable
+    status: "True"
+    type: Progressing
+  observedGeneration: 2      # the controller has acted on generation 2
+  readyReplicas: 5
+  replicas: 5
+  updatedReplicas: 5
+```
+
+For scripts, ask for just the two counters, or let `kubectl` wait for you:
+
+```bash
+kubectl get deploy web -o jsonpath='{.metadata.generation} {.status.observedGeneration}{"\n"}'
+# 2 2
+
+kubectl rollout status deployment/web
+# deployment "web" successfully rolled out
+
+kubectl wait --for=condition=Available deployment/web --timeout=60s
+# deployment.apps/web condition met
+```
+
+<Takeaway>
+In a cluster, deleting a Pod is just another disturbance: the ReplicaSet controller sees fewer Pods than its spec asks for and creates one. To change anything, change the spec; then compare `generation` with `observedGeneration` and read the conditions to know when the change has landed.
+</Takeaway>
+
+## Self-Healing and Its Limits
+
+A system is **self-healing** when it returns to its desired state after a disturbance without anyone stepping in. Reconciliation gives you this without extra code. A controller has no special path for "recover from failure". Failure is just one more way for actual to differ from desired, and closing that difference is the only thing the controller ever does.
+
+That property is strong, but it is easy to overestimate. These are its limits.
+
+### Eventually, not immediately
+
+Kubernetes is **eventually consistent**: if the desired state stops changing, the actual state will eventually match it, but at any given moment the two may differ. Right after you scale from 3 to 5, the spec says 5 and the world has 3. That is not a bug. It is the normal state of a system in motion.
+
+The time to close the gap, the **convergence time**, is the sum of every loop in the chain: the watch delivering the change, the controller's queue, the scheduler, pulling the image, starting the container, and readiness probes passing. Some of those steps take milliseconds; pulling a large image to a new node can take minutes. When you need to know that a change has finished, wait on status (sec 6), not on the clock.
+
+### It only heals what it measures
+
+A controller can only correct errors it can see. The ReplicaSet controller counts Pods. A Pod that is Running but returning errors to every request is, as far as the count is concerned, perfectly healthy. Liveness and readiness probes (Chapter 24) exist to turn "the app is broken" into something the loops can measure.
+
+A controller also only reconciles the fields it compares. The ReplicaSet controller checks how many Pods exist. It does not compare each existing Pod with its template. If you change a running Pod's container image by hand, the ReplicaSet leaves it alone; the change is silent drift that disappears only when that Pod is next replaced.
+
+### It cannot create what does not exist
+
+Reconciliation closes gaps by acting, and some actions are impossible. If no node has room for a new Pod, the ReplicaSet controller will still create the Pod, and it will sit in `Pending` until room appears. A program that crashes on start is restarted again and again, and it will never stay up until the bug is fixed. The loop keeps trying, which is correct, but trying is not the same as succeeding. Check conditions and events to see which loop is stuck.
+
+### Fighting controllers
+
+The most dangerous limit is two writers with different goals for the same field. Each one sees the other's change as a disturbance and corrects it. Neither ever wins.
+
+<Diagram caption="Two writers, one field: the replica count never settles">
+	<FightingWriters />
+</Diagram>
+
+Common versions of this fight:
+
+| Writer A | Writer B | The fight | The fix |
+|---|---|---|---|
+| A HorizontalPodAutoscaler setting `spec.replicas` | A pipeline running `kubectl apply` with `replicas: 3` in the file | Every apply resets the count; the HPA raises it again | Remove `replicas` from the manifest once an HPA owns it (Chapter 25) |
+| A human running `kubectl scale` | The same HPA | The HPA overrides the human on its next pass | Change the HPA's `minReplicas` or `maxReplicas` instead |
+| A human using `kubectl edit` on a live object | A GitOps controller syncing from Git | Git wins on the next sync, or the edit lingers as drift | Make the change in Git (Chapter 31) |
+| A human scaling a ReplicaSet directly | The Deployment controller | The Deployment sets the ReplicaSet's count straight back | Scale the Deployment, which owns it |
+
+You can try the last row yourself with the `web` Deployment:
+
+```bash
+kubectl scale replicaset web-7c5ddbdf54 --replicas=1
+# replicaset.apps/web-7c5ddbdf54 scaled
+
+kubectl get rs -l app=web
+# NAME             DESIRED   CURRENT   READY   AGE
+# web-7c5ddbdf54   5         5         5       6m
+```
+
+By the time you look, the Deployment controller has usually set `DESIRED` back to its own `spec.replicas`, and the ReplicaSet controller has replaced any Pods it had started removing. Your command worked, for a moment, and was then undone.
+
+<Callout title="Never fix a cluster by hand against a controller" kind="warn">
+If a controller owns a thing, a manual change to that thing is a disturbance, and the controller's job is to undo disturbances. At best your fix is reverted. At worst it half-sticks and leaves drift that nobody can explain later. Find the owner (Chapter 09 shows how to follow <code>ownerReferences</code>), and change the desired state <strong>at its source</strong>: the Deployment rather than the ReplicaSet, the HPA rather than the replica count, the Git repository rather than the live object. If you truly need a controller to stop for a moment, stop it deliberately, for example with <code>kubectl rollout pause</code> for a Deployment's rollouts or your GitOps tool's own suspend setting, and write down that you did.
+</Callout>
+
+<Takeaway>
+Reconciliation makes the system self-healing for any failure the controller can measure and any action it can take. It is eventually consistent, it cannot invent capacity or fix bugs, and two writers with different goals for one field will fight forever. Change the goal at its source, never the thing a controller owns.
+</Takeaway>
+
+## Declarative Apply in Practice
+
+`kubectl` offers several ways to send objects to the API server, and they sit at different points between imperative and declarative. Picking the wrong one is a common cause of the drift in sec 8.
+
+### create, replace and apply
+
+| Command | If the object does not exist | If it already exists | Remembers what you sent |
+|---|---|---|---|
+| `kubectl create -f web.yaml` | Creates it | Fails with `AlreadyExists` | No |
+| `kubectl replace -f web.yaml` | Fails with `NotFound` | Replaces the whole object with the file; anything not in the file is reset or removed | No |
+| `kubectl apply -f web.yaml` | Creates it | Changes only what differs between the file and the live object | Yes |
+
+`create` and `replace` are **imperative commands that happen to take a file**: the file describes the object, but the command says what to do with it, and running `create` twice fails. `apply` is the declarative one. You hand it the desired state, and it works out whether to create, change or leave the object alone. Run it ten times and the result is the same as running it once, which is exactly the idempotence sec 5 asked for. That is why pipelines and GitOps tools use `apply`.
+
+The imperative shortcuts, `kubectl scale`, `kubectl set image`, `kubectl edit` and `kubectl patch`, are useful for experiments and emergencies. In a system whose desired state lives in files, every use of them creates a difference between the file and the cluster that the next `apply` may undo.
+
+### Client-side apply
+
+`apply` has to answer a subtle question: if a field is in the live object but not in your file, should it be removed? Maybe you deleted it from the file on purpose. Maybe a controller or a default set it, and you never mentioned it.
+
+The original answer, now called **client-side apply**, is to remember what you sent last time. `kubectl` stores a copy of the applied file in an annotation on the object, `kubectl.kubernetes.io/last-applied-configuration`. On the next apply it compares three things: the file you sent last time, the file you are sending now, and the live object. A field that was in the last file but is not in the new one was removed by you, so it is deleted. A field that was never in any of your files belongs to someone else, so it is left alone. This is a **three-way merge**, and `kubectl` computes it on your machine.
+
+Mixing styles weakens it. An object made with `kubectl create` has no annotation, so the first `apply` cannot tell your fields from anyone else's (`kubectl` warns about this and adds the annotation). A field changed with `kubectl edit` is not in the annotation either, so whether the next apply overwrites it depends on whether your file mentions it.
+
+### Server-side apply
+
+**Server-side apply**, enabled with `kubectl apply --server-side`, moves the merge into the API server and tracks ownership per field. Every writer has a **field manager** name, and the object's `metadata.managedFields` records which manager set which field. If you apply a different value for a field that another manager owns, the API server rejects the request with a **conflict** that names the other manager, instead of silently taking the field. You can then drop the field from your file, or take ownership deliberately with `--force-conflicts`.
+
+That turns some of the hidden fights of sec 8 into explicit errors, which is a large step forward. Many controllers written today use server-side apply for their own writes. Chapter 07 covers field managers and managed fields in detail.
+
+```bash
+# Preview what apply would change, without changing anything:
+kubectl diff -f web.yaml
+
+# Apply on the server, as a named field manager:
+kubectl apply --server-side --field-manager=ci-pipeline -f web.yaml
+
+# See who owns which fields (verbose, but revealing):
+kubectl get deploy web --show-managed-fields -o yaml
+```
+
+<Callout title="Pick one style per object" kind="ok">
+For anything that lives in a repository, use <code>kubectl apply</code> (or a GitOps tool that applies for you), and treat <code>edit</code>, <code>scale</code> and <code>patch</code> as emergency tools whose changes you copy back into the file straight away. Run <code>kubectl diff</code> before applying to production; it shows every field where the cluster has drifted from your file.
+</Callout>
+
+<Takeaway>
+`create` and `replace` are commands; `apply` is a declaration. Client-side apply remembers your last file in an annotation and merges on your machine; server-side apply merges in the API server and records an owner for every field, so conflicting writers get an error instead of a silent fight.
+</Takeaway>
+
+## One Idea, Many Loops
+
+You have now seen the whole idea at three sizes: a dozen lines of logic in `reconcile.py`, one ReplicaSet controller, and a chain of loops that turns a deleted Pod back into a running one. Every remaining chapter of Part II takes one piece of that chain and opens it up, and Chapter 11 adds the loop on each node.
+
+| Piece | Its role in the loop | Chapter |
+|---|---|---|
+| **API server** | Stores the goal, validates every write, serves watches so loops need not poll | 07 |
+| **etcd** | Keeps the record durable and consistent, so there is one goal and not two | 08 |
+| **Controllers** | The loops themselves: informers, work queues, owner references, leader election | 09 |
+| **Scheduler** | A loop whose one job is to choose a node for each Pod that has none | 10 |
+| **kubelet** | The loop on each node that turns assigned Pods into running containers | 11 |
+
+Later parts keep adding loops. Services and EndpointSlices (Chapter 17), the AWS Load Balancer Controller (Chapter 35) and Karpenter (Chapter 37) are all controllers that read a spec and change the world to match. Custom resources and operators (Chapter 29) let you add your own. Once you can read one controller, you can read them all, because they all answer the same three questions: what is wanted, what is true, and what is the smallest action that brings them closer.
+
+<Takeaway>
+Kubernetes is a store of desired state surrounded by independent control loops. Each loop observes the world, compares it with a spec, takes idempotent actions to close the gap, and records what it saw in status. It reacts to the current level of the world, not to events, so it survives missed messages, restarts and its own crashes. Everything else in this course is a particular loop with a particular spec.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Whether a controller has seen your latest change | `kubectl get <kind> <name> -o jsonpath='{.metadata.generation} {.status.observedGeneration}'` |
+| The overall state of an object, in words | `kubectl describe <kind> <name>` (read Conditions and Events) |
+| Whether a rollout has finished | `kubectl rollout status deployment/<name>` |
+| Wait in a script until an object is ready | `kubectl wait --for=condition=Available deployment/<name> --timeout=120s` |
+| Watch reconciliation happen live | `kubectl get pods -l app=<label> -w` |
+| What the loops have been doing recently | `kubectl get events --sort-by=.lastTimestamp` |
+| Which kind of object owns a Pod | `kubectl get pod <name> -o jsonpath='{.metadata.ownerReferences[*].kind}'` |
+| How the cluster differs from your file | `kubectl diff -f <file>` |
+| Who last set each field | `kubectl get <kind> <name> --show-managed-fields -o yaml` |
+| Why a new Pod is not starting | `kubectl describe pod <name>` (look for scheduling and image pull events) |
+
+### Check yourself
+
+1. Why must the record of desired state be stored away from the machines that run the work? What would go wrong if each node kept its own list of what it should run?
+2. In `reconcile.py`, `observe()` asks `ps` on every pass instead of keeping a list of the processes it started. Describe two situations in which a remembered list would lead the loop to do the wrong thing.
+3. A controller receives the same "Pod deleted" event twice. What happens if it is edge-triggered? What happens if it is level-triggered?
+4. You change a Deployment's image, and `kubectl get deploy` immediately shows `3/3` ready. Why is that not proof that your change has rolled out, and which two fields would you compare?
+5. A Deployment managed by an HPA drops back to 3 replicas every time CI runs, then climbs again. Explain the cause and the fix.
+6. During an incident, a teammate runs `kubectl edit` on a ReplicaSet to change its replica count. What happens next, and what should they have changed instead?

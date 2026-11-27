@@ -1,0 +1,62 @@
+<svg viewBox="0 0 720 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two copies exit over time. While the loop is restarting it misses the first exit. The edge-triggered loop never replaces that copy and ends with two of three. The level-triggered loop reads the full state after it restarts and ends with three of three">
+	<defs>
+		<linearGradient id="ch06-lve" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<!-- Loop downtime band -->
+	<rect x="190" y="30" width="140" height="196" rx="6" fill="var(--dg-warn)" fill-opacity="0.08" stroke="var(--dg-warn)" stroke-opacity="0.5" stroke-dasharray="4 3" />
+	<text x="260" y="246" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-warn)">loop restarting</text>
+
+	<!-- Row labels -->
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="20" y="64">world</text>
+		<text x="20" y="134">edge-triggered</text>
+		<text x="20" y="204">level-triggered</text>
+	</g>
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)">
+		<text x="20" y="150">reacts to events</text>
+		<text x="20" y="220">reads full state</text>
+	</g>
+
+	<!-- Lanes -->
+	<g stroke="var(--dg-line)" stroke-width="1.2">
+		<line x1="140" y1="60" x2="700" y2="60" />
+		<line x1="140" y1="130" x2="700" y2="130" />
+		<line x1="140" y1="200" x2="700" y2="200" />
+	</g>
+
+	<!-- World events -->
+	<g fill="var(--dg-warn)">
+		<circle cx="230" cy="60" r="5" />
+		<circle cx="470" cy="60" r="5" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)" text-anchor="middle">
+		<text x="230" y="46">copy 2 exits</text>
+		<text x="470" y="46">copy 3 exits</text>
+	</g>
+
+	<!-- Edge row -->
+	<text x="230" y="124" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-warn)">missed</text>
+	<rect x="440" y="118" width="62" height="24" rx="8" fill="var(--dg-surface)" stroke="var(--dg-accent)" />
+	<text x="471" y="134" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">start 1</text>
+	<text x="700" y="122" text-anchor="end" font-size="12" font-weight="700" fill="var(--dg-warn)">ends with 2 of 3</text>
+
+	<!-- Level row -->
+	<g fill="var(--dg-ink-2)">
+		<circle cx="160" cy="200" r="2.5" />
+		<circle cx="180" cy="200" r="2.5" />
+		<circle cx="545" cy="200" r="2.5" />
+		<circle cx="575" cy="200" r="2.5" />
+		<circle cx="605" cy="200" r="2.5" />
+		<circle cx="635" cy="200" r="2.5" />
+	</g>
+	<rect x="338" y="188" width="122" height="24" rx="8" fill="var(--dg-surface)" stroke="var(--dg-accent)" />
+	<text x="399" y="204" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">2 of 3: start 1</text>
+	<rect x="466" y="188" width="62" height="24" rx="8" fill="var(--dg-surface)" stroke="var(--dg-accent)" />
+	<text x="497" y="204" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">start 1</text>
+	<text x="700" y="184" text-anchor="end" font-size="12" font-weight="700" fill="var(--dg-ok)">ends with 3 of 3</text>
+	<text x="700" y="222" text-anchor="end" class="mono" font-size="10" fill="var(--dg-ink-2)">dots: passes that found nothing to do</text>
+
+	<rect x="20" y="266" width="680" height="38" rx="9" fill="url(#ch06-lve)" />
+	<text x="360" y="290" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">A missed event is lost for good. A missed state is read again on the next pass.</text>
+</svg>

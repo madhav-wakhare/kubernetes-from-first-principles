@@ -1,0 +1,68 @@
+<svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="On the left, a stream of commands changes a machine and is then forgotten. On the right, a stored record of the goal is read by a loop that acts on the workers and observes them">
+	<defs>
+		<linearGradient id="ch06-cvr" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch06-cvr-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+		<marker id="ch06-cvr-arrow-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+	</defs>
+
+	<g class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">
+		<text x="20" y="20">IMPERATIVE: COMMANDS</text>
+		<text x="380" y="20">DECLARATIVE: A STORED GOAL</text>
+	</g>
+	<line x1="362" y1="32" x2="362" y2="236" stroke="var(--dg-line)" stroke-dasharray="4 4" />
+
+	<!-- Left: commands -->
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<rect x="20" y="36" width="190" height="30" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="34" y="55">$ start web v1</text>
+		<rect x="20" y="74" width="190" height="30" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="34" y="93">$ start web v1</text>
+		<rect x="20" y="112" width="190" height="30" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="34" y="131">$ stop pid 4411</text>
+		<rect x="20" y="150" width="190" height="30" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" /><text x="34" y="169">$ start web v2</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="212" y1="51" x2="236" y2="90" marker-end="url(#ch06-cvr-arrow)" />
+		<line x1="212" y1="89" x2="236" y2="102" marker-end="url(#ch06-cvr-arrow)" />
+		<line x1="212" y1="127" x2="236" y2="118" marker-end="url(#ch06-cvr-arrow)" />
+		<line x1="212" y1="165" x2="236" y2="130" marker-end="url(#ch06-cvr-arrow)" />
+	</g>
+	<rect x="240" y="70" width="110" height="76" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="295" y="96" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">machine</text>
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)" text-anchor="middle">
+		<text x="295" y="116">state = sum of</text>
+		<text x="295" y="131">past commands</text>
+	</g>
+	<g font-size="11" fill="var(--dg-ink-2)">
+		<text x="20" y="212">The goal lives only in your head</text>
+		<text x="20" y="228">and in your shell history.</text>
+	</g>
+
+	<!-- Right: record, loop, workers -->
+	<rect x="380" y="36" width="150" height="110" rx="10" fill="url(#ch06-cvr)" />
+	<text x="396" y="58" class="mono" font-size="11" font-weight="700" fill="var(--dg-on-accent)" letter-spacing="1.2">RECORD</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-on-accent)">
+		<text x="396" y="82">replicas: 3</text>
+		<text x="396" y="100">version: 2</text>
+	</g>
+	<text x="396" y="130" font-size="10.5" fill="var(--dg-on-accent)">durable, versioned</text>
+
+	<rect x="562" y="36" width="138" height="44" rx="9" fill="var(--dg-surface)" stroke="var(--dg-accent)" />
+	<text x="631" y="63" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">reconcile loop</text>
+	<rect x="562" y="114" width="138" height="56" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="631" y="137" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">3 workers</text>
+	<text x="631" y="156" text-anchor="middle" class="mono" font-size="10" fill="var(--dg-ink-2)">version 2</text>
+
+	<line x1="532" y1="58" x2="558" y2="58" stroke="var(--dg-accent)" stroke-width="1.5" marker-end="url(#ch06-cvr-arrow-acc)" />
+	<line x1="612" y1="82" x2="612" y2="110" stroke="var(--dg-accent)" stroke-width="1.5" marker-end="url(#ch06-cvr-arrow-acc)" />
+	<line x1="650" y1="112" x2="650" y2="84" stroke="var(--dg-ink-2)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#ch06-cvr-arrow)" />
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)">
+		<text x="545" y="50" text-anchor="middle">read</text>
+		<text x="604" y="100" text-anchor="end">act</text>
+		<text x="656" y="100">observe</text>
+	</g>
+	<g font-size="11" fill="var(--dg-ink-2)">
+		<text x="380" y="212">Workers and the loop can die and restart;</text>
+		<text x="380" y="228">the record still says what you want.</text>
+	</g>
+
+	<rect x="20" y="252" width="680" height="36" rx="9" fill="url(#ch06-cvr)" />
+	<text x="360" y="275" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">Commands are gone once they run. A stored goal outlives every worker.</text>
+</svg>
