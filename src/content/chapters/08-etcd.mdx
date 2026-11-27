@@ -1,28 +1,842 @@
 ---
 title: "etcd"
-summary: "The cluster's memory: a consistent key-value store built on Raft."
+summary: "A first-principles walkthrough of etcd, the store that holds every Kubernetes object: why desired state needs a strongly consistent store, how revisions and compare-and-swap give the API server its resourceVersion and 409 Conflict, and how Raft keeps several machines agreeing on one history. Written so that you can run, read, back up and debug the etcd behind a real cluster, and know what breaks when it is slow."
 chapter: 8
 duration: "2-3 hours"
 part: control-loop
-status: outline
 ---
 
-## Why Kubernetes needs strong consistency
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import SplitBrain from '../../components/diagrams/ch08/SplitBrain.astro';
+import MvccRevisions from '../../components/diagrams/ch08/MvccRevisions.astro';
+import RaftCommit from '../../components/diagrams/ch08/RaftCommit.astro';
+import LeaderElection from '../../components/diagrams/ch08/LeaderElection.astro';
+import Partition from '../../components/diagrams/ch08/Partition.astro';
+import DbGrowth from '../../components/diagrams/ch08/DbGrowth.astro';
 
-_To be written._
+## The Cluster's Memory
 
-## Raft in one page: leaders, terms, quorum
+Chapter 07 followed a write through the API server until the last step, "persist", and stopped there. This chapter is about what happens at that step, and about the program that receives it.
 
-_To be written._
+**etcd** is a distributed **key-value store**: a program that maps keys (strings such as `/registry/pods/default/web-1`) to values (bytes), and keeps identical copies of that map on several machines. Kubernetes stores **every object** in it: every Pod, Deployment, Secret, Node, Lease and custom resource. The API server is etcd's only client. No controller, kubelet or `kubectl` ever talks to it directly.
 
-## How objects are stored under /registry
+### What lives in etcd, and what does not
 
-_To be written._
+| In etcd | Not in etcd |
+|---|---|
+| Every API object: spec, status and metadata | Container logs (on each node, Chapter 27) |
+| Secrets and ConfigMaps (base64, and encrypted only if you configure it, sec 7) | Metrics (scraped from components, Chapter 27) |
+| Node heartbeats and leader-election records, as Lease objects | Image layers (in registries and node caches, Chapter 03) |
+| Events, with an expiry time | The running containers themselves; etcd holds only which Pods *should* exist and what their kubelets last *reported* |
 
-## Compaction, defragmentation and backups
+That last row matters. If etcd vanished, running containers would keep running, but the cluster would forget what it was supposed to look like, and nothing could change again. etcd is not where the work happens; it is where the cluster's memory is kept.
 
-_To be written._
+#### Why one store is a deliberate design, not a detail
 
-## What breaks when etcd is slow
+Chapter 06 argued that the record of desired state must outlive the workers, and Chapter 07 that one front door should guard it. Both assume there is **one** record. If control plane machines kept copies that could disagree, every loop would reconcile against a different goal. etcd makes several machines behave as if there were exactly one copy, even while some of them fail. The rest of this chapter is how, and at what cost.
 
-_To be written._
+<Takeaway>
+etcd is a replicated key-value store that holds every Kubernetes object and is reached only through the API server. It stores intent and reported status, not running containers, logs or metrics. Its job is to make several machines act as one trustworthy record.
+</Takeaway>
+
+## Why the Store Must Be Consistent
+
+An **eventually consistent** store accepts a write on whichever replica receives it, answers at once, and copies the change to the other replicas in the background. If writes stop for a while, the replicas end up equal. Until then, readers can see different values, and two writers can both "succeed" with conflicting changes. That is a fine trade for a like counter. For desired state it is a disaster.
+
+### Three ways it goes wrong
+
+**Two writers both win.** Suppose that during a leader handover two copies of the scheduler briefly run at once (Chapter 09 shows why leader election cannot fully rule this out). Each binds Pod `web-1` to a different node. scheduler-a's write lands on replica 1 and scheduler-b's on replica 2, and both are accepted. Later the replicas converge on one value, but by then both kubelets may have started the Pod. A database primary that must run once now runs twice.
+
+<Diagram caption="The same two writes against an eventually consistent store and a strongly consistent one">
+	<SplitBrain />
+</Diagram>
+
+**Lost updates.** Chapter 07, sec 6 showed the lost update and its fix: every update names the `resourceVersion` it read, and a stale one gets `409 Conflict`. That only works if "is this still version 100?" has one true answer. If replica 1 says yes while replica 2 has moved to 101, the check passes on both and one change disappears.
+
+**Stale reads make controllers act twice.** The ReplicaSet controller creates a third Pod, then its next read goes to a replica that has not seen that write and shows two. It creates another. Any controller that counts things breaks if reads can go backwards in time.
+
+### Linearizability, in plain terms
+
+The property Kubernetes needs is called **linearizability** (also "strong consistency"). Stated simply:
+
+- The store behaves as if there were **one copy** of the data, even though there are several.
+- Every operation appears to happen at **one instant** somewhere between the moment it was sent and the moment it returned.
+- Once a write has been acknowledged, **every later read sees it** (or something newer), no matter which machine answers.
+
+So there is a single order of all writes, "is this still version 100?" has one answer, and no read shows a past that an earlier read had moved beyond.
+
+#### The price
+
+A write must reach most machines before it is acknowledged, which costs round trips and disk syncs. And when machines cannot talk to each other, some must refuse to answer rather than answer wrongly. This is the CAP theorem's trade: during a network **partition**, a store gives up either **consistency** or **availability**. etcd gives up availability on the side too small to decide (sec 5). For a control plane that is right: a cluster that pauses changes for a minute beats one that runs a database twice.
+
+### What etcd offers
+
+| Feature | What it is | What Kubernetes uses it for |
+|---|---|---|
+| **Keys and values** | A flat, sorted map of byte strings, readable one key or a whole range at a time | One key per object; one range per resource type (sec 7) |
+| **MVCC revisions** | Every write gets the next number from one global counter, and old versions are kept for a while | `resourceVersion` (sec 3) |
+| **Transactions** | "If these comparisons hold, do these operations, else do those", atomically | Create-if-absent and update-if-unchanged: the `409 Conflict` |
+| **Watches** | A stream of every change to a key or range, starting from any revision still kept | The API server's watch cache (Chapter 07, sec 7) |
+| **Leases** | A timer with an ID; keys attached to it are deleted when it expires unless it is renewed | Expiring Events (sec 7) |
+
+<Takeaway>
+An eventually consistent store would let two schedulers both win, let updates vanish and let controllers act twice on stale reads. Kubernetes needs linearizability: one copy, one order of writes, and no read that goes back in time. etcd provides it, plus revisions, transactions, watches and leases, and in return it stops accepting writes when too few of its members can talk.
+</Takeaway>
+
+## The Data Model: Keys, Revisions and History
+
+etcd's **keyspace** is flat. There are no tables and no directories, only keys sorted byte by byte. A slash in `/registry/pods/default/web-1` means nothing to etcd; it only makes all Pod keys sort next to each other, so a **range read** with the prefix `/registry/pods/` returns every Pod in the cluster in one request.
+
+### One counter for everything
+
+etcd keeps a single, store-wide counter called the **revision**. It starts at 1 for an empty store, and every change (a put, a delete, or a whole transaction) increases it by one. Each key then carries three numbers:
+
+| Field | Meaning |
+|---|---|
+| `create_revision` | The revision at which the key was created (or re-created after a delete) |
+| `mod_revision` | The revision at which the key was last changed |
+| `version` | How many times the key has been written since it was created; a delete resets it |
+
+With one counter for the whole store, revisions also order everything: revision 4 came before revision 5, even if they touched unrelated keys.
+
+### MVCC: keeping the past
+
+etcd uses **multi-version concurrency control (MVCC)**. A write does not overwrite the old value; it adds a new version tagged with the new revision. So you can ask etcd "what was this key at revision 2?" and get an answer, and you can open a watch that starts at revision 2 and replays every change since.
+
+<Diagram caption="Revisions for three keys over time, and what a compaction at revision 5 removes">
+	<MvccRevisions />
+</Diagram>
+
+Keeping every version forever would fill the disk, so history is trimmed by **compaction**: "forget every version already replaced before revision N". After compacting at 5, you can read any key as it was at 5 or later, but revision 2 fails with `required revision has been compacted`. This is what produces the `410 Gone` from Chapter 07, sec 7: the client asked to resume from history that no longer exists. Sec 8 covers compaction as an operator's job.
+
+### How resourceVersion maps to revisions
+
+Chapter 07 told you to treat `resourceVersion` as opaque. Here is what it is today:
+
+- An object's `metadata.resourceVersion` is the **`mod_revision`** of its key in etcd.
+- A list's `resourceVersion` is the store's **current revision** at the moment the list was read.
+- Watching from a `resourceVersion` means watching etcd from that revision.
+
+That is why a Pod's `resourceVersion` jumps by large, uneven amounts between its own updates: it shares one counter with every other write in the cluster. And it is "opaque" because Kubernetes reserves the right to produce it some other way; only equality is promised to you.
+
+### Compare-and-swap: where 409 Conflict comes from
+
+A **transaction** in etcd has three parts: a list of comparisons, the operations to run if every comparison is true, and the operations to run if any is false. It runs as one atomic step at one revision. With it, etcd can perform **compare-and-swap**: "change this key only if it is still the way I last saw it".
+
+When the API server updates `deployments/default/web` for a client that read `resourceVersion` 48213, it sends etcd a transaction shaped like this:
+
+```text
+IF   mod_revision("/registry/deployments/default/web") == 48213
+THEN put("/registry/deployments/default/web", <new object>)
+ELSE get("/registry/deployments/default/web")
+```
+
+If someone else wrote the object first, its `mod_revision` is now larger, the comparison fails, and etcd returns the current object instead. The API server turns that into `409 Conflict`. Creates use a different test, "this key does not exist yet" (its `mod_revision` is 0), so creating an object that already exists fails instead of overwriting it. Without transactions, Chapter 07's optimistic concurrency could not exist.
+
+### Watches and leases
+
+A **watch** streams every change to a key or prefix from a given revision. The API server opens one per resource prefix, such as `/registry/pods/`, and its watch cache shares that stream with thousands of Kubernetes watchers (Chapter 07, sec 7). A **lease** is a timer with a time-to-live (TTL); keys attached to it are deleted when it expires unless a client keeps renewing it. Sec 7 shows where Kubernetes uses them.
+
+<Takeaway>
+etcd is a flat, sorted keyspace with one global revision counter. Each key remembers its create and mod revisions and its version, and old versions are kept until compaction. An object's `resourceVersion` is its key's `mod_revision`, and a `409 Conflict` is a failed compare-and-swap transaction.
+</Takeaway>
+
+## Raft: Agreeing on One Log
+
+So far we have treated etcd as one machine. It is usually three or five, each with a full copy, and the algorithm that makes the copies agree is **Raft**. You will never implement it, but nearly every etcd failure you debug is explained by its shape.
+
+### The replicated log
+
+Instead of agreeing on the *data*, the members agree on a **log**: an ordered list of commands such as "put `a=1`" or "delete `b`". Every member starts empty and applies the same commands in the same order, so all end up with the same data. This is a **replicated state machine**. The hard part is keeping every log identical while members crash and messages are lost.
+
+### Leaders, followers and terms
+
+Raft solves this by electing one **leader**. The leader alone decides the order of the log; the others are **followers** that copy it. Client writes sent to a follower are forwarded to the leader. A member that is trying to become leader is a **candidate**.
+
+Time is divided into numbered **terms**. Each term begins with an election and has at most one leader. Every message carries the sender's term; a member that sees a higher term adopts it, and a leader that sees one steps down. That is how a leader that was cut off and comes back learns it is out of date.
+
+### Elections
+
+The leader sends **heartbeats** to every follower at a regular interval (every 100 ms by default in etcd, set with `--heartbeat-interval`). A follower that hears nothing for its **election timeout** (1000 ms by default, set with `--election-timeout`) assumes the leader is gone.
+
+<Diagram caption="A leader fails, and the member whose timer fires first wins the next term">
+	<LeaderElection />
+</Diagram>
+
+<Steps>
+
+1. **A timer fires.** etcd-2 has heard no heartbeat for longer than its election timeout. It increases its term from 3 to 4, becomes a candidate and votes for itself.
+2. **It asks for votes.** It sends a vote request to every other member, carrying its new term and the index and term of the last entry in its log.
+3. **Members vote.** Each member gives at most one vote per term, first come, first served, and only to a candidate whose log is at least as up to date as its own. That rule means a member that missed committed writes can never become leader.
+4. **A majority wins.** With its own vote and etcd-3's, etcd-2 has 2 of 3. It becomes leader for term 4 and at once sends heartbeats, which stops everyone else's timers.
+5. **A split vote retries.** If two candidates split the votes and neither reaches a majority, the term ends with no leader, timers run out again, and a new term starts.
+
+</Steps>
+
+Step 5 is rare because each member's election timeout is **randomised**, so one member usually asks first and collects its votes before anyone else starts. etcd also runs a **pre-vote** round, in which a member checks that it could win before it raises its term, so a member returning from a short network blip does not force a needless election.
+
+### Replicating a write
+
+Once there is a leader, a write follows the same path every time.
+
+<Steps>
+
+1. **Append.** The leader receives `put k=v`, appends it to its own log at the next index (say 6) with the current term, and writes it to its disk.
+2. **Send.** It sends the entry to every follower in an `AppendEntries` message, which also names the entry just before it, so each follower can check that its log has no gap.
+3. **Acknowledge.** Each follower writes the entry to its own disk and replies.
+4. **Commit.** As soon as a **majority** of members, counting the leader, has the entry on disk, the entry is **committed**. It can never be lost or replaced, because any future leader must win votes from a majority, and every majority overlaps this one in at least one member that has the entry.
+5. **Apply and reply.** The leader applies the entry to its key-value store, which assigns the new revision, and answers the client. Followers learn the new commit index from the next message and apply it too.
+
+</Steps>
+
+<Diagram caption="Entry 6 is committed when two of three members have it, without waiting for the slow one">
+	<RaftCommit />
+</Diagram>
+
+Look at what step 4 does not need: etcd-3. A slow or dead minority does not slow down writes. It catches up later, and if it has fallen too far behind, the leader sends it a whole snapshot instead of individual entries.
+
+<Takeaway>
+Raft makes members agree on an ordered log, and identical logs give identical data. One leader per term orders the log; randomised election timeouts pick a new leader quickly when heartbeats stop; and a write is committed, permanently, once a majority has it on disk.
+</Takeaway>
+
+## Quorum, Failures and Partitions
+
+Every Raft decision, a vote or a commit, needs a **majority** of members, also called a **quorum**: more than half, so `floor(n/2) + 1`. The reason is overlap. Any two majorities of the same group share at least one member, so two leaders cannot both win in one term, and a new leader always includes someone who has seen every committed write.
+
+<p class="analogy">Picture a five-person committee whose rules say a motion passes only with three votes. If the members are split between two rooms with no phone between them, the room with three can still pass motions. The room with two cannot, however sure it is of itself. And because three is more than half, there can never be two rooms of three passing contradictory motions.</p>
+
+### How many members?
+
+| Members | Quorum | Failures tolerated |
+|---|---|---|
+| 1 | 1 | 0 |
+| 2 | 2 | 0 |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+| 6 | 4 | 2 |
+| 7 | 4 | 3 |
+
+Read the even rows. Four members tolerate one failure, the same as three, but need three acknowledgements for every commit and add one more machine that can fail. So etcd clusters are **odd-sized**: 3 for most, 5 to survive two failures (or one failure during maintenance of another member). Bigger clusters are slower, not faster, because each write must reach more members; seven is the practical ceiling.
+
+### When the leader fails
+
+When the leader crashes, writes stop for roughly one election timeout plus an election, usually a second or two with default settings. Clients see errors such as `etcdserver: leader changed` or a timeout, and retry. The API server retries for you, so most Kubernetes clients only notice a short pause. Nothing that was committed is lost.
+
+### When the network splits
+
+A **partition** is harder than a crash, because both sides are alive and each may think the other is dead.
+
+<Diagram caption="The majority side elects a leader and keeps working; the minority side cannot commit anything">
+	<Partition />
+</Diagram>
+
+- **The majority side** (3 of 5) behaves as after a leader failure. Its timers fire, one member wins a new term with 3 votes, and writes continue.
+- **The minority side** (2 of 5) cannot collect 3 votes or 3 acknowledgements. If the old leader is there, it can append entries to its log but never commit them. etcd turns on Raft's **check-quorum** behaviour, so a leader that cannot hear from a majority steps down by itself. Writes and linearizable reads on that side fail until the partition heals.
+- **When the network heals**, the old leader sees the higher term, becomes a follower, discards its uncommitted entries and copies the new leader's log.
+
+This is what "no split brain" means. At any moment, at most one side can change anything.
+
+### Linearizable and serializable reads
+
+Writes all go through the leader and commit on a majority. Reads are subtler: a follower's copy may be a few milliseconds behind, and an old leader cut off by a partition may not know it has been replaced. etcd offers two kinds of read:
+
+| | **Linearizable** (default) | **Serializable** |
+|---|---|---|
+| `etcdctl` flag | `--consistency=l` | `--consistency=s` |
+| Served by | Any member, after checking with the leader | Whichever member you asked, from its local copy |
+| Guarantee | Sees every write acknowledged before the read started | May be slightly stale |
+| Needs quorum | Yes | No |
+| Cost | A round trip to the leader, which confirms with a majority | A local lookup |
+
+The linearizable path uses a mechanism called **ReadIndex**. The member asks the leader for its current commit index; the leader confirms it is still leader by hearing back from a majority; the member waits until it has applied entries up to that index, then answers from its own copy. Nothing is written to the log, so these reads stay much cheaper than writes.
+
+Kubernetes uses linearizable reads whenever it needs the latest state and its watch cache cannot prove it is current. Serializable reads earn their place in sec 6, on a member that has lost quorum.
+
+<Takeaway>
+Every vote and every commit needs a majority, so a cluster of n members tolerates `floor((n-1)/2)` failures: one for 3 members, two for 5. Use odd sizes. A leader failure costs a second or two of election; a partition leaves only the majority side able to write. Reads are linearizable by default through ReadIndex, and serializable reads trade freshness for working without quorum.
+</Takeaway>
+
+## Hands-On: A Three-Member Cluster
+
+Now watch it happen: start three members, read and write keys, travel back through revisions, kill the leader, then break quorum on purpose. Pick containers (needs Docker) or the etcd binaries.
+
+<CodeTabs labels={['Containers', 'Binaries']}>
+
+```bash
+# Any recent 3.5 or 3.6 release works.
+ETCD_IMAGE=gcr.io/etcd-development/etcd:v3.6.0
+docker network create etcd-net
+CLUSTER=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+
+for n in etcd1 etcd2 etcd3; do
+  docker run -d --name $n --network etcd-net -v $n-data:/var/lib/etcd "$ETCD_IMAGE" \
+    /usr/local/bin/etcd --name $n --data-dir /var/lib/etcd/data \
+    --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://$n:2379 \
+    --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls http://$n:2380 \
+    --initial-cluster "$CLUSTER" --initial-cluster-token demo --initial-cluster-state new
+done
+
+# Run etcdctl and etcdutl in throwaway containers on the same network.
+# Files they write land in your current directory.
+ALL=http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+ONE=http://etcd1:2379
+etcdctl() { docker run --rm -i --network etcd-net -v "$PWD":/work -w /work \
+  -e ETCDCTL_ENDPOINTS="${EP:-$ALL}" "$ETCD_IMAGE" /usr/local/bin/etcdctl "$@"; }
+etcdutl() { docker run --rm -i -v "$PWD":/work -w /work "$ETCD_IMAGE" /usr/local/bin/etcdutl "$@"; }
+
+etcdctl member list -w table
+```
+
+```bash
+# Download an etcd release for your OS from github.com/etcd-io/etcd/releases,
+# unpack it, and put etcd, etcdctl and etcdutl on your PATH.
+CLUSTER=etcd1=http://127.0.0.1:12380,etcd2=http://127.0.0.1:22380,etcd3=http://127.0.0.1:32380
+
+for i in 1 2 3; do
+  etcd --name etcd$i --data-dir /tmp/etcd$i \
+    --listen-client-urls http://127.0.0.1:${i}2379 --advertise-client-urls http://127.0.0.1:${i}2379 \
+    --listen-peer-urls http://127.0.0.1:${i}2380 --initial-advertise-peer-urls http://127.0.0.1:${i}2380 \
+    --initial-cluster "$CLUSTER" --initial-cluster-token demo --initial-cluster-state new \
+    > /tmp/etcd$i.log 2>&1 &
+done
+
+# The same helper as the container tab, so every later command is identical.
+ALL=http://127.0.0.1:12379,http://127.0.0.1:22379,http://127.0.0.1:32379
+ONE=http://127.0.0.1:12379
+etcdctl() { ETCDCTL_ENDPOINTS="${EP:-$ALL}" command etcdctl "$@"; }
+
+etcdctl member list -w table
+```
+
+</CodeTabs>
+
+`member list` shows three started members with their peer and client URLs. Port **2379** is for clients and **2380** is for members talking to each other. Every `etcdctl` flag can also be set as an environment variable named `ETCDCTL_` plus the flag name, which is all the helper does; `EP=$ONE etcdctl …` sends one command to a single member. (Before etcd 3.4 you also had to set `ETCDCTL_API=3`; since 3.4 the v3 API is the default.)
+
+Later commands stop and start members by container name, such as `docker stop etcd2`. With binaries, stop a member with `kill $(pgrep -f 'name etcd2')` and start it again with the same `etcd` command as before.
+
+### Keys, revisions and history
+
+```bash
+etcdctl put greeting hello          # OK
+etcdctl put greeting hola           # OK
+etcdctl get greeting                # greeting
+                                    # hola
+
+# The full record, with revisions. Output trimmed; your numbers may differ.
+etcdctl get greeting -w fields
+# "Revision" : 3
+# "Key" : "greeting"
+# "CreateRevision" : 2
+# "ModRevision" : 3
+# "Version" : 2
+# "Value" : "hola"
+
+# Travel back in time.
+etcdctl get greeting --rev=2        # greeting
+                                    # hello
+```
+
+`Revision` is the store's counter at the time of the read; the other numbers belong to the key. In a second terminal (define the helper there too), start a watch, then write from the first:
+
+```bash
+# Terminal 2: follow every change to the key.
+etcdctl watch greeting
+
+# Terminal 1:
+etcdctl put greeting bonjour
+etcdctl del greeting
+
+# Terminal 2 prints:
+# PUT
+# greeting
+# bonjour
+# DELETE
+# greeting
+```
+
+Stop the watch with Ctrl-C and replay history instead: `etcdctl watch greeting --rev=1` prints every change since the start, then keeps following. This is what the API server does when a client resumes a watch from an old `resourceVersion`.
+
+### Compare-and-swap by hand
+
+`etcdctl txn` reads its comparisons, a blank line, the operations for success, a blank line, and the operations for failure. Here is the API server's update from sec 3, done by hand:
+
+```bash
+etcdctl put config v1
+etcdctl get config -w fields | grep ModRevision     # "ModRevision" : 7  (yours will differ)
+
+# Update only if nobody has changed the key since revision 7.
+etcdctl txn <<'EOF'
+mod("config") = "7"
+
+put config v2
+
+get config
+
+EOF
+# SUCCESS
+#
+# OK
+
+# Run exactly the same transaction again. The key now has a newer mod revision:
+# FAILURE
+#
+# config
+# v2
+```
+
+The second run is a `409 Conflict` in miniature: the comparison failed, nothing was written, and you got the current value back to retry with.
+
+### A lease
+
+```bash
+LEASE=$(etcdctl lease grant 20 | awk '{print $2}')    # "lease 694d… granted with TTL(20s)"
+etcdctl put --lease=$LEASE session alive
+etcdctl get session                                    # session / alive
+# Wait 20 seconds without renewing...
+etcdctl get session                                    # (nothing)
+```
+
+`etcdctl lease keep-alive $LEASE` would have kept it alive while the command ran. This is how a lock cleans itself up when its owner dies.
+
+### Find the leader, then kill it
+
+```bash
+etcdctl endpoint status --cluster -w table
+# Columns trimmed:
+# +-------------------+-----------+---------+-----------+-----------+------------+
+# |     ENDPOINT      |    ID     | DB SIZE | IS LEADER | RAFT TERM | RAFT INDEX |
+# +-------------------+-----------+---------+-----------+-----------+------------+
+# | http://etcd1:2379 | 8e9e…694d |   20 kB |     false |         2 |         21 |
+# | http://etcd2:2379 | 91bc…c146 |   20 kB |      true |         2 |         21 |
+# | http://etcd3:2379 | fd42…0e48 |   20 kB |     false |         2 |         21 |
+# +-------------------+-----------+---------+-----------+-----------+------------+
+```
+
+`RAFT TERM` is the term from sec 4 and `RAFT INDEX` the position in the log. Now stop whichever member says `true` (here `etcd2`) and look again:
+
+```bash
+docker stop etcd2
+etcdctl endpoint status --cluster -w table
+# etcd2 now reports an error; one of the others shows IS LEADER true,
+# and RAFT TERM has gone up by at least one.
+
+etcdctl put greeting "still here"                      # OK: 2 of 3 is a quorum
+docker logs etcd1 2>&1 | grep 'elected leader'         # the raft log line for each new term
+```
+
+Writes kept working after a pause of about a second. Start `etcd2` again with `docker start etcd2`, and it rejoins as a follower and catches up.
+
+### Lose quorum
+
+Now stop two members, leaving one.
+
+```bash
+docker stop etcd2 etcd3
+
+etcdctl put greeting "nobody hears me"
+# (about 5 seconds pass)
+# Error: context deadline exceeded
+
+etcdctl get greeting
+# fails the same way: a linearizable read needs a quorum too
+
+etcdctl get greeting --consistency=s
+# greeting
+# still here                            <- served from etcd1's local copy
+```
+
+The surviving member is healthy and has all the data, yet refuses: it cannot know whether the other two have elected a leader and moved on. The serializable read shows the data with no promise that it is current. Bring the others back and everything resumes:
+
+```bash
+docker start etcd2 etcd3
+etcdctl endpoint health --cluster
+# http://etcd1:2379 is healthy: successfully committed proposal: took = 2.1ms
+# ...
+```
+
+<Callout title="What quorum loss looks like in Kubernetes" kind="warn">
+If a Kubernetes cluster's etcd loses quorum, the API server cannot store anything. Every <code>kubectl apply</code>, every scale, every Pod status update and every node heartbeat fails, and the API server's <code>/readyz</code> reports etcd as failing. Running containers keep running, but the cluster is frozen. The fix is to bring members back, not to start a fresh one-member etcd from an old snapshot, which throws away everything written since.
+</Callout>
+
+<Takeaway>
+`etcdctl` lets you see every idea from secs 3 to 5 directly: revisions with `-w fields` and `--rev`, change streams with `watch`, compare-and-swap with `txn`, expiry with leases, and terms and leaders with `endpoint status`. Killing the leader costs a short pause; losing quorum stops writes and linearizable reads until members return.
+</Takeaway>
+
+## How Kubernetes Stores Objects
+
+Now connect etcd back to Kubernetes. The API server is configured with `--etcd-servers` (the member URLs), client certificate flags (`--etcd-cafile`, `--etcd-certfile`, `--etcd-keyfile`) and `--etcd-prefix`, which defaults to `/registry`. Every object becomes one key under that prefix.
+
+### The key layout
+
+The pattern is `/registry/<resource>/<namespace>/<name>` for namespaced objects and `/registry/<resource>/<name>` for cluster-scoped ones. Built-in resources mostly use their plain resource name; custom resources and some newer groups include the group.
+
+| Object | Key |
+|---|---|
+| Pod `web-1` in `default` | `/registry/pods/default/web-1` |
+| Deployment `web` in `default` | `/registry/deployments/default/web` |
+| Secret `db-pass` in `shop` | `/registry/secrets/shop/db-pass` |
+| Namespace `shop` | `/registry/namespaces/shop` |
+| Node `node-1` | `/registry/minions/node-1` (an early name for nodes that was never changed) |
+| Service `web` in `default` | `/registry/services/specs/default/web` |
+| A node's heartbeat Lease | `/registry/leases/kube-node-lease/node-1` |
+| The CRD `certificates.cert-manager.io` | `/registry/apiextensions.k8s.io/customresourcedefinitions/certificates.cert-manager.io` |
+| A custom resource | `/registry/cert-manager.io/certificates/shop/web-tls` |
+
+So "list all Pods" is one range read over `/registry/pods/`, and "list Pods in `shop`" one over `/registry/pods/shop/`. etcd cannot answer a label selector, because it only knows keys; the API server (usually from its watch cache) reads the range and filters by label itself.
+
+### Read the real thing
+
+On a `kind` or `kubeadm` cluster, etcd runs as a static Pod on each control plane node, with its certificates in `/etc/kubernetes/pki/etcd/`. The etcd image includes `etcdctl`, so you can run it inside that Pod with the client certificate kubeadm generates for health checks.
+
+<CodeTabs labels={['kind', 'kubeadm node']}>
+
+```bash
+# From your machine. The etcd Pod is named after the control plane node.
+kubectl -n kube-system get pods -l component=etcd
+# NAME                      READY   STATUS    RESTARTS   AGE
+# etcd-kind-control-plane   1/1     Running   0          2d
+
+ketcd() { kubectl -n kube-system exec etcd-kind-control-plane -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/healthcheck-client.crt \
+  --key=/etc/kubernetes/pki/etcd/healthcheck-client.key "$@"; }
+```
+
+```bash
+# On a control plane node, with an etcdctl binary installed on the host.
+ketcd() { sudo etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/healthcheck-client.crt \
+  --key=/etc/kubernetes/pki/etcd/healthcheck-client.key "$@"; }
+```
+
+</CodeTabs>
+
+```bash
+# Which kinds of objects take up the keyspace? (Example counts.)
+ketcd get /registry/ --prefix --keys-only | grep -v '^$' | cut -d/ -f3 | sort | uniq -c | sort -rn | head
+#   58 pods
+#   44 events
+#   ...
+
+# A few keys you will recognise.
+ketcd get /registry/ --prefix --keys-only | grep -E 'deployments/default|minions|kube-node-lease'
+# /registry/deployments/default/web
+# /registry/leases/kube-node-lease/kind-control-plane
+# /registry/minions/kind-control-plane
+
+# resourceVersion is the key's mod_revision.
+kubectl get deploy web -o jsonpath='{.metadata.resourceVersion}{"\n"}'
+# 48344
+ketcd get /registry/deployments/default/web -w json | jq '.kvs[0].mod_revision'
+# 48344
+```
+
+### The values are binary
+
+Try to print a value and your terminal fills with noise. Look at the first bytes instead:
+
+```bash
+ketcd get /registry/deployments/default/web --print-value-only | hexdump -C | head -2
+# 00000000  6b 38 73 00 0a 15 0a 07  61 70 70 73 2f 76 31 12  |k8s.....apps/v1.|
+# 00000010  0a 44 65 70 6c 6f 79 6d  65 6e 74 12 …            |.Deployment.…|
+```
+
+Built-in objects are stored as **protobuf**, a compact binary encoding, behind a four-byte magic prefix `k8s\0`. After it come the object's `apiVersion` (`apps/v1`) and `kind` (`Deployment`), then the object itself, in its storage version (Chapter 07, sec 3). Protobuf is smaller and faster to encode than JSON, which matters when the API server serialises thousands of objects a second. Custom resources have no protobuf schema, so they are stored as **JSON** and are readable directly.
+
+<Callout title="Never write to Kubernetes keys with etcdctl" kind="warn">
+Reading keys is a fine way to learn and to debug. Writing them is not. A <code>put</code> or <code>del</code> under <code>/registry</code> skips authentication, admission, validation, defaulting and conversion, and the API server's watch cache may not handle it the way you expect. Change objects through the API, always. The only routine reasons to touch etcd directly are snapshots, defragmentation and disaster recovery.
+</Callout>
+
+### Encryption at rest
+
+Run the same `hexdump` on a Secret and you will find its value in plain text after the prefix. Secrets are base64 in the API, which is an encoding, not encryption, and by default they are stored unencrypted in etcd. Anyone who can read etcd's disk, or a snapshot of it, can read every Secret.
+
+The API server can encrypt chosen resources before they reach etcd. You give it an **EncryptionConfiguration** file with `--encryption-provider-config`:
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources:
+      - secrets
+    providers:
+      # The first provider encrypts new writes; every listed provider can decrypt.
+      - kms:
+          apiVersion: v2
+          name: my-kms
+          endpoint: unix:///var/run/kms-plugin/socket.sock
+      - identity: {}   # reads objects written before encryption was turned on
+```
+
+With `kms`, each object is encrypted with a data key that is itself encrypted by an external **Key Management Service** such as AWS KMS, so the master key never sits on the control plane's disk. Local providers such as `aescbc` and `secretbox` keep the key in the file instead. Encrypted values start with a header such as `k8s:enc:kms:v2:my-kms:` instead of `k8s\0`, and existing Secrets stay unencrypted until something rewrites them. Chapter 22 covers the procedure and key rotation; Chapter 32 shows the EKS version.
+
+### Leases: two different things with one name
+
+**etcd leases** (sec 3) are etcd's own timers. The API server uses them for **Events**: each Event is written with an etcd lease set by `--event-ttl` (one hour by default), so old Events delete themselves without any controller cleaning up.
+
+**Kubernetes `Lease` objects** (group `coordination.k8s.io`) are ordinary API objects under `/registry/leases/`. A holder renews one by updating `spec.renewTime`, and compare-and-swap ensures two candidates cannot both take it. They serve two purposes:
+
+- **Node heartbeats.** Each kubelet renews a Lease named after its node in `kube-node-lease`, every 10 seconds by default, which is far cheaper than rewriting the whole Node status.
+- **Leader election.** `kube-controller-manager` and `kube-scheduler` each hold a Lease in `kube-system`; only the holder acts.
+
+```bash
+kubectl -n kube-system get lease kube-scheduler -o yaml
+# spec:                              <- trimmed
+#   holderIdentity: kind-control-plane_4f1c…
+#   leaseDurationSeconds: 15
+#   renewTime: "2026-11-27T10:42:07.512301Z"
+```
+
+Every renewal is a write that must commit through Raft, which matters in sec 10. Chapter 09 builds leader election on these objects.
+
+<Takeaway>
+Each object is one key under `/registry/`, named by resource, namespace and name, so each resource is one range. Built-in objects are stored as protobuf behind a `k8s\0` prefix and custom resources as JSON. Secrets are not encrypted in etcd unless you configure an EncryptionConfiguration, preferably with KMS. Events expire through etcd leases; node heartbeats and leader election use Kubernetes `Lease` objects, which are ordinary keys renewed by compare-and-swap.
+</Takeaway>
+
+## Keeping etcd Small: Compaction, Defragmentation and the Quota
+
+etcd keeps its data in a single file, `member/snap/db` under its data directory, managed by a B+tree storage engine called **bbolt**. Three facts about that file explain almost every "etcd is full" incident.
+
+### Why the file grows
+
+- **MVCC keeps every old version until compaction** (sec 3). Kubernetes writes constantly: node Leases every 10 seconds, Pod statuses, Events. History piles up quickly.
+- **Compaction does not shrink the file.** bbolt marks the freed pages as free and reuses them, but the file stays the size it reached.
+- **Only defragmentation gives space back.** It rewrites the file with only the live data, and the file shrinks.
+
+<Diagram caption="Writes grow the file, compaction frees space inside it, and defragmentation shrinks it">
+	<DbGrowth />
+</Diagram>
+
+### Compaction
+
+In a Kubernetes cluster, the **API server** compacts etcd for you, every five minutes by default (`--etcd-compaction-interval`). etcd can also compact itself with `--auto-compaction-mode` and `--auto-compaction-retention`; that is off by default and not needed when the API server does it. By hand:
+
+```bash
+# The current revision, from the response header.
+REV=$(etcdctl endpoint status -w json | grep -Eo '"revision":[0-9]+' | head -1 | cut -d: -f2)
+etcdctl compact $REV
+# compacted revision 42
+
+etcdctl get greeting --rev=2
+# Error: etcdserver: mvcc: required revision has been compacted
+```
+
+### Defragmentation
+
+```bash
+etcdctl endpoint status --cluster -w table     # note DB SIZE
+EP=$ONE etcdctl defrag                         # one member
+# Finished defragmenting etcd member[http://etcd1:2379]
+```
+
+Defragmentation **blocks the member** while it rewrites the file: it serves no reads or writes until it finishes, which can take seconds for a large database. So defragment **one member at a time**, wait for it to be healthy, and do the leader last. `etcdctl defrag --cluster` exists, but it works through every member in turn and is best kept for small or idle clusters. Never schedule a job that defragments all members at once.
+
+To know whether a defragmentation is worth it, compare the metrics `etcd_mvcc_db_total_size_in_bytes` (the file) and `etcd_mvcc_db_total_size_in_use_in_bytes` (the live data). The difference is roughly what you would get back.
+
+### The space quota and the NOSPACE alarm
+
+etcd will not let its file grow without limit. The **space quota**, set with `--quota-backend-bytes`, defaults to 2 GiB, and etcd's own guidance is not to raise it above 8 GiB. When the database reaches the quota, etcd raises a **`NOSPACE` alarm** and from then on refuses writes that would add data, with `etcdserver: mvcc: database space exceeded`. Reads and deletes still work. For Kubernetes this is a full stop: no object can be created or updated.
+
+<Steps>
+
+1. **Confirm the alarm.** `etcdctl alarm list` prints a line such as `memberID:… alarm:NOSPACE`.
+2. **Find out what filled it.** Count keys per resource, as in sec 7. Common causes are a controller that rewrites an object in a loop, a flood of Events, or many large objects, such as big ConfigMaps or the Secrets Helm keeps for every release revision.
+3. **Compact to the current revision**, so every old version becomes free space.
+4. **Defragment each member**, one at a time, so the file actually shrinks below the quota.
+5. **Disarm the alarm** with `etcdctl alarm disarm`. etcd does not clear it by itself, even after space is freed.
+6. **Fix the cause**, or the alarm will be back.
+
+</Steps>
+
+A related limit: etcd rejects requests larger than `--max-request-bytes`, 1.5 MiB by default, so no single Kubernetes object can be much larger than that.
+
+<Takeaway>
+Old revisions make etcd's file grow. The API server compacts every five minutes, which frees space inside the file; only defragmentation, one member at a time, shrinks the file itself. At the space quota, 2 GiB by default, etcd raises a NOSPACE alarm and refuses writes until you compact, defragment and disarm.
+</Takeaway>
+
+## Backups and Restore
+
+Raft protects you from losing machines, not from mistakes: a `kubectl delete namespace` on the wrong cluster reaches every member within milliseconds. For that you need **snapshots**: a consistent copy of the whole keyspace at one revision, taken from a live member without stopping it.
+
+### Take and check a snapshot
+
+```bash
+# A snapshot is taken from exactly one member.
+EP=$ONE etcdctl snapshot save snap.db
+# ... Snapshot saved at snap.db
+
+etcdutl snapshot status snap.db -w table
+# Columns trimmed:
+# +----------+----------+------------+------------+
+# |   HASH   | REVISION | TOTAL KEYS | TOTAL SIZE |
+# +----------+----------+------------+------------+
+# | 7c1a…    |       44 |         12 |      25 kB |
+# +----------+----------+------------+------------+
+```
+
+**`etcdctl`** talks to a running cluster over the network; **`etcdutl`** works directly on files, with no server. Snapshot *restore* and *status* belong to `etcdutl`; `etcdctl snapshot restore` was deprecated in etcd 3.5 and removed in 3.6.
+
+On a real control plane node, run `etcdctl` on the node with the certificate flags from sec 7 and save to a path such as `/var/backups/etcd-$(date +%F-%H%M).db`. (The kind helper runs inside the etcd Pod, so its snapshots land in the Pod's filesystem.)
+
+### Restore
+
+Restoring does not load data into a running cluster. It creates a **new data directory** from the snapshot, with fresh cluster membership, and you start etcd on it:
+
+```bash
+etcdutl snapshot restore snap.db \
+  --data-dir restored-etcd1 \
+  --name etcd1 \
+  --initial-cluster etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380 \
+  --initial-advertise-peer-urls http://etcd1:2380
+```
+
+For a three-member cluster, restore **the same snapshot file** three times, once per member, changing only `--name`, `--initial-advertise-peer-urls` and `--data-dir`, then start all three on their new directories. They come up as a new cluster that already agrees on the data.
+
+For a kubeadm control plane with one etcd member, the outline is:
+
+<Steps>
+
+1. **Stop the control plane.** Move `kube-apiserver.yaml` and `etcd.yaml` out of `/etc/kubernetes/manifests`; the kubelet stops those static Pods.
+2. **Restore** the snapshot with `etcdutl snapshot restore` into a new directory such as `/var/lib/etcd-restored`.
+3. **Point etcd at it** by changing the `hostPath` of the data volume in `etcd.yaml`, or by swapping the directories.
+4. **Start the control plane** by moving the manifests back, and wait for `kubectl get --raw '/readyz?verbose'` to pass.
+5. **Restart the other components** (controller manager, scheduler, kubelets), so none of them keeps acting on cached state from after the snapshot.
+
+</Steps>
+
+#### Restoring rewinds the cluster
+
+Everything after the snapshot's revision is gone from the API, but the world does not rewind with it. Pods missing from the restored data are stopped by their kubelets, and cloud resources that controllers created after the snapshot may be orphaned. Revisions rewind too, confusing clients whose watch cursors now point "into the future". Current versions of `etcdutl snapshot restore` have two flags for this: `--bump-revision` raises the restored store's revision by a large amount so it moves past anything a client has seen, and `--mark-compacted` marks everything older as compacted. Watchers then get `410 Gone` and relist (Chapter 07, sec 7), which is the safe outcome.
+
+### How often
+
+There is no single right number. Ask how much change you can afford to lose: a snapshot every hour means up to an hour of lost changes. Many teams take one every 30 to 60 minutes, keep several days of them, and always take one **before every upgrade** and every risky change. Snapshots of a small cluster are a few megabytes, so taking them often is cheap.
+
+<Callout title="A snapshot contains every Secret" kind="warn">
+Treat backups as the most sensitive files you own. Without encryption at rest, a snapshot holds every Secret in plain text. With encryption at rest, it is useless without the key, so back up the EncryptionConfiguration (or make sure the KMS key outlives the cluster) alongside it. Store snapshots off the control plane machines, encrypted, and <strong>test a restore</strong> on a scratch cluster; an untested backup is a hope, not a backup.
+</Callout>
+
+<Takeaway>
+Raft survives lost machines, not mistakes, so take snapshots with `etcdctl snapshot save` and check them with `etcdutl snapshot status`. Restore with `etcdutl snapshot restore` into a new data directory on every member. A restore rewinds the cluster's memory but not the world, so restart components, consider `--bump-revision` and `--mark-compacted`, and test restores before you need one.
+</Takeaway>
+
+## Disks, Latency and What Breaks When etcd Is Slow
+
+Sec 4 said a write commits once a majority has it **on disk**. That phrase is the key to etcd performance.
+
+### The write-ahead log and fsync
+
+Before a member acknowledges an entry, it appends it to its **write-ahead log (WAL)**, under `member/wal/`, and calls **`fsync`**, which returns only when the disk confirms the data is stored durably. Without it, a power cut could lose an entry the member had promised to keep. Applied changes are later written to the bbolt file in batches, the **backend commit**.
+
+So every committed write costs an `fsync` on the leader and on enough followers to make a majority, with a network round trip in between. etcd is sensitive to **disk latency**, not throughput: a disk that writes gigabytes a second but takes 30 ms to confirm each small sync makes etcd slow. That is why etcd wants **SSDs** (local NVMe or provisioned-IOPS cloud volumes), ideally its own, and runs badly on spinning disks, burstable cloud volumes out of credits, or a disk shared with busy logs. `fio` with `--fdatasync=1` and small blocks measures a disk's sync latency.
+
+### The metrics that matter
+
+Each member serves Prometheus metrics on its client port at `/metrics`. kubeadm also exposes them without TLS on `http://127.0.0.1:2381/metrics` on each control plane node. Chapter 27 sets up scraping. These are the ones to watch:
+
+| Metric | What it tells you | Healthy |
+|---|---|---|
+| `etcd_disk_wal_fsync_duration_seconds` | How long WAL syncs take (a histogram) | 99th percentile under about 10 ms |
+| `etcd_disk_backend_commit_duration_seconds` | How long writes to the bbolt file take | 99th percentile under about 25 ms |
+| `etcd_server_has_leader` | Whether this member knows a leader (1 or 0) | Always 1 |
+| `etcd_server_leader_changes_seen_total` | How many leader changes this member has seen | Flat; a rising count means elections |
+| `etcd_server_proposals_failed_total` | Writes that failed to commit | Flat |
+| `etcd_network_peer_round_trip_time_seconds` | Latency between members | Low and steady |
+| `etcd_mvcc_db_total_size_in_bytes` | Size of the database file | Well under the quota |
+| `etcd_mvcc_db_total_size_in_use_in_bytes` | Space actually used inside it | Close to the file size after a defrag |
+
+```bash
+# Containers tab: read a few of them from the first member.
+docker run --rm --network etcd-net curlimages/curl -s http://etcd1:2379/metrics \
+  | grep -E '^etcd_(server_has_leader|server_leader_changes_seen_total|mvcc_db_total_size_in_bytes) '
+```
+
+etcd also logs warnings when things are slow, such as `apply request took too long` or `slow fdatasync`. On a kubeadm cluster, `kubectl -n kube-system logs etcd-<node>` shows them.
+
+### What breaks, in order
+
+When etcd's disk or network slows down, the effects spread outward through the cluster in a predictable order.
+
+| Symptom | Why it happens |
+|---|---|
+| `kubectl apply` and other writes are slow, then fail with `etcdserver: request timed out` | Every write waits for fsyncs on a majority |
+| Controllers lag: rollouts and scaling take longer, Endpoints update late | Watch events reach the API server only after writes commit, so every loop downstream sees changes late |
+| Members hold elections, `leader changes` climbs, writes fail with `etcdserver: leader changed` | A leader stuck in a slow fsync cannot send heartbeats on time, and followers give up on it |
+| `kube-controller-manager` or `kube-scheduler` restarts, logging that it lost its lease | They cannot renew their leader-election Lease in time, so they stop to stay safe (Chapter 09) |
+| Nodes flap to `NotReady`, and Pods on healthy nodes are marked for eviction | Kubelets' node Lease renewals do not commit in time, so the node lifecycle controller believes the nodes are dead |
+| API servers report not ready and drop out of the load balancer | The `etcd` check in `/readyz` fails |
+
+It is a chain: through elections and expired leases, a slow disk on one control plane node can look like a cluster-wide outage. When the cluster misbehaves in several unrelated ways at once, check etcd's fsync latency and leader changes first.
+
+```bash
+kubectl get --raw '/readyz/etcd'                        # ok
+kubectl get --raw '/readyz?verbose' | grep etcd         # [+]etcd ok
+```
+
+#### Why longer timeouts are not the fix
+
+Raising `--heartbeat-interval` and `--election-timeout` until the elections stop treats the symptom: commits are still slow, and a real failure now takes longer to detect. Raise them only when members are far apart on the network, based on the measured round trip. When the disk is the problem, fix the disk.
+
+<Takeaway>
+Every committed write waits for an fsync on a majority of members, so etcd is only as fast as the sync latency of its disks. Watch WAL fsync and backend commit latency, leader changes and database size. A slow etcd shows up first as slow writes, then as lagging controllers, leader churn, lost leases and NotReady nodes.
+</Takeaway>
+
+## Topologies: Stacked, External and Managed
+
+The last decision is where etcd runs relative to the rest of the control plane.
+
+**Stacked** etcd runs one member on each control plane node, beside an API server, controller manager and scheduler. This is what `kubeadm` sets up by default, and it points each API server at its local member (`--etcd-servers=https://127.0.0.1:2379`). **External** etcd runs on its own machines, and every API server is configured with all of their URLs.
+
+| | Stacked | External |
+|---|---|---|
+| Machines for a highly available control plane | 3 | 3 for the control plane, plus 3 for etcd |
+| What one machine failure takes out | An API server **and** an etcd member | Only one of the two |
+| Resource contention | etcd shares CPU, memory and possibly disk with the API server | etcd has the machine to itself |
+| Setup | The `kubeadm init` default | `kubeadm` with an external etcd section, plus running etcd yourself |
+| Good for | Most self-managed clusters | Very large clusters, or strict isolation and separate operations teams |
+
+Very large clusters sometimes keep **Events** in a separate etcd cluster with the API server flag `--etcd-servers-overrides`, so a storm of Events cannot slow everything else.
+
+### Managed control planes
+
+On **Amazon EKS**, as on GKE and AKS, you never see etcd. AWS runs it for each cluster across three Availability Zones and handles its disks, defragmentation, upgrades and backups. You cannot connect to it, run `etcdctl` against it, or restore its snapshots yourself. You still own what you put in it: a controller that rewrites a large object in a loop can slow a managed control plane or fill its database, and providers enforce their own limits. Backing up a managed cluster means backing up its **objects** through the API (with a tool such as Velero) and keeping your manifests in Git (Chapter 31), not copying etcd. Chapter 32 covers what EKS runs for you and where the line sits.
+
+<Takeaway>
+etcd is a replicated key-value store that holds every Kubernetes object behind the API server. Its MVCC revisions become `resourceVersion`, its compare-and-swap transactions become `409 Conflict`, and its watches feed every controller. Raft keeps the members agreeing on one ordered log: one leader per term, writes committed on a majority, and no writes at all on a side without quorum, so the cluster pauses rather than splits. Run three or five members on fast SSDs, let the API server compact, defragment one member at a time, keep an eye on the space quota, and take snapshots you have tested. On a managed service the provider does all of that, and your part is to keep your objects small and your writes reasonable.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Which member is leader, the term and each database size | `etcdctl endpoint status --cluster -w table` |
+| Whether every member can commit | `etcdctl endpoint health --cluster` |
+| The members and their URLs | `etcdctl member list -w table` |
+| Whether a NOSPACE alarm is raised | `etcdctl alarm list` |
+| An object's raw key, revisions and version | `etcdctl get <key> -w fields` |
+| What a key looked like earlier | `etcdctl get <key> --rev=<revision>` |
+| Which resources take up the keyspace | `etcdctl get /registry/ --prefix --keys-only \| grep -v '^$' \| cut -d/ -f3 \| sort \| uniq -c \| sort -rn` |
+| Whether a value is encrypted at rest | `etcdctl get <key> --print-value-only \| head -c 32` (look for `k8s:enc:`) |
+| The data on a member that has lost quorum | `etcdctl get <key> --consistency=s` |
+| Whether the API server can reach etcd | `kubectl get --raw '/readyz?verbose' \| grep etcd` |
+| Whether the disk is too slow | 99th percentiles of `etcd_disk_wal_fsync_duration_seconds` and `etcd_disk_backend_commit_duration_seconds` |
+| Whether elections are happening | `etcd_server_leader_changes_seen_total`, or `kubectl -n kube-system logs etcd-<node> \| grep -i leader` |
+| A backup | `etcdctl snapshot save <file>` against one endpoint, then `etcdutl snapshot status <file>` |
+| Space back after a big cleanup | `etcdctl compact <rev>`, then `etcdctl defrag` on each member in turn, then `etcdctl alarm disarm` if needed |
+
+### Check yourself
+
+1. Two controllers read the same Deployment, and both send an update quoting `resourceVersion` 48213. Describe the etcd transaction each update becomes, and explain why exactly one of them gets `409 Conflict`.
+2. Why does a four-member etcd cluster tolerate no more failures than a three-member one? What does the fourth member cost you?
+3. A five-member cluster is split 2 and 3 by a network fault, and the leader is on the side with 2. Walk through what happens on each side, and what happens when the network heals.
+4. A watcher reconnects with an old `resourceVersion` and gets `410 Gone`. Which etcd operation caused this, and why is it different from defragmentation?
+5. Your etcd database has reached its quota and the cluster refuses every write. List the steps to recover, in order, and say what must happen afterwards so it does not recur.
+6. Several nodes keep flipping to `NotReady` and the scheduler restarts every few minutes, yet the nodes themselves look healthy. Which two etcd metrics would you check first, and how could one slow disk cause both symptoms?

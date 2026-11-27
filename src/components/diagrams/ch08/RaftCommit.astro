@@ -1,0 +1,75 @@
+<svg viewBox="0 0 720 418" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A client sends put k=v to the leader, etcd-1. The leader appends it to its log at index 6 and sends it to both followers. etcd-2 writes it to disk and acknowledges; etcd-3 is slow and does not have it yet. Two of three members now hold entry 6, which is a majority, so the commit index moves to 6 and the leader applies the write and replies to the client">
+	<defs>
+		<linearGradient id="ch08-rc" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch08-rc-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">A WRITE COMMITS ON A MAJORITY</text>
+
+	<!-- Index header -->
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="300" y="60" text-anchor="end">log index</text>
+		<text x="345" y="60">1</text>
+		<text x="401" y="60">2</text>
+		<text x="457" y="60">3</text>
+		<text x="513" y="60">4</text>
+		<text x="569" y="60">5</text>
+		<text x="625" y="60">6</text>
+	</g>
+
+	<!-- Client -->
+	<rect x="20" y="72" width="110" height="50" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="75" y="93" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">client</text>
+	<text x="75" y="111" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">put k=v</text>
+	<line x1="132" y1="97" x2="156" y2="97" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch08-rc-arrow)" />
+
+	<!-- Members -->
+	<rect x="160" y="72" width="130" height="50" rx="9" fill="url(#ch08-rc)" />
+	<rect x="160" y="152" width="130" height="50" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="160" y="232" width="130" height="50" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g text-anchor="middle">
+		<text x="225" y="93" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">etcd-1</text>
+		<text x="225" y="111" class="mono" font-size="10.5" fill="var(--dg-on-accent)">leader</text>
+		<text x="225" y="173" font-size="12.5" font-weight="700" fill="var(--dg-ink)">etcd-2</text>
+		<text x="225" y="191" class="mono" font-size="10.5" fill="var(--dg-ink-2)">follower</text>
+		<text x="225" y="253" font-size="12.5" font-weight="700" fill="var(--dg-ink)">etcd-3</text>
+		<text x="225" y="271" class="mono" font-size="10.5" fill="var(--dg-ink-2)">follower</text>
+	</g>
+
+	<!-- Logs: entries 1-5 on every member -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="320" y="79" width="50" height="36" rx="8" /><rect x="376" y="79" width="50" height="36" rx="8" /><rect x="432" y="79" width="50" height="36" rx="8" /><rect x="488" y="79" width="50" height="36" rx="8" /><rect x="544" y="79" width="50" height="36" rx="8" />
+		<rect x="320" y="159" width="50" height="36" rx="8" /><rect x="376" y="159" width="50" height="36" rx="8" /><rect x="432" y="159" width="50" height="36" rx="8" /><rect x="488" y="159" width="50" height="36" rx="8" /><rect x="544" y="159" width="50" height="36" rx="8" />
+		<rect x="320" y="239" width="50" height="36" rx="8" /><rect x="376" y="239" width="50" height="36" rx="8" /><rect x="432" y="239" width="50" height="36" rx="8" /><rect x="488" y="239" width="50" height="36" rx="8" /><rect x="544" y="239" width="50" height="36" rx="8" />
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="345" y="101">a=1</text><text x="401" y="101">b=2</text><text x="457" y="101">a=3</text><text x="513" y="101">c=4</text><text x="569" y="101">b=5</text>
+		<text x="345" y="181">a=1</text><text x="401" y="181">b=2</text><text x="457" y="181">a=3</text><text x="513" y="181">c=4</text><text x="569" y="181">b=5</text>
+		<text x="345" y="261">a=1</text><text x="401" y="261">b=2</text><text x="457" y="261">a=3</text><text x="513" y="261">c=4</text><text x="569" y="261">b=5</text>
+	</g>
+
+	<!-- Entry 6 -->
+	<rect x="600" y="79" width="50" height="36" rx="8" fill="url(#ch08-rc)" />
+	<rect x="600" y="159" width="50" height="36" rx="8" fill="url(#ch08-rc)" />
+	<rect x="600" y="239" width="50" height="36" rx="8" fill="none" stroke="var(--dg-warn)" stroke-dasharray="4 3" />
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="625" y="101">k=v</text>
+		<text x="625" y="181">k=v</text>
+	</g>
+
+	<!-- Commit index -->
+	<line x1="658" y1="68" x2="658" y2="290" stroke="var(--dg-accent)" stroke-width="1.6" stroke-dasharray="5 4" />
+	<text x="700" y="304" text-anchor="end" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-accent)">commit index: 6</text>
+	<text x="666" y="181" class="mono" font-size="10.5" fill="var(--dg-ok)">acked</text>
+	<text x="666" y="261" class="mono" font-size="10.5" fill="var(--dg-warn)">slow</text>
+
+	<!-- Steps -->
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="20" y="324">1  etcd-1 appends k=v at index 6 and sends it to etcd-2 and etcd-3</text>
+		<text x="20" y="342">2  etcd-2 writes it to its disk and acknowledges; etcd-3 has not yet</text>
+		<text x="20" y="360">3  2 of 3 members hold it: committed. etcd-1 applies it and replies OK</text>
+	</g>
+
+	<rect x="20" y="374" width="680" height="34" rx="9" fill="url(#ch08-rc)" />
+	<text x="360" y="396" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">A write is committed once a majority has it on disk.</text>
+</svg>
