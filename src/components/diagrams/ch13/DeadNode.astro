@@ -1,0 +1,52 @@
+<svg viewBox="0 0 720 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="node-a stops responding and its Ready condition becomes Unknown. Pod web-1 on it is marked Terminating but is still in the API, and its containers may still be running; its claim data-web-1 is attached there. The StatefulSet controller wants web-0, web-1 and web-2, sees that web-1 still exists, and waits, so no second web-1 is created on the healthy node-b. The ways out, safest first: the node comes back and the kubelet finishes the stop; or the node is confirmed off and tainted out-of-service or its Node object deleted; or web-1 is force-deleted, which is fast but risks two web-1s if node-a is still alive">
+	<defs>
+		<linearGradient id="ch13-dn-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch13-dn-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-warn)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WHY NO SECOND web-1 STARTS</text>
+
+	<!-- node-a -->
+	<rect x="20" y="34" width="210" height="160" rx="10" fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-width="1.4" stroke-dasharray="5 3" />
+	<text x="36" y="58" font-size="12.5" font-weight="700" fill="var(--dg-ink)">node-a</text>
+	<text x="36" y="76" class="mono" font-size="10.5" fill="var(--dg-warn)">Ready: Unknown</text>
+	<rect x="36" y="88" width="178" height="74" rx="8" fill="var(--dg-bg)" stroke="var(--dg-warn)" stroke-width="1.2" />
+	<text x="52" y="110" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Pod web-1</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="52" y="129">Terminating, in API</text>
+		<text x="52" y="147">maybe still running</text>
+	</g>
+	<text x="36" y="182" class="mono" font-size="10.5" fill="var(--dg-ink-2)">data-web-1 attached here</text>
+
+	<!-- controller -->
+	<rect x="255" y="34" width="210" height="160" rx="10" fill="url(#ch13-dn-grad)" />
+	<text x="271" y="58" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">StatefulSet controller</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-on-accent)">
+		<text x="271" y="86">wants: web-0 web-1 web-2</text>
+		<text x="271" y="108">sees:  web-1 exists</text>
+		<text x="271" y="130">rule:  one Pod per name</text>
+		<text x="271" y="152">acts:  waits</text>
+	</g>
+
+	<!-- node-b -->
+	<rect x="490" y="34" width="210" height="160" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2" />
+	<text x="506" y="58" font-size="12.5" font-weight="700" fill="var(--dg-ink)">node-b (healthy)</text>
+	<text x="506" y="76" class="mono" font-size="10.5" fill="var(--dg-ok)">Ready: True</text>
+	<rect x="506.75" y="88.75" width="176.5" height="72.5" rx="8" fill="none" stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="4 3" />
+	<text x="522" y="110" font-size="12.5" font-weight="700" fill="var(--dg-ink-2)">Pod web-1</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="522" y="129">not created</text>
+		<text x="522" y="147">room to spare</text>
+	</g>
+
+	<line x1="466" y1="124" x2="504" y2="124" stroke="var(--dg-warn)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ch13-dn-arrow)" />
+
+	<!-- Ways out -->
+	<rect x="20" y="214" width="680" height="112" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2" />
+	<text x="36" y="238" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Ways out, safest first</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="36" y="262">1. node-a comes back: its kubelet finishes the stop, then web-1 is recreated.</text>
+		<text x="36" y="284">2. node-a is confirmed off: taint it out-of-service, or delete the Node object.</text>
+	</g>
+	<text x="36" y="306" class="mono" font-size="10.5" fill="var(--dg-warn)">3. Force-delete web-1: fast, but if node-a is alive, two web-1s share one identity.</text>
+</svg>

@@ -1,0 +1,74 @@
+<svg viewBox="0 0 720 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two sets of three Pods built from the same template. On the left, a Deployment's Pods have random names such as web-6b8f9d7c4f-2jw9t, get a new name and IP when replaced, have no storage of their own and sit behind one Service name with one virtual IP, so any Pod can stand in for any other. On the right, a StatefulSet's Pods are named web-0, web-1 and web-2, each has its own DNS name such as web-0.web and its own claim such as data-web-0, and a replacement keeps the name, the disk and the DNS name">
+	<defs>
+		<linearGradient id="ch13-cv-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">SAME TEMPLATE, TWO KINDS OF REPLICA</text>
+
+	<!-- Panels -->
+	<rect x="20" y="34" width="330" height="272" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2" />
+	<rect x="370" y="34" width="330" height="272" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.4" />
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="36" y="58">Deployment: interchangeable</text>
+		<text x="386" y="58">StatefulSet: one identity each</text>
+	</g>
+
+	<!-- Deployment Pods -->
+	<g fill="var(--dg-bg)" stroke="var(--dg-line)" stroke-width="1.2">
+		<rect x="36" y="72" width="298" height="46" rx="8" />
+		<rect x="36" y="128" width="298" height="46" rx="8" />
+		<rect x="36" y="184" width="298" height="46" rx="8" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="52" y="91">web-6b8f9d7c4f-2jw9t</text>
+		<text x="52" y="147">web-6b8f9d7c4f-8xk2q</text>
+		<text x="52" y="203">web-6b8f9d7c4f-q7m4z</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="52" y="108">random suffix · new IP on replace</text>
+		<text x="52" y="164">random suffix · new IP on replace</text>
+		<text x="52" y="220">random suffix · new IP on replace</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="36" y="256">Any Pod can stand in for any other.</text>
+		<text x="36" y="274">Storage: none, or one volume for all.</text>
+		<text x="36" y="292">DNS: one Service name, one virtual IP.</text>
+	</g>
+
+	<!-- StatefulSet Pods -->
+	<g fill="var(--dg-bg)" stroke="var(--dg-line)" stroke-width="1.2">
+		<rect x="386" y="72" width="298" height="46" rx="8" />
+		<rect x="386" y="128" width="298" height="46" rx="8" />
+		<rect x="386" y="184" width="298" height="46" rx="8" />
+	</g>
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="402" y="91">web-0</text>
+		<text x="402" y="147">web-1</text>
+		<text x="402" y="203">web-2</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="402" y="108">web-0.web</text>
+		<text x="402" y="164">web-1.web</text>
+		<text x="402" y="220">web-2.web</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="3 3">
+		<line x1="470" y1="95" x2="548" y2="95" />
+		<line x1="470" y1="151" x2="548" y2="151" />
+		<line x1="470" y1="207" x2="548" y2="207" />
+	</g>
+	<g fill="url(#ch13-cv-grad)">
+		<rect x="550" y="81" width="120" height="28" rx="8" />
+		<rect x="550" y="137" width="120" height="28" rx="8" />
+		<rect x="550" y="193" width="120" height="28" rx="8" />
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="610" y="99">data-web-0</text>
+		<text x="610" y="155">data-web-1</text>
+		<text x="610" y="211">data-web-2</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="386" y="256">Replacement keeps name, disk and DNS.</text>
+		<text x="386" y="274">Ordinals 0..N-1, created in order.</text>
+		<text x="386" y="292">Storage: one claim per ordinal.</text>
+	</g>
+</svg>

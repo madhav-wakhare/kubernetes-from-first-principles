@@ -1,0 +1,70 @@
+<svg viewBox="0 0 720 384" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A headless Service named web, with clusterIP None and selector app=web, and a StatefulSet web with serviceName web and three replicas. Pods web-0, web-1 and web-2 have IPs 10.244.1.5, 10.244.2.8 and 10.244.1.9. Cluster DNS serves web.default.svc.cluster.local with the IPs of all ready Pods, and one record per Pod, such as web-1.web.default.svc.cluster.local pointing to 10.244.2.8. An ordinary Service would instead give one virtual IP. If web-1 is replaced, its record keeps the same name and points to the new IP">
+	<defs>
+		<linearGradient id="ch13-hd-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE NAME FOR THE SET, ONE NAME PER POD</text>
+
+	<!-- Objects -->
+	<rect x="20" y="34" width="220" height="80" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.4" />
+	<rect x="260" y="34" width="220" height="80" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2" />
+	<rect x="500" y="34" width="200" height="80" rx="10" fill="var(--dg-bg)" stroke="var(--dg-line)" stroke-width="1.2" stroke-dasharray="4 3" />
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="36" y="58">Headless Service web</text>
+		<text x="276" y="58">StatefulSet web</text>
+		<text x="516" y="58" fill="var(--dg-ink-2)">Compare: normal Service</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="36" y="80">clusterIP: None</text>
+		<text x="36" y="98">selector: app=web</text>
+		<text x="276" y="80">serviceName: web</text>
+		<text x="276" y="98">replicas: 3</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="516" y="80">one virtual IP</text>
+		<text x="516" y="98">kube-proxy picks a Pod</text>
+	</g>
+
+	<!-- Pods -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2">
+		<rect x="20" y="138" width="213" height="56" rx="8" />
+		<rect x="253" y="138" width="214" height="56" rx="8" />
+		<rect x="487" y="138" width="213" height="56" rx="8" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="126" y="160">Pod web-0</text>
+		<text x="360" y="160">Pod web-1</text>
+		<text x="593" y="160">Pod web-2</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="126" y="180">10.244.1.5 · Ready</text>
+		<text x="360" y="180">10.244.2.8 · Ready</text>
+		<text x="593" y="180">10.244.1.9 · Ready</text>
+	</g>
+
+	<!-- DNS records -->
+	<rect x="20" y="218" width="680" height="128" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2" />
+	<text x="36" y="242" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Records served by cluster DNS (Chapter 18)</text>
+	<rect x="28" y="294" width="664" height="22" rx="6" fill="url(#ch13-hd-grad)" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="36" y="266">web.default.svc.cluster.local</text>
+		<text x="36" y="286">web-0.web.default.svc.cluster.local</text>
+		<text x="36" y="330">web-2.web.default.svc.cluster.local</text>
+		<text x="300" y="266">→</text>
+		<text x="300" y="286">→</text>
+		<text x="300" y="330">→</text>
+		<text x="330" y="266">10.244.1.5, 10.244.2.8, 10.244.1.9</text>
+		<text x="330" y="286">10.244.1.5</text>
+		<text x="330" y="330">10.244.1.9</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-on-accent)">
+		<text x="36" y="309">web-1.web.default.svc.cluster.local</text>
+		<text x="300" y="309">→</text>
+		<text x="330" y="309">10.244.2.8</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="580" y="266">ready Pods only</text>
+	</g>
+
+	<text x="20" y="372" class="mono" font-size="10.5" fill="var(--dg-ink-2)">If web-1 is replaced, its record keeps the same name and points to the new Pod's IP.</text>
+</svg>

@@ -1,24 +1,716 @@
 ---
 title: "StatefulSets"
-summary: "When Pods need stable names, stable storage and ordered startup."
+summary: "A first-principles walkthrough of the controller for replicas that are not interchangeable: Pods with fixed names, their own DNS records, their own volumes, and a fixed order for starting, stopping and updating. It covers headless Services, volumeClaimTemplates, ordered and parallel Pod management, partitioned updates, the at-most-one rule behind a dead node, and the long list of things a StatefulSet leaves to you. Written so that you can tell when a StatefulSet is the right tool, run one with confidence, and know when an operator or a managed database is the better answer."
 chapter: 13
 duration: "2-3 hours"
 part: workloads
-status: outline
 ---
 
-## Stable network identity and headless Services
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import CattleVsNamed from '../../components/diagrams/ch13/CattleVsNamed.astro';
+import HeadlessDns from '../../components/diagrams/ch13/HeadlessDns.astro';
+import ClaimPerOrdinal from '../../components/diagrams/ch13/ClaimPerOrdinal.astro';
+import OrderedScaling from '../../components/diagrams/ch13/OrderedScaling.astro';
+import PartitionedUpdate from '../../components/diagrams/ch13/PartitionedUpdate.astro';
+import DeadNode from '../../components/diagrams/ch13/DeadNode.astro';
 
-_To be written._
+## When Replicas Are Not Interchangeable
 
-## volumeClaimTemplates
+Chapter 12 ended on one assumption: every Pod of a Deployment is **interchangeable**. Any Pod can be deleted and replaced by a new one with a new name and a new IP, and nothing is lost. That assumption is what lets a Deployment surge an extra Pod, remove whichever Pod it likes on a scale-down, and send traffic to any Pod through one Service. This chapter is about the workloads where the assumption is false.
 
-_To be written._
+A **stateful workload** is one whose replicas each hold something the others do not: their own slice of the data, their own role in a cluster, or their own place in a membership list. Replace one of them with a blank copy and the system notices. Clustered databases, message brokers, search engines and consensus systems are the usual examples.
 
-## Ordered and parallel Pod management
+### What etcd needs that a Deployment cannot give
 
-_To be written._
+Chapter 08 ran a three-member etcd cluster by hand. Look back at what each member needed, and compare it with what a Deployment would give it.
 
-## Running a database: what StatefulSets do and do not solve
+| etcd needs | Why | What a Deployment gives |
+|---|---|---|
+| **A fixed name** for each member | The `--initial-cluster` list names every member and its peer URL; members identify each other by those names | A random suffix, new on every replacement |
+| **Its own data directory** that survives a restart | The member's copy of the Raft log and its member ID live there; a member that comes back empty is a stranger to the others | Either no storage, or one volume shared by every Pod |
+| **A stable address** its peers can dial | The leader and followers connect to each other directly, not through a load balancer | One Service with one virtual IP that picks a random Pod |
+| **Care when changing membership** | Adding or removing members one at a time keeps a quorum (Chapter 08, sec 5) | Pods created and deleted in any order, several at once |
 
-_To be written._
+A load-balanced Service is the wrong tool for the third row. When member 2 sends log entries to member 3, it must reach member 3, not "some member". The same holds for a PostgreSQL replica that streams from its primary, or a Kafka broker that owns particular partitions.
+
+<Diagram caption="Same Pod template, two kinds of replica: interchangeable Pods behind one name, or numbered Pods with their own name, DNS record and disk">
+	<CattleVsNamed />
+</Diagram>
+
+### The four guarantees
+
+A **StatefulSet** is the workload controller for Pods that each need a lasting identity. It keeps N Pods running from one template, like a ReplicaSet, and adds four guarantees:
+
+- **Stable names.** Pods are numbered with an **ordinal** from 0 to N-1 and named `<statefulset>-<ordinal>`: `web-0`, `web-1`, `web-2`. A replacement for `web-1` is called `web-1` again.
+- **Stable network identity.** Each Pod gets its own DNS name through a **headless Service**, such as `web-1.web.default.svc.cluster.local`, which always points to whichever Pod currently holds that name (sec 2).
+- **Stable storage.** Each ordinal gets its own PersistentVolumeClaim, created from a template, and every Pod with that ordinal mounts the same claim (sec 3).
+- **Order.** By default, Pods are created one at a time from 0 upwards and removed from the top down, and updates also go from the highest ordinal to the lowest (secs 4 and 5).
+
+<p class="analogy">Think of a string quartet. If the second violinist falls ill, the stand-in does not sit in any free chair. They take the second violin's chair and play the second violin part from the music already on that stand. The player changed; the seat, the part and the sheet music did not.</p>
+
+### The object, in one manifest
+
+Here is the example this chapter uses throughout: a headless Service and a three-replica StatefulSet. Each Pod runs nginx, and an init container appends one line to the Pod's own volume every time the Pod starts, so you can see which Pod wrote what, and when.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  clusterIP: None              # headless: no virtual IP; DNS returns Pod IPs
+  selector:
+    app: web
+  ports:
+  - name: http
+    port: 80
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: web
+spec:
+  serviceName: web             # the headless Service that gives Pods DNS names
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web               # must satisfy the selector, as in Chapter 12
+    spec:
+      terminationGracePeriodSeconds: 10
+      initContainers:
+      - name: record-boot
+        image: busybox:1.36
+        command:
+        - sh
+        - -c
+        - 'echo "$(date -u +%H:%M:%S) $(hostname) started" >> /data/index.html'
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      containers:
+      - name: nginx
+        image: nginx:1.27
+        ports:
+        - name: http
+          containerPort: 80
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
+        volumeMounts:
+        - name: data
+          mountPath: /usr/share/nginx/html
+  volumeClaimTemplates:        # one PVC per ordinal: data-web-0, data-web-1, ...
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 1Gi
+```
+
+Four fields are new compared with a Deployment: `serviceName` and `volumeClaimTemplates`, shown above, and `podManagementPolicy` and `updateStrategy`, left at their defaults. Each gets its own section. Notice also what is missing: there is no `maxSurge`. Sec 5 explains why a StatefulSet can never surge.
+
+#### Most of the spec is fixed at creation
+
+A Deployment lets you change almost anything except its selector. A StatefulSet is stricter. After creation you can change `replicas`, the Pod `template`, `updateStrategy`, `minReadySeconds`, the claim retention policy (sec 3) and a few other fields; the API server rejects changes to the rest, including `serviceName`, `selector`, `podManagementPolicy` and `volumeClaimTemplates`. Each of those decisions is built into the identity of Pods and disks that already exist, so changing them in place would break the promises above. Choose them carefully on day one. Sec 3 shows the workaround for the one people most often want to change, the volume size.
+
+<Takeaway>
+
+A Deployment assumes any Pod can replace any other. Clustered and stateful software breaks that assumption: each replica needs a fixed name, its own data and an address its peers can reach. A StatefulSet keeps N Pods from one template and adds stable names, stable DNS, stable storage and a fixed order.
+
+</Takeaway>
+
+## Stable Network Identity
+
+A Pod's **network identity** in a StatefulSet is the pair of its name and a DNS record built from that name. The IP address is not part of it. IPs still come and go with each new Pod (Chapter 15); the name is what stays.
+
+### Ordinal names
+
+The controller names each Pod `<statefulset name>-<ordinal>` and sets the Pod's hostname to the same value, so `hostname` inside `web-1` prints `web-1`. It also adds a label, `statefulset.kubernetes.io/pod-name: web-1`, to each Pod. That label is handy when you need a Service that targets exactly one member, for example to expose only the primary of a database.
+
+Because the name is fixed, two Pods with the same name cannot exist at once: names are unique within a namespace, and the API server refuses to create a second `web-1` while the first object exists. Hold on to that fact. It is the reason updates cannot surge (sec 5) and the root of the at-most-one rule (sec 7).
+
+### The headless Service
+
+A normal Service has a **ClusterIP**: one virtual IP, and kube-proxy spreads connections across the ready Pods behind it (Chapter 17). That is what stateless clients want, and exactly what a peer in a cluster does not want.
+
+A **headless Service** is a Service with `clusterIP: None`. It gets no virtual IP and kube-proxy ignores it. It still has a selector, so the EndpointSlice controller still tracks which Pods match and which are ready. Cluster DNS then answers in a different way:
+
+- **The Service name** (`web.default.svc.cluster.local`) resolves to the IPs of all ready Pods, one A record each, instead of one virtual IP. The client gets the whole list and chooses for itself.
+- **Each Pod gets its own name.** When a Pod has a hostname and a `subdomain` that matches a headless Service in the same namespace, DNS publishes `<hostname>.<subdomain>.<namespace>.svc.cluster.local`. The StatefulSet controller sets the subdomain to `serviceName` for you.
+
+So with `serviceName: web` in namespace `default`, the three Pods are reachable as `web-0.web`, `web-1.web` and `web-2.web` from inside the same namespace, and by their full names from anywhere in the cluster. Chapter 18 covers how these records are built, search paths and SRV records.
+
+<Diagram caption="A headless Service has no virtual IP: the Service name returns every ready Pod, and each Pod has a name of its own">
+	<HeadlessDns />
+</Diagram>
+
+<Callout title="The StatefulSet does not create the Service" kind="warn">
+<code>serviceName</code> only names the Service; you must create it yourself, headless, in the same namespace, with a selector that matches the Pods. If it is missing, the Pods still start, but no per-Pod DNS records exist and peers fail to find each other. It is common to add a second, ordinary Service with a ClusterIP for clients that just want "any member", next to the headless one used for peer traffic.
+</Callout>
+
+### A replacement keeps the name, not the IP
+
+Delete `web-1` and the controller creates a new Pod called `web-1`. It has a new UID, and it may land on another node with a different IP. For its peers, nothing that matters changes: they connect to `web-1.web`, and once the new Pod is ready, DNS points that name at the new IP.
+
+Two details catch people out:
+
+- **Not ready means not in DNS.** By default the per-Pod record, like the Service-wide one, only exists while the Pod is ready. That is right for clients, but some clustered software must resolve its peers before any of them is ready, because becoming ready requires talking to the peers. For a headless Service used only for peer discovery, set `publishNotReadyAddresses: true` so records exist as soon as the Pods have IPs.
+- **Clients cache.** Software that resolves a name once at start-up and keeps the IP for ever will keep dialling the old address after a replacement. DNS resolvers also cache failed lookups for a short time, so a lookup made just before a Pod became ready can keep failing for a while afterwards. Prefer clients that resolve again when they reconnect.
+
+<Takeaway>
+
+Pods are named `<set>-<ordinal>`, and a headless Service (`clusterIP: None`, named in `serviceName`) gives each one a DNS name such as `web-1.web.default.svc.cluster.local`. The name survives replacement; the IP does not. You create the headless Service yourself, and by default only ready Pods appear in DNS.
+
+</Takeaway>
+
+## Stable Storage
+
+The second identity a replica needs is its data. A **PersistentVolumeClaim** (PVC) is a request for storage: a size, an access mode and a StorageClass. A **PersistentVolume** (PV) is the actual disk that satisfies it, usually created on demand by a provisioner. Chapter 21 covers this whole layer. Here we need only one idea: a Pod refers to a claim by name, and the claim outlives the Pod.
+
+### volumeClaimTemplates
+
+A Deployment's Pod template can mount a PVC, but every Pod from that template mounts the **same** claim. With `ReadWriteOnce` storage that only works for one replica on one node (Chapter 12, sec 5).
+
+A StatefulSet adds **`volumeClaimTemplates`**: a list of PVC templates. For each ordinal, the controller creates one PVC per template, named `<template name>-<statefulset name>-<ordinal>`. In the example, the template `data` produces `data-web-0`, `data-web-1` and `data-web-2`, and each Pod's volume called `data` is pointed at the claim with its own ordinal.
+
+<Steps>
+
+1. **The controller creates the claim first.** Before creating `web-0`, it checks whether `data-web-0` exists, and creates it from the template if not.
+2. **The claim waits for a node.** Most StorageClasses use `volumeBindingMode: WaitForFirstConsumer`, so the disk is not provisioned until the scheduler has picked a node for the Pod; the disk is then created where that node can reach it. The Pod shows `Pending` until this is done.
+3. **The Pod starts with the disk mounted.** The kubelet attaches and mounts the volume, then starts the containers.
+4. **The Pod is deleted; the claim is not.** Deleting the Pod, for any reason, leaves `data-web-0` and its PV untouched.
+5. **The replacement finds the claim by name.** The new `web-0` asks for `data-web-0` again, which already exists and is bound, so it gets the same data.
+
+</Steps>
+
+<Diagram caption="One claim per ordinal: the replacement web-1 has a new UID and maybe a new node, but mounts the same data-web-1">
+	<ClaimPerOrdinal />
+</Diagram>
+
+This link by name is what makes a StatefulSet useful for databases. The Pod is disposable, as always in Kubernetes. The identity, made of a name and a claim, is not.
+
+### Scaling down keeps the claims
+
+Scale `web` from 3 to 1 and the controller removes `web-2` and then `web-1`. Their claims, `data-web-2` and `data-web-1`, stay. Scale back to 3 and the new `web-1` and `web-2` mount their old claims and find their old data.
+
+This default is deliberately cautious. A scale-down is easy to do by accident, and Kubernetes should never delete a database's disk on a guess. It also means that **storage you no longer use keeps costing money** until you delete the claims yourself, and that a member you meant to retire can come back with stale data if someone scales up again months later.
+
+### persistentVolumeClaimRetentionPolicy
+
+You can change that default with `spec.persistentVolumeClaimRetentionPolicy`, which has two fields:
+
+| Field | Applies when | `Retain` (default) | `Delete` |
+|---|---|---|---|
+| `whenDeleted` | The StatefulSet itself is deleted | Claims are kept | Claims are deleted after their Pods |
+| `whenScaled` | Replicas are reduced | Claims of removed ordinals are kept | Claims of removed ordinals are deleted |
+
+```yaml
+spec:
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Delete
+```
+
+The policy works through owner references and the garbage collector from Chapter 09: with `Delete`, the controller makes the StatefulSet or the Pod an owner of the claim, so the claim goes when its owner goes. The feature has been on by default since Kubernetes 1.27 and is stable as of 1.32.
+
+Two limits are worth knowing. The policy only covers deleting the StatefulSet and scaling it down; a Pod that is deleted, evicted or lost with its node never takes its claim with it. And deleting a claim usually deletes the data: dynamically provisioned PVs normally have the reclaim policy `Delete`, so the disk itself is destroyed (Chapter 21). Read `whenScaled: Delete` as "scaling down erases data", because it does.
+
+### Changing the volume size
+
+`volumeClaimTemplates` is one of the fixed fields, so you cannot grow `1Gi` to `10Gi` by editing the StatefulSet. If the StorageClass allows expansion, the usual procedure is:
+
+<Steps>
+
+1. **Grow each existing claim** by editing `spec.resources.requests.storage` on `data-web-0`, `data-web-1` and so on, and wait for each resize to finish.
+2. **Delete the StatefulSet but keep its Pods** with `kubectl delete statefulset web --cascade=orphan`. The Pods keep running with no owner.
+3. **Create the StatefulSet again** with the new size in its template. It adopts the running Pods, because they match its selector and carry the right names, and any new ordinal gets the new size.
+
+</Steps>
+
+### The zone trap
+
+Most cloud block storage is **zonal**: an EBS volume on AWS lives in one availability zone and can only be attached to a node in that zone. When `data-web-1` is first provisioned in zone `a`, its PV records node affinity that says "zone `a` only", and every future `web-1` is tied to zone `a` for as long as the claim exists.
+
+That is fine until zone `a` has no room, or no nodes at all because a node group or a Karpenter pool was changed. Then `web-1` stays `Pending` with a scheduling event about a **volume node affinity conflict**, while nodes in other zones sit idle. The scheduler is not broken: the data really is in zone `a`. Spread the replicas across zones from the start with topology spread constraints (Chapter 10), keep spare capacity in every zone that holds a claim, and read Chapter 21 for how binding works and Chapter 36 for how EBS and EFS behave on EKS. Sec 7 shows a small version of the same trap in kind, where local-path volumes are pinned to one node.
+
+<Takeaway>
+
+`volumeClaimTemplates` creates one claim per ordinal, named `<template>-<set>-<ordinal>`, and every Pod with that ordinal mounts it. Deleting a Pod never deletes its claim, and scaling down keeps claims unless `whenScaled: Delete` is set. The template is fixed after creation, and zonal disks pin each ordinal to a zone.
+
+</Takeaway>
+
+## Ordered Startup and Shutdown
+
+The third guarantee is order. `spec.podManagementPolicy` controls how the controller creates and removes Pods when the replica count changes. It has two values, and it cannot be changed after creation.
+
+### OrderedReady, the default
+
+With **`OrderedReady`**, scaling follows three rules:
+
+- **Up in order.** Pods are created from ordinal 0 upwards, and each Pod is created only when every Pod before it is Running and Ready.
+- **Down in reverse.** Pods are removed from the highest ordinal downwards, and each removal waits until the Pod above it has completely shut down.
+- **Predecessors must be healthy.** Before the controller creates or removes a Pod, all Pods with lower ordinals must be Running and Ready.
+
+<Steps>
+
+1. **Create `web-0`** and its claim. Wait until `web-0` is Running and its readiness probe passes.
+2. **Create `web-1`.** Wait until it is ready too.
+3. **Create `web-2`.** When it is ready, the StatefulSet reports `3/3`.
+4. **On a scale-down to 1,** delete `web-2`, wait for its graceful termination to finish (Chapter 11, sec 9), then delete `web-1`.
+
+</Steps>
+
+<Diagram caption="OrderedReady scales up from 0, one ready Pod at a time, and scales down from the top; the claims stay">
+	<OrderedScaling />
+</Diagram>
+
+Why order? Many clustered systems are designed around a first member that starts the cluster and later members that join it. With ordered start-up, `web-0` can safely assume it is first, and `web-1` can assume `web-0` already exists and is ready to accept it. On the way down, removing the newest members first means the oldest, often the founding member or the primary, goes last.
+
+### What blocks the order
+
+Ordering is only as good as the readiness probe, because readiness is the signal the controller waits for. That leads to three common stalls:
+
+- **A Pod that never becomes ready stops everything behind it.** If `web-1` crash-loops, `web-2` is never created. `kubectl get statefulset` shows `1/3`, and no error says why; you have to find the lowest Pod that is not ready.
+- **A Pod that fails later stops scaling too.** If `web-0` becomes unready while you scale from 3 to 5, the controller does not create `web-3` until `web-0` is ready again. The same rule holds up a scale-down.
+- **Some software cannot become ready alone.** An etcd member started with a three-member `--initial-cluster` waits for its peers before it can serve. If its readiness probe needs a working cluster, `web-0` never becomes ready, so `web-1` is never created: a deadlock. The fixes are a probe that only checks that the process is up, `publishNotReadyAddresses: true` on the headless Service so peers can find each other early, or the `Parallel` policy.
+
+### Parallel
+
+With **`Parallel`**, the controller creates or deletes all the Pods it needs at once, without waiting for any of them to become ready. Names, DNS records and claims work exactly as before; only the waiting goes away.
+
+Use `Parallel` when the software does its own coordination and only needs stable names and disks, as many distributed databases and caches do: they discover their peers and agree on membership themselves. It also makes large StatefulSets start much faster, because a 50-replica set under `OrderedReady` waits for 50 readiness checks in a row.
+
+`podManagementPolicy` affects scaling only. Updates follow `updateStrategy`, described next, whichever policy you chose.
+
+<Callout title="Deleting a StatefulSet is not ordered">
+The ordering rules apply to scaling. <code>kubectl delete statefulset web</code> deletes the Pods with no guaranteed order. If the software needs an orderly shutdown, scale to 0 first, wait for the Pods to go, and then delete the StatefulSet.
+</Callout>
+
+<Takeaway>
+
+`OrderedReady` creates Pods from 0 upwards, each after the previous one is ready, and removes them from the top down. A Pod that never becomes ready blocks everything after it, so the readiness probe decides whether ordering helps or deadlocks. `Parallel` keeps the names and storage but drops the waiting.
+
+</Takeaway>
+
+## Updating a StatefulSet
+
+When you change the Pod template, the StatefulSet records the new template as a new **revision** and starts replacing Pods. It stores revisions in **ControllerRevision** objects rather than in ReplicaSets, and each Pod carries a `controller-revision-hash` label naming the revision it was built from. The status shows `currentRevision` and `updateRevision`; when the update is complete, they are equal.
+
+`spec.updateStrategy.type` has two values: `RollingUpdate`, the default, and `OnDelete`. Here are the three shapes you will meet, each explained below:
+
+<CodeTabs labels={['RollingUpdate', 'Partitioned', 'OnDelete']}>
+
+```yaml
+spec:
+  updateStrategy:
+    type: RollingUpdate        # the default: every Pod, highest ordinal first
+```
+
+```yaml
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: 2             # only ordinals 2 and above get the new template
+```
+
+```yaml
+spec:
+  updateStrategy:
+    type: OnDelete             # nothing changes until you delete a Pod yourself
+```
+
+</CodeTabs>
+
+### RollingUpdate: one Pod at a time, from the top
+
+A Deployment's rolling update creates new Pods beside old ones and then removes old ones. A StatefulSet cannot do that, because the new `web-2` needs the old `web-2`'s name and, with `ReadWriteOnce` storage, its disk. So the order is always **delete first, then create**:
+
+<Steps>
+
+1. **Pick the highest ordinal** whose Pod is not on the new revision, here `web-2`.
+2. **Delete it** and wait for it to terminate.
+3. **Create `web-2` from the new template.** It mounts `data-web-2` again.
+4. **Wait until it is Running and Ready.** Then move on to `web-1`, then `web-0`.
+
+</Steps>
+
+There is no surge, and by default exactly one Pod is down at any moment during an update. Going from the highest ordinal down means the newest member goes first; in many setups `web-0` is the primary or the founding member, so it is replaced last, after every other member has shown that the new version works.
+
+`minReadySeconds` works as in Chapter 12: a new Pod must stay ready that long before the controller moves on. `kubectl rollout status`, `rollout history`, `rollout undo` and `rollout restart` all work on StatefulSets.
+
+### partition: staged and canary updates
+
+`spec.updateStrategy.rollingUpdate.partition` is a number. During a rolling update, only Pods with an ordinal **greater than or equal to** the partition move to the new revision. Pods below it stay on the old revision, and if one of them is deleted, the controller recreates it from the **old** template. The default partition is 0, which means "update everything".
+
+This gives you a staged rollout without a second StatefulSet:
+
+<Steps>
+
+1. **Set the partition to the replica count** (4 for four replicas), then change the template. A new revision is recorded but no Pod changes.
+2. **Lower the partition to 3.** Only `web-3` is replaced. Watch it: logs, metrics, replication lag.
+3. **Lower it to 2,** and so on, as confidence grows.
+4. **Set it to 0** to finish. The remaining Pods are updated from the highest ordinal down.
+
+</Steps>
+
+<Diagram caption="A staged update: Pods at or above the partition run the new template, Pods below it keep the old one">
+	<PartitionedUpdate />
+</Diagram>
+
+Compare this with the replica-ratio canary in Chapter 12, sec 7. There, the canary was a separate Deployment and traffic was split by Pod count. Here, the canary is a real member of the cluster, with its own data, doing its normal share of the work. For a database upgrade that is often the only honest test: run one member on the new version, inside the real cluster, and watch.
+
+### maxUnavailable
+
+`spec.updateStrategy.rollingUpdate.maxUnavailable` lets a rolling update replace more than one Pod at a time, which shortens updates of large sets. It was added in Kubernetes 1.24 as an alpha feature behind the `MaxUnavailableStatefulSet` feature gate, and while the gate is off the field has no effect. Check the documentation for your cluster's version before relying on it; managed services usually do not let you turn on alpha features at all.
+
+### OnDelete: you choose when
+
+With **`OnDelete`**, changing the template records a new revision and does nothing else. A Pod moves to the new template only when you delete it. This suits software where the safe order depends on runtime state, for example "update the replicas, then hand the primary role to an updated replica, then update the old primary". The controller cannot know which Pod is the primary; you or an operator (sec 8) can.
+
+### A broken update gets stuck, and needs a hand
+
+Push a bad image with the default settings and the controller deletes `web-2`, creates it from the new template, and waits for it to become ready. It never does. The update stops there, which is good: `web-0` and `web-1` keep running the old version.
+
+The surprise comes when you fix it. Revert the template, with `kubectl rollout undo statefulset/web` or by applying the old manifest, and **`web-2` stays broken**. Under `OrderedReady`, the controller does not act while a Pod is not ready, and that includes replacing the broken Pod with the reverted template. The fix is manual, and the Kubernetes documentation describes it:
+
+<Steps>
+
+1. **Revert the template** to a known-good version.
+2. **Delete the stuck Pod** with `kubectl delete pod web-2`. The controller recreates it from the current template, which is now the good one.
+3. **Repeat for any other Pod** that was already moved to the bad revision, highest ordinal first.
+
+</Steps>
+
+<Callout title="Rule of thumb: rehearse a rollback" kind="warn">
+With a Deployment, <code>rollout undo</code> is usually all it takes. With a StatefulSet, also delete the Pods stuck on the bad revision. And remember that undo restores the template, never the data: if the bad version had already changed the on-disk format in <code>data-web-2</code>, the old version may refuse to start on it. Read the software's release notes on downgrades before you upgrade.
+</Callout>
+
+<Takeaway>
+
+A rolling update replaces Pods one at a time from the highest ordinal down, deleting each before creating its replacement, because the name and the disk cannot be in two places at once. `partition` holds lower ordinals back for staged and canary updates, `OnDelete` hands the timing to you, and a stuck update needs the template reverted and the stuck Pod deleted.
+
+</Takeaway>
+
+## Hands-On: Identity and Data in kind
+
+You need `kind` and `kubectl`. Everything here runs on a throwaway single-node cluster.
+
+```bash
+kind create cluster --name ch13
+kubectl get storageclass
+# NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+# standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  1m
+```
+
+kind ships a default StorageClass called `standard`, backed by the local-path provisioner: each PV is a directory on the node's disk. That is enough to see everything in this chapter. Save the manifest from sec 1 as `web.yaml`.
+
+### 1. Watch ordered start-up
+
+Open a second terminal to watch the Pods, then create the objects in the first:
+
+```bash
+# Terminal 2
+kubectl get pods -l app=web -w
+
+# Terminal 1
+kubectl apply -f web.yaml
+kubectl rollout status statefulset/web
+```
+
+Terminal 2 shows `web-0` pass through `Pending`, `Init:0/1`, `PodInitializing` and `Running`, and only once it is `1/1` does `web-1` appear. The exact lines vary; the order does not. Now look at the claims:
+
+```bash
+kubectl get pvc -l app=web
+# NAME         STATUS   VOLUME        CAPACITY   ACCESS MODES   STORAGECLASS   ...
+# data-web-0   Bound    pvc-1c0e...   1Gi        RWO            standard
+# data-web-1   Bound    pvc-5b7a...   1Gi        RWO            standard
+# data-web-2   Bound    pvc-9f2d...   1Gi        RWO            standard
+```
+
+The claims carry the StatefulSet's selector labels, which is why `-l app=web` finds them.
+
+### 2. Reach one Pod by name
+
+```bash
+kubectl get svc web
+# NAME   TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE
+# web    ClusterIP   None         <none>        80/TCP    1m
+
+kubectl run probe --rm -i --restart=Never --image=curlimages/curl -- curl -s http://web-1.web
+# 09:14:07 web-1 started
+```
+
+`CLUSTER-IP` is `None`, so the Service is headless. The DNS search path expands `web-1.web` to `web-1.web.default.svc.cluster.local`, which points straight at the Pod. The line you get back was written by `web-1`'s init container to `web-1`'s own volume. Your times will differ.
+
+### 3. Delete a Pod: same name, same data
+
+```bash
+kubectl get pod web-1 -o jsonpath='{.metadata.uid}{"  "}{.status.podIP}{"\n"}'
+# 2b4f9a3e-...  10.244.0.7
+
+kubectl delete pod web-1
+kubectl rollout status statefulset/web
+
+kubectl get pod web-1 -o jsonpath='{.metadata.uid}{"  "}{.status.podIP}{"\n"}'
+# 8e01c7d2-...  10.244.0.10
+
+kubectl run probe --rm -i --restart=Never --image=curlimages/curl -- curl -s http://web-1.web
+# 09:14:07 web-1 started
+# 09:21:42 web-1 started
+```
+
+A new UID, usually a new IP, and the same name. The file now has two lines: the old one survived on `data-web-1`, and the new Pod's init container added its own. DNS followed the Pod to its new IP with no change on your side.
+
+### 4. Scale down and up: the claim is reused
+
+```bash
+kubectl scale statefulset web --replicas=1
+kubectl get pods -l app=web        # web-2 goes first, then web-1
+kubectl get pvc -l app=web         # still three claims
+
+kubectl scale statefulset web --replicas=3
+kubectl rollout status statefulset/web
+kubectl run probe --rm -i --restart=Never --image=curlimages/curl -- curl -s http://web-2.web
+# 09:14:13 web-2 started
+# 09:25:30 web-2 started
+```
+
+`web-2` was gone for a while and came back with its history, because `data-web-2` was waiting for it.
+
+### 5. A partitioned update
+
+Hold back everything below `web-2`, then change the image:
+
+```bash
+kubectl patch statefulset web -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":2}}}}'
+kubectl set image statefulset/web nginx=nginx:1.28
+kubectl get pods -l app=web -o 'custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image'
+# NAME    IMAGE
+# web-0   nginx:1.27
+# web-1   nginx:1.27
+# web-2   nginx:1.28
+```
+
+Give `web-2` a few seconds to be replaced before you read the images. Delete `web-0` now and it comes back on `nginx:1.27`, because it is below the partition. Then finish the rollout, and watch `web-1` go before `web-0`:
+
+```bash
+kubectl patch statefulset web -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}'
+kubectl rollout status statefulset/web
+```
+
+### 6. Break it, then unstick it
+
+```bash
+kubectl set image statefulset/web nginx=nginx:no-such-tag
+kubectl get pods -l app=web
+# NAME    READY   STATUS             RESTARTS   AGE
+# web-0   1/1     Running            0          3m
+# web-1   1/1     Running            0          3m
+# web-2   0/1     ImagePullBackOff   0          40s
+```
+
+Only `web-2` was touched, and the update waits on it for ever. Now revert, and look again:
+
+```bash
+kubectl rollout undo statefulset/web
+kubectl get pods -l app=web        # web-2 is still in ImagePullBackOff
+kubectl delete pod web-2
+kubectl rollout status statefulset/web
+```
+
+After the delete, `web-2` comes back on `nginx:1.28` and the rollout completes. The multi-node exercise in sec 7 uses a separate cluster, so clean this one up:
+
+```bash
+kind delete cluster --name ch13
+```
+
+<Takeaway>
+
+On a real cluster you can watch Pods start one by one, reach a single Pod through its DNS name, delete it and get the same name and data back, scale down and up and see the claim reused, update one ordinal at a time with a partition, and unstick a broken update by reverting and deleting the stuck Pod.
+
+</Takeaway>
+
+## At Most One: Failures and Force Deletion
+
+The guarantees so far describe the normal path. The most important StatefulSet behaviour shows up when a node fails, and it surprises almost everyone the first time.
+
+### The rule
+
+A StatefulSet promises **at most one** Pod per identity. There is never a moment when two Pods called `web-1` both run, both answer to `web-1.web` and both write to `data-web-1`. For a database member, two copies with one identity is the worst outcome there is: two primaries accepting writes, two Raft members voting with the same ID, or two processes writing to one filesystem. The damage is silent, and often permanent.
+
+The controller keeps this promise simply. It creates a new `web-1` only after the old `web-1` object has been **removed from the API**, and the API removes a Pod only once the kubelet confirms its containers have stopped (Chapter 11, sec 9). A Deployment's replacement has a new name, so it can start at once. A StatefulSet's replacement has to wait for that confirmation.
+
+### When the node dies
+
+Now take a node that loses power or network. Chapter 11 traced what happens to its Pods: the node's `Ready` condition becomes `Unknown`, the node is tainted unreachable, and after the default 300-second toleration the Pods are evicted. Eviction sets a deletion timestamp, but the kubelet that would confirm the stop cannot be reached. So `web-1` sits in `Terminating`, in the API, possibly for ever.
+
+The StatefulSet controller sees an object called `web-1` that still exists. It cannot create another, and it does not try. The Pod from the dead node is not replaced, even though healthy nodes have room for it.
+
+<Diagram caption="The controller cannot tell a dead node from a cut cable, so it will not start a second web-1 while the first still exists">
+	<DeadNode />
+</Diagram>
+
+This is not a bug. From the control plane, "node-a lost power" and "node-a lost its network link but is still running `web-1` and writing to its disk" look exactly the same. Only the second is dangerous, and the controller has no way to tell them apart. So it waits for someone who can.
+
+### The ways out
+
+In order of safety:
+
+- **Bring the node back.** If it was a network blip or a reboot, the kubelet reconnects, finishes stopping the Pod and confirms. The controller then creates `web-1` again.
+- **Confirm the node is really off, then say so.** Once you have checked, through the cloud console or the hypervisor, that the machine is stopped, tell Kubernetes. Add the out-of-service taint, `kubectl taint nodes node-a node.kubernetes.io/out-of-service=nodeshutdown:NoExecute`, and the control plane force-deletes the Pods on that node and detaches their volumes, so replacements can start elsewhere. Deleting the Node object also removes its Pods, and in a cloud the node controller does that by itself once the instance is gone.
+- **Force-delete the Pod.** `kubectl delete pod web-1 --grace-period=0 --force` removes the object at once without waiting for anyone, and the controller starts a new `web-1` immediately.
+
+<Callout title="Force deletion breaks the one promise that matters" kind="warn">
+A force delete tells the API to forget the Pod; it does not stop the machine. If node-a is still running, you now have two <code>web-1</code>s: the old one, still writing to its disk, and the new one with the same name and identity. Network-attached volumes usually cannot attach to a second node while the first holds them, which may save you, but not every storage system enforces that, and the network identity is duplicated either way. Force-delete a StatefulSet Pod only when you are certain its node is off.
+</Callout>
+
+### Try it: a lost node and a pinned volume
+
+This optional exercise needs a kind cluster with two workers. It shows both the waiting and the storage trap from sec 3.
+
+```yaml
+# kind-multi.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+```
+
+```bash
+kind create cluster --name ch13-multi --config kind-multi.yaml
+kubectl apply -f web.yaml
+kubectl rollout status statefulset/web
+kubectl get pods -l app=web -o wide          # note which worker runs web-1
+
+docker stop ch13-multi-worker                # use the node that runs web-1
+kubectl get nodes -w                         # that node goes NotReady
+```
+
+Wait a little over five minutes and `web-1` shows `Terminating`. No new `web-1` appears, even though the other worker is healthy. Now tell Kubernetes the node is off:
+
+```bash
+kubectl taint nodes ch13-multi-worker node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+kubectl get pods -l app=web -o wide
+kubectl describe pod web-1                   # read the scheduling events
+```
+
+The old `web-1` disappears and a new one is created, but it stays `Pending`, and its events mention a volume node affinity conflict. `data-web-1` is a directory on the stopped worker's disk, and its PV may only be used on that node. This is the zone trap in miniature: the controller did its job, and the data simply cannot follow. Start the worker with `docker start ch13-multi-worker`, remove the taint by running the same `kubectl taint` command with a `-` on the end, and `web-1` runs again. Then `kind delete cluster --name ch13-multi`.
+
+<Takeaway>
+
+A StatefulSet never runs two Pods with one identity, so it replaces a Pod only once the API confirms the old one is gone. On a dead node that confirmation never comes, and the Pod is not replaced. Recover by bringing the node back, or by confirming it is off and marking it out of service. Force deletion is the last resort, because it can create the very duplicate the rule exists to prevent.
+
+</Takeaway>
+
+## What a StatefulSet Does Not Do
+
+A StatefulSet is a building block. It gives each replica a name, an address, a disk and a place in line. It knows nothing about the software inside, and everything that makes a database actually work as a cluster is the software's job, or yours.
+
+| A clustered database needs | Does a StatefulSet do it? | Who does |
+|---|---|---|
+| **Replication** of data between members | No. Each new Pod starts with an empty disk | The software, configured by you (streaming replication, Raft, and so on) |
+| **Leader or primary election** | No. `web-0` is not special to the controller | The software, or an operator |
+| **Failover** when the primary dies | No. It waits for the dead Pod to go (sec 7) | The software or an operator promotes a replica |
+| **Membership changes** on scale-up or scale-down | No. A new `web-3` is just a new Pod | You or an operator, for example `etcdctl member add` before scaling up |
+| **Moving data** when members are added or removed | No | The software's rebalancing, or an operator |
+| **Backups and restores** | No. A retained claim is not a backup | Backup tooling, volume snapshots (Chapter 21), or an operator |
+| **Safe version upgrades** | Only ordering and a partition | Release notes, a rehearsed procedure, or an operator |
+
+The scale-down row is the one that loses data. Scale an etcd StatefulSet from 3 to 1 and the controller simply deletes two Pods. etcd still believes it has three members, two of them now missing, and one member out of three is not a quorum (Chapter 08, sec 5). The cluster stops accepting writes. The correct procedure removes the members from etcd first and scales down afterwards, and the StatefulSet cannot do that ordering for you.
+
+#### Why the gap is a deliberate design, not a detail
+
+Kubernetes could have tried to understand databases. It does not, because every clustered system has its own rules for joining, leaving, electing and recovering, and a generic controller that guessed wrongly would lose data. So the StatefulSet does the part that is the same for everyone, identity and storage, and leaves the rest to software that knows the application. That software has a name in Kubernetes.
+
+### Operators
+
+An **operator** is a custom controller, with its own custom resource, that encodes how to run one particular piece of software (Chapter 29). You write something like "a PostgreSQL cluster with 3 instances, backed up to this bucket every night", and the operator creates the Pods and claims, sets up replication, watches the primary, promotes a replica when the primary fails, runs backups and performs upgrades in the right order.
+
+Many operators create StatefulSets underneath and add the missing knowledge on top. Some have moved away from them: CloudNativePG manages PostgreSQL Pods and claims directly, and Strimzi replaced StatefulSets with its own Pod-set resource for Kafka, because both wanted finer control over which Pod changes when.
+
+### Managed databases
+
+The other answer is not to run the database in Kubernetes at all. A managed service such as Amazon RDS or Aurora handles replication, failover, backups, patching and storage growth, and your Pods connect to it like any other client. For many teams the honest comparison is not "StatefulSet or operator" but "a team that runs databases, or a bill from a cloud provider". Running stateful systems well in Kubernetes is possible and common; it is also real work that someone must own, at 3 a.m. included.
+
+<Takeaway>
+
+A StatefulSet provides identity, storage and order, and nothing else: no replication, election, failover, membership changes, rebalancing or backups. Operators add that application-specific knowledge on top, and managed databases take the whole problem out of your cluster.
+
+</Takeaway>
+
+## Choosing: StatefulSet, Deployment with a PVC, or Operator
+
+There are four common ways to run something that keeps data, and each fits a different shape of problem.
+
+| | Deployment + one PVC | StatefulSet | Operator | Managed service |
+|---|---|---|---|---|
+| **Replicas that hold data** | One (RWO), or many sharing one RWX volume | Many, each with its own claim | Many, managed for you | Many, outside the cluster |
+| **Pod names and DNS** | Random; one Service | `web-0`, `web-0.web` | Usually StatefulSet-style | An endpoint from the provider |
+| **Order of start and stop** | None | Ordinal order, or parallel | Whatever the software needs | Not your concern |
+| **Updates** | `Recreate` for RWO, with downtime | One Pod at a time from the top, with partition | Software-aware, often with a switchover | The provider's maintenance windows |
+| **Replication and failover** | None | None | Yes | Yes |
+| **Backups** | Yours | Yours | Usually built in | Built in |
+| **What you operate** | Little | The database itself, by hand | The operator, plus the database | Almost nothing |
+| **Typical fit** | A single-instance tool with a small disk | Software that clusters itself, or your own stateful service | Production databases and brokers in Kubernetes | Production databases, when you can use one |
+
+### Decision guidance
+
+- **One replica, and a few minutes of downtime on restart is fine?** A Deployment with one replica, a PVC and `strategy: Recreate` is simple and works: an internal wiki, a small CI cache, a single-node tool. A one-replica StatefulSet works too, adds a stable name, and on a node failure it will not start a second copy, which a Deployment may.
+- **Several replicas, each with its own data, and software that clusters itself?** Use a StatefulSet. etcd, ZooKeeper, Consul, Elasticsearch, Cassandra and similar systems are designed for exactly this, and many Helm charts for them use StatefulSets.
+- **A production database you must run in Kubernetes?** Use a mature operator for it. You still need everything in this chapter, because the operator is built on it and its failures look like these.
+- **A production database, and a choice?** Weigh a managed service seriously, and keep Kubernetes for the stateless parts, where it does its best work.
+- **Many replicas that share files?** Neither StatefulSets nor per-Pod claims help here. You need storage that supports `ReadWriteMany`, such as EFS on AWS (Chapter 36), and a Deployment is usually enough.
+
+<Callout title="Rule of thumb" kind="ok">
+Ask: "if I replace this replica with a blank copy, does anything break?" If not, use a Deployment. If yes, use a StatefulSet. If yes, and recovering needs judgement about replication or failover, use an operator or a managed service.
+</Callout>
+
+<Takeaway>
+
+A StatefulSet is for replicas that are not interchangeable: each has a fixed ordinal name, a DNS record through a headless Service, and its own claim from `volumeClaimTemplates`. Pods are created, removed and updated in ordinal order, with `partition` for staged rollouts, and the controller never runs two Pods with one identity, which is why a Pod on a dead node waits instead of being replaced. It does not replicate, elect, fail over or back up anything; that is the job of the software, an operator or a managed service.
+
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Ready count, and Pods in ordinal order | `kubectl get statefulset web` and `kubectl get pods -l app=web -o wide` |
+| Why scale-up stopped | Find the lowest-numbered Pod that is not ready, then `kubectl describe pod <pod>` |
+| What the controller did, or failed to do | `kubectl describe statefulset web` (events such as `SuccessfulCreate` and `FailedCreate`) |
+| Whether an update has finished | `kubectl rollout status statefulset/web` |
+| Current and target revision | `kubectl get sts web -o jsonpath='{.status.currentRevision} {.status.updateRevision}{"\n"}'` |
+| Which revision each Pod runs | `kubectl get pods -l app=web -L controller-revision-hash` |
+| Revisions you can roll back to | `kubectl rollout history statefulset/web` |
+| Unstick a broken update | `kubectl rollout undo statefulset/web`, then `kubectl delete pod <stuck-pod>` |
+| The claims and their state | `kubectl get pvc -l app=web` |
+| Whether a claim will be deleted with an owner | `kubectl get pvc data-web-0 -o jsonpath='{.metadata.ownerReferences}'` |
+| Where a volume may be used (node or zone) | `kubectl get pv <pv-name> -o jsonpath='{.spec.nodeAffinity}'` |
+| Whether the Service is headless | `kubectl get svc web -o jsonpath='{.spec.clusterIP}'` (should print `None`) |
+| Whether a Pod's DNS name resolves | `kubectl run dns --rm -i --restart=Never --image=busybox:1.36 -- nslookup web-0.web.default.svc.cluster.local` |
+| Which Pods are behind the headless Service | `kubectl get endpointslices -l kubernetes.io/service-name=web` |
+| Why a Pod on a lost node is not replaced | `kubectl get nodes`, then `kubectl get pod <pod> -o wide` (look for `Terminating` on a `NotReady` node) |
+| Release Pods from a node confirmed to be off | `kubectl taint nodes <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute` |
+
+### Check yourself
+
+1. A Deployment with one `ReadWriteOnce` PVC works with one replica. What goes wrong at three replicas, and what does `volumeClaimTemplates` do differently?
+2. `web-1` is deleted and comes back on another node. Which of these stay the same: its name, UID, IP, DNS name, claim? Why can its peers still reach it?
+3. A three-replica StatefulSet with `OrderedReady` shows `1/3`, and only `web-0` and `web-1` exist. Where do you look first, and what is the likely cause? When would `Parallel` be the better choice?
+4. You set `partition: 2` on a four-replica StatefulSet and change the image. Which Pods change? What happens if you then delete `web-0`?
+5. A node running `web-1` stops responding. Why does the controller not start `web-1` elsewhere after the Pod is evicted, what are the safe ways to recover, and what could go wrong with `--force`?
+6. A colleague scales an etcd StatefulSet from 3 to 1 to save money. What happens to the claims, and what happens to etcd?

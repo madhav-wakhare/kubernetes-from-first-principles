@@ -1,0 +1,75 @@
+<svg viewBox="0 0 720 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The StatefulSet's volumeClaimTemplate named data, 1Gi ReadWriteOnce, produces three PersistentVolumeClaims: data-web-0, data-web-1 and data-web-2, each bound to its own PersistentVolume. Pods web-0, web-1 and web-2 each mount the claim with their own ordinal. The original web-1 has been deleted; its replacement has the same name, a new UID and possibly a new IP and node, and mounts data-web-1 again, because the claim name is built from the template name, the StatefulSet name and the ordinal">
+	<defs>
+		<linearGradient id="ch13-cp-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch13-cp-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE CLAIM PER ORDINAL, KEPT ACROSS REPLACEMENTS</text>
+
+	<!-- Template -->
+	<rect x="210" y="34" width="300" height="52" rx="10" fill="url(#ch13-cp-grad)" />
+	<text x="360" y="56" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">volumeClaimTemplates: data</text>
+	<text x="360" y="75" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">1Gi · ReadWriteOnce</text>
+
+	<!-- Template to claims -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4">
+		<line x1="270" y1="86" x2="150" y2="114" marker-end="url(#ch13-cp-arrow)" />
+		<line x1="360" y1="86" x2="360" y2="114" marker-end="url(#ch13-cp-arrow)" />
+		<line x1="450" y1="86" x2="570" y2="114" marker-end="url(#ch13-cp-arrow)" />
+	</g>
+
+	<!-- Claims -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.4">
+		<rect x="30" y="116" width="200" height="54" rx="9" />
+		<rect x="260" y="116" width="200" height="54" rx="9" />
+		<rect x="490" y="116" width="200" height="54" rx="9" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="130" y="138">PVC data-web-0</text>
+		<text x="360" y="138">PVC data-web-1</text>
+		<text x="590" y="138">PVC data-web-2</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="130" y="157">Bound · its own PV</text>
+		<text x="360" y="157">Bound · its own PV</text>
+		<text x="590" y="157">Bound · its own PV</text>
+	</g>
+
+	<!-- Pods to claims (mounts) -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4">
+		<line x1="130" y1="206" x2="130" y2="172" marker-end="url(#ch13-cp-arrow)" />
+		<line x1="360" y1="206" x2="360" y2="172" marker-end="url(#ch13-cp-arrow)" />
+		<line x1="590" y1="206" x2="590" y2="172" marker-end="url(#ch13-cp-arrow)" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="138" y="194">mounts</text>
+		<text x="368" y="194">mounts again</text>
+		<text x="598" y="194">mounts</text>
+	</g>
+
+	<!-- Pods -->
+	<rect x="268" y="216" width="200" height="58" rx="9" fill="none" stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="4 3" />
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2">
+		<rect x="30" y="208" width="200" height="58" rx="9" />
+		<rect x="490" y="208" width="200" height="58" rx="9" />
+	</g>
+	<rect x="260" y="208" width="200" height="58" rx="9" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.4" />
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="130" y="231">Pod web-0</text>
+		<text x="360" y="231">Pod web-1 (new)</text>
+		<text x="590" y="231">Pod web-2</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="130" y="251">uid 4e1a… · node-a</text>
+		<text x="360" y="251">uid 8b20… · node-b</text>
+		<text x="590" y="251">uid c7d3… · node-a</text>
+	</g>
+	<text x="368" y="290" class="mono" font-size="10.5" fill="var(--dg-ink-2)">old web-1, uid 3f9c…, deleted</text>
+
+	<!-- Note -->
+	<line x1="20" y1="306" x2="700" y2="306" stroke="var(--dg-line)" stroke-width="1" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="20" y="328">claim name = template name + "-" + StatefulSet name + "-" + ordinal</text>
+	</g>
+	<text x="20" y="348" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Deleting a Pod never deletes its claim, so the next Pod with that ordinal finds it by name.</text>
+</svg>
