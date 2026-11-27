@@ -1,0 +1,77 @@
+<svg viewBox="0 0 720 372" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Three moments in one Pod's life. First, the Pod starts: the pause container holds the network, IPC and UTS namespaces and the IP 10.244.1.7, and the app container joins them. Second, the app container exits with code 1; the pause container is untouched and the IP stays. Third, the kubelet starts a new app container, restart count 1, which joins the same namespaces and gets the same IP. The Pod's network identity lives as long as the sandbox, not as long as the app.">
+	<defs>
+		<linearGradient id="ch11-ph-acc" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch11-ph-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">THE SANDBOX OUTLIVES THE APP</text>
+
+	<!-- Panel titles -->
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="20" y="50">1  Pod starts</text>
+		<text x="256" y="50">2  App exits</text>
+		<text x="492" y="50">3  App restarted</text>
+	</g>
+
+	<!-- Panel frames -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="62" width="208" height="200" rx="10" />
+		<rect x="256" y="62" width="208" height="200" rx="10" />
+		<rect x="492" y="62" width="208" height="200" rx="10" />
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="232" y1="162" x2="250" y2="162" marker-end="url(#ch11-ph-arrow)" />
+		<line x1="468" y1="162" x2="486" y2="162" marker-end="url(#ch11-ph-arrow)" />
+	</g>
+
+	<!-- App containers -->
+	<rect x="36" y="80" width="176" height="60" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ok)" stroke-width="1.4" />
+	<text x="124" y="104" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">app container</text>
+	<text x="124" y="124" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ok)">running</text>
+
+	<rect x="272" y="80" width="176" height="60" rx="8" fill="none" stroke="var(--dg-warn)" stroke-width="1.4" stroke-dasharray="5 4" />
+	<text x="360" y="104" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink-2)">app container</text>
+	<text x="360" y="124" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-warn)">exited, code 1</text>
+
+	<rect x="508" y="80" width="176" height="60" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ok)" stroke-width="1.4" />
+	<text x="596" y="104" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">app container</text>
+	<text x="596" y="124" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ok)">running, restart 1</text>
+
+	<!-- Join lines -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="124" y1="140" x2="124" y2="168" marker-end="url(#ch11-ph-arrow)" />
+		<line x1="596" y1="140" x2="596" y2="168" marker-end="url(#ch11-ph-arrow)" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="132" y="158">joins</text>
+		<text x="604" y="158">joins again</text>
+	</g>
+
+	<!-- Pause containers -->
+	<g>
+		<rect x="36" y="170" width="176" height="76" rx="8" fill="url(#ch11-ph-acc)" />
+		<rect x="272" y="170" width="176" height="76" rx="8" fill="url(#ch11-ph-acc)" />
+		<rect x="508" y="170" width="176" height="76" rx="8" fill="url(#ch11-ph-acc)" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="124" y="192">pause (sandbox)</text>
+		<text x="360" y="192">pause (sandbox)</text>
+		<text x="596" y="192">pause (sandbox)</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="124" y="212">net · ipc · uts</text>
+		<text x="124" y="230">IP 10.244.1.7</text>
+		<text x="360" y="212">net · ipc · uts</text>
+		<text x="360" y="230">IP 10.244.1.7</text>
+		<text x="596" y="212">net · ipc · uts</text>
+		<text x="596" y="230">IP 10.244.1.7</text>
+	</g>
+
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="290">The pause process holds the namespaces open. App containers join them,</text>
+		<text x="20" y="308">so a crash and a restart keep the same IP, hostname and IPC namespace.</text>
+	</g>
+
+	<rect x="20" y="324" width="680" height="36" rx="9" fill="url(#ch11-ph-acc)" />
+	<text x="360" y="347" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">The Pod's network identity lives as long as the sandbox, not the app.</text>
+</svg>

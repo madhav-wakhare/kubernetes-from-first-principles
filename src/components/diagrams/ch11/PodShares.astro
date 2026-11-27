@@ -1,0 +1,63 @@
+<svg viewBox="0 0 720 404" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A Pod named web-1 with IP 10.244.1.7 holds two containers, nginx and log-agent. Shared by both: the network namespace (one IP, one localhost, one set of ports), the UTS namespace (the hostname is the Pod name), the IPC namespace, and the Pod's volumes, which each container mounts at its own path. Private to each container: its mount namespace and root filesystem from its own image, its own cgroup with its own limits, its own PID namespace unless shareProcessNamespace is set, and its own restarts and exit code.">
+	<defs>
+		<linearGradient id="ch11-ps-acc" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE POD, TWO CONTAINERS</text>
+
+	<!-- Pod frame -->
+	<rect x="20" y="34" width="680" height="330" rx="10" fill="none" stroke="var(--dg-line)" stroke-width="1.4" />
+	<text x="40" y="57" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Pod web-1</text>
+	<text x="120" y="57" class="mono" font-size="10.5" fill="var(--dg-ink-2)">IP 10.244.1.7</text>
+
+	<!-- Shared band -->
+	<rect x="40" y="70" width="640" height="110" rx="9" fill="url(#ch11-ps-acc)" />
+	<text x="360" y="93" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">Shared by every container in the Pod</text>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="120" y="124" font-weight="700">network namespace</text>
+		<text x="120" y="142">one IP, one localhost</text>
+		<text x="120" y="160">one set of ports</text>
+
+		<text x="280" y="124" font-weight="700">UTS namespace</text>
+		<text x="280" y="142">hostname = Pod name</text>
+
+		<text x="440" y="124" font-weight="700">IPC namespace</text>
+		<text x="440" y="142">shared memory,</text>
+		<text x="440" y="160">message queues</text>
+
+		<text x="600" y="124" font-weight="700">volumes</text>
+		<text x="600" y="142">mounted where each</text>
+		<text x="600" y="160">container asks</text>
+	</g>
+	<g stroke="var(--dg-on-accent)" stroke-opacity="0.45">
+		<line x1="200" y1="112" x2="200" y2="166" />
+		<line x1="360" y1="112" x2="360" y2="166" />
+		<line x1="520" y1="112" x2="520" y2="166" />
+	</g>
+
+	<!-- Container: nginx -->
+	<rect x="40" y="198" width="310" height="150" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="60" y="222" font-size="12.5" font-weight="700" fill="var(--dg-ink)">container: nginx</text>
+	<text x="60" y="242" class="mono" font-size="10.5" fill="var(--dg-accent)">private to this container</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="60" y="264">mount namespace + root fs</text>
+		<text x="60" y="281">from image nginx:1.27</text>
+		<text x="60" y="298">own cgroup: limits, OOM kill</text>
+		<text x="60" y="315">own PID namespace (by default)</text>
+		<text x="60" y="332">own restarts and exit code</text>
+	</g>
+
+	<!-- Container: log-agent -->
+	<rect x="370" y="198" width="310" height="150" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="390" y="222" font-size="12.5" font-weight="700" fill="var(--dg-ink)">container: log-agent</text>
+	<text x="390" y="242" class="mono" font-size="10.5" fill="var(--dg-accent)">private to this container</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="390" y="264">mount namespace + root fs</text>
+		<text x="390" y="281">from image busybox:1.36</text>
+		<text x="390" y="298">own cgroup: limits, OOM kill</text>
+		<text x="390" y="315">own PID namespace (by default)</text>
+		<text x="390" y="332">own restarts and exit code</text>
+	</g>
+
+	<text x="360" y="390" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Containers join the Pod's shared namespaces. Everything else stays per container.</text>
+</svg>

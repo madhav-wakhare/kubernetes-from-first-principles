@@ -1,0 +1,78 @@
+<svg viewBox="0 0 720 346" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Three layers of Pod status. Pod phase is one value for the whole Pod: Pending, Running, Succeeded, Failed or Unknown. Container state is one per container: Waiting with a reason, Running with a start time, or Terminated with a reason and exit code. Conditions are a list of true or false checks that turn true in order: PodScheduled, PodReadyToStartContainers, Initialized, then ContainersReady and Ready.">
+	<defs>
+		<linearGradient id="ch11-sl-acc" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch11-sl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">THREE LAYERS OF STATUS</text>
+
+	<!-- Row labels -->
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="20" y="62">Pod phase</text>
+		<text x="20" y="133">Container state</text>
+		<text x="20" y="226">Conditions</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="80">one value</text>
+		<text x="20" y="151">one per container</text>
+		<text x="20" y="244">true/false checks</text>
+	</g>
+	<line x1="20" y1="98" x2="700" y2="98" stroke="var(--dg-line)" />
+	<line x1="20" y1="182" x2="700" y2="182" stroke="var(--dg-line)" />
+
+	<!-- Phases -->
+	<g font-size="12.5" font-weight="700" text-anchor="middle">
+		<rect x="200" y="46" width="92" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="246" y="69" fill="var(--dg-ink)">Pending</text>
+		<rect x="302" y="46" width="92" height="36" rx="8" fill="url(#ch11-sl-acc)" />
+		<text x="348" y="69" fill="var(--dg-on-accent)">Running</text>
+		<rect x="404" y="46" width="92" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ok)" />
+		<text x="450" y="69" fill="var(--dg-ok)">Succeeded</text>
+		<rect x="506" y="46" width="92" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-warn)" />
+		<text x="552" y="69" fill="var(--dg-warn)">Failed</text>
+		<rect x="608" y="46" width="92" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-dasharray="4 3" />
+		<text x="654" y="69" fill="var(--dg-ink-2)">Unknown</text>
+	</g>
+
+	<!-- Container states -->
+	<g>
+		<rect x="200" y="112" width="160" height="56" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<rect x="370" y="112" width="160" height="56" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ok)" />
+		<rect x="540" y="112" width="160" height="56" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="280" y="134">Waiting</text>
+		<text x="450" y="134">Running</text>
+		<text x="620" y="134">Terminated</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="280" y="154">reason, message</text>
+		<text x="450" y="154">startedAt</text>
+		<text x="620" y="154">reason, exitCode</text>
+	</g>
+
+	<!-- Conditions -->
+	<g class="mono" font-size="10.5" text-anchor="middle">
+		<rect x="200" y="196" width="110" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="255" y="217" fill="var(--dg-ink)">PodScheduled</text>
+		<rect x="336" y="196" width="196" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="434" y="217" fill="var(--dg-ink)">PodReadyToStartContainers</text>
+		<rect x="558" y="196" width="110" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="613" y="217" fill="var(--dg-ink)">Initialized</text>
+
+		<rect x="200" y="244" width="130" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+		<text x="265" y="265" fill="var(--dg-ink)">ContainersReady</text>
+		<rect x="356" y="244" width="96" height="34" rx="8" fill="url(#ch11-sl-acc)" />
+		<text x="404" y="265" font-weight="700" fill="var(--dg-on-accent)">Ready</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="312" y1="213" x2="332" y2="213" marker-end="url(#ch11-sl-arrow)" />
+		<line x1="534" y1="213" x2="554" y2="213" marker-end="url(#ch11-sl-arrow)" />
+		<path d="M613 230 L613 237 L265 237 L265 241" fill="none" marker-end="url(#ch11-sl-arrow)" />
+		<line x1="332" y1="261" x2="352" y2="261" marker-end="url(#ch11-sl-arrow)" />
+	</g>
+	<text x="470" y="265" class="mono" font-size="10.5" fill="var(--dg-ink-2)">gates Service traffic</text>
+
+	<rect x="20" y="298" width="680" height="36" rx="9" fill="url(#ch11-sl-acc)" />
+	<text x="360" y="321" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">The phase summarises. States explain. Conditions gate traffic.</text>
+</svg>

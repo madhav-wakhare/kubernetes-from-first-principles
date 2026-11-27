@@ -1,28 +1,920 @@
 ---
 title: "Pods"
-summary: "Why the smallest unit is a group of containers, not one container."
+summary: "A first-principles walkthrough of the Pod, the smallest thing Kubernetes runs: why it is a group of containers rather than one, which namespaces and volumes those containers share, the pause container that holds them open, and the kubelet that turns a bound Pod into running processes, through sandbox, init containers, sidecars, probes, restarts and graceful shutdown. Written so that every line of a Pod's status, and every way a Pod fails to start or to stop, maps onto a step you can watch on the node."
 chapter: 11
 duration: "3-4 hours"
 part: workloads
-status: outline
 ---
 
-## Shared network and IPC namespaces
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import PodShares from '../../components/diagrams/ch11/PodShares.astro';
+import PauseHolds from '../../components/diagrams/ch11/PauseHolds.astro';
+import KubeletSync from '../../components/diagrams/ch11/KubeletSync.astro';
+import StartupOrder from '../../components/diagrams/ch11/StartupOrder.astro';
+import StatusLayers from '../../components/diagrams/ch11/StatusLayers.astro';
+import GracefulStop from '../../components/diagrams/ch11/GracefulStop.astro';
 
-_To be written._
+## Why a Pod, Not a Container
 
-## The pause container
+Part II ended with one write: the scheduler set `spec.nodeName` on a Pod. Every chapter so far has used the word "Pod" without asking why it exists. The API could have scheduled containers directly. It does not: the smallest thing you can ask Kubernetes to run is a group.
 
-_To be written._
+A **Pod** is a group of one or more containers that are placed on the same node together, share one network identity and some other namespaces, can share volumes, and are started, stopped and deleted as a unit. The scheduler places Pods, the kubelet runs Pods, and every workload controller in this part of the course (Deployments, StatefulSets, DaemonSets, Jobs) exists to create Pods.
 
-## Init containers and sidecars
+### The problem: helpers that must stay close
 
-_To be written._
+Chapter 01 said a container runs one main process. Real applications often need a second process that is not part of the application but must sit right next to it:
 
-## The kubelet and the Pod lifecycle
+- A **log shipper** that reads the files a legacy app writes to `/var/log/app` and sends them to a central store.
+- A **proxy** that terminates TLS or enforces network policy, and forwards plain traffic to the app on `localhost`.
+- A **config loader** that fetches secrets or certificates before the app starts and refreshes them while it runs.
 
-_To be written._
+Each helper has its own image and release cycle, so it should be its own container. But it needs things from its app that separate containers would not give it.
 
-## Restart policies and CrashLoopBackOff
+| The helper needs | If containers were scheduled one by one | What the Pod gives |
+|---|---|---|
+| **The same machine** | The scheduler could put the app on node-1 and its log shipper on node-4 | All containers of a Pod are placed together, in one decision |
+| **The same network identity** | Different IPs; the proxy cannot reach the app on `localhost` | One network namespace: one IP and one `localhost` for the whole Pod |
+| **Shared files** | No common directory; each container has its own root filesystem | Volumes declared once for the Pod and mounted into any of its containers |
+| **The same lifetime** | The app is deleted and the shipper keeps running, shipping nothing | Containers are created and deleted together with the Pod |
 
-_To be written._
+### Why not one container with two processes?
+
+You could run the app and the shipper in one image under a supervisor such as `supervisord`, which Chapter 01 warned against. The runtime watches only PID 1, so if the shipper dies nobody restarts it; the two share one memory limit, so a leak in the shipper gets the app OOM-killed; and every shipper change means rebuilding the app. A Pod keeps them in separate containers, with separate images, limits and restarts, and shares only what they need.
+
+#### Why the group is a deliberate design, not a detail
+
+If the unit of scheduling were the container, the scheduler would need a second mechanism to say "these three go on the same node, all or nothing", and would have to reserve room for all three at once. Making the group the unit removes the question: the scheduler sums the group's requests (Chapter 10) and places it in one step. Most Pods contain a single container. The group costs nothing when it is not needed.
+
+<Takeaway>
+A Pod is the unit Kubernetes schedules and runs: one or more containers that are placed together, share a network identity, can share files and live and die together. It exists because some helpers must sit next to their app, and the only clean way to guarantee that is to make the group the smallest unit.
+</Takeaway>
+
+## What a Pod Shares and What It Does Not
+
+A Pod is not a new kind of isolation. Chapter 01 showed that each namespace type is independent, so a process can join some of another process's namespaces and keep its own for the rest. A **Pod** is exactly that arrangement: its containers **join a common set of namespaces** for the things they should share, and **keep private namespaces** for everything else.
+
+| Namespace or resource | Shared in a Pod? | What it means |
+|---|---|---|
+| **net** | Yes | One IP, one `localhost`, one set of ports, one routing table |
+| **uts** | Yes | One hostname, which is the Pod's name |
+| **ipc** | Yes | System V shared memory and POSIX message queues work between containers |
+| **pid** | No, unless `shareProcessNamespace: true` | By default each container has its own PID tree and its own PID 1 |
+| **mnt** | No | Each container has its own root filesystem, built from its own image |
+| **cgroup** | One per container, under one Pod cgroup | Each container has its own limits and its own OOM kills (Chapter 02, sec 8) |
+| **user** | The host's by default; one per Pod with `hostUsers: false` | Chapter 02 covered user namespaces |
+| **Volumes** | Declared once per Pod | Each container mounts the ones it wants, at a path it chooses |
+
+<Diagram caption="Shared by every container, private to each container">
+	<PodShares />
+</Diagram>
+
+### One IP, one localhost, one set of ports
+
+Every Pod gets its own IP address, and every container in it uses that address. Two containers in a Pod talk to each other over `localhost`, exactly as two processes on one laptop would. A port bound to `127.0.0.1` inside a Pod is reachable by the Pod's other containers and by nothing else in the cluster. Chapter 15 explains why every Pod can have its own routable IP, and Chapter 16 shows the plugin that assigns it.
+
+The flip side is that the containers share **one port space**. If two containers in a Pod both try to listen on port 8080, the second one fails at `bind()` with `Address already in use`, exits, and ends up in a restart loop (sec 8). There is no port mapping inside a Pod. Containers in one Pod must agree on ports the way processes on one machine do.
+
+The `ports` list in a container spec is mostly documentation: a container can listen on a port that is not listed, and listing one opens nothing. Its main use is naming ports for Services (Chapter 17) and probes (Chapter 24). A Pod with `hostNetwork: true` joins the node's network namespace instead of getting its own; some system Pods such as CNI agents need this, but application Pods then compete with the whole node for ports.
+
+### Sharing files: volumes
+
+The mount namespace is not shared, so containers cannot see each other's files by default. The Pod's **volumes** are the bridge: a volume is declared once in `spec.volumes` and mounted into any container that lists it in `volumeMounts`. The simplest kind is **`emptyDir`**, an empty directory the kubelet creates when the Pod starts. It survives container restarts and is deleted with the Pod. Chapter 21 covers the other volume types.
+
+### Sharing processes: shareProcessNamespace
+
+With `shareProcessNamespace: true`, all containers in the Pod join one PID namespace. Three things change:
+
+- **Containers see each other's processes**, so a sidecar can send `SIGHUP` to the app to make it reload its config.
+- **Containers can read each other's files** through `/proc/<pid>/root`, subject to normal permissions: handy for debugging, risky with untrusted sidecars.
+- **Your app is no longer PID 1.** The pause container (sec 3) takes that place and reaps zombies, and your app gets the normal signal behaviour that Chapter 01 said PID 1 lacks.
+
+The default is off, because separate PID trees isolate better.
+
+<Takeaway>
+Containers in a Pod share the network, UTS and IPC namespaces, so they have one IP, one `localhost`, one set of ports and one hostname. They keep their own root filesystems, cgroups and, by default, PID namespaces. Files are shared only through volumes.
+</Takeaway>
+
+## The Pause Container
+
+Chapter 04 showed that there is no "run Pod" call in the CRI. The kubelet first asks for a **Pod sandbox** with `RunPodSandbox`, and then creates each container inside it. On runc-based runtimes the sandbox is anchored by the **pause container** (also called the **sandbox container**): a tiny container that the runtime starts first in every Pod, whose only job is to hold the Pod's shared namespaces open so that app containers can join them.
+
+### The problem it solves
+
+A namespace lives as long as something refers to it, usually a process inside it. Suppose there were no pause container and the first app container created the Pod's network namespace. If that container crashed, the namespace would go with it, and the Pod's IP with it. The restarted container would need a new namespace and a new IP from the CNI plugin, and every other container in the Pod would have just lost its network. Which container should own the namespaces, then? Any app container can crash. The answer is a container that never does anything, so it has nothing to crash on.
+
+<p class="analogy">Think of the name on a rented workshop's lease. The craftspeople inside come and go, take breaks, and are sometimes replaced, but the address, the phone line and the shared tool cupboard stay, because the lease never lapses while the leaseholder sits quietly in the back office.</p>
+
+### What it actually does
+
+The pause program is a few dozen lines of C. It installs handlers for `SIGINT` and `SIGTERM` (so it exits cleanly when asked), installs a `SIGCHLD` handler that reaps zombie children, and then calls the `pause()` system call in a loop, sleeping until a signal arrives. That is the whole program, and it is why the container is called pause. It uses almost no CPU and very little memory. The image is published as `registry.k8s.io/pause`, and the runtime's configuration chooses the version.
+
+App containers are then created with an OCI spec (Chapter 04, sec 2) that says "join the network, IPC and UTS namespaces of the sandbox" instead of "create new ones". When an app container crashes and restarts, it joins the same namespaces again, so the Pod keeps its IP, its hostname and its IPC objects.
+
+<Diagram caption="The pause container holds the namespaces while app containers come and go">
+	<PauseHolds />
+</Diagram>
+
+On containerd the network namespace is also pinned by a bind mount under `/var/run/netns/`, created before the pause container starts so the CNI plugin can configure it (Chapter 02, sec 3). The pause container is still the process every app container joins and the anchor for the sandbox's lifetime. VM-based runtimes such as Kata build the sandbox as a small VM instead (Chapter 04).
+
+### When the sandbox itself is lost
+
+If the pause container dies, or the node reboots, the shared namespaces are gone. The kubelet kills every container in the Pod and builds a new sandbox, with an event whose reason is `SandboxChanged`. Every container starts again, init containers included (sec 6). The Pod keeps its name and UID, but its IP may change.
+
+### See it on a node
+
+```bash
+# crictl shows sandboxes as "pods" and app containers as "containers".
+sudo crictl pods --name duo
+# POD ID          CREATED          STATE   NAME   NAMESPACE   ATTEMPT   RUNTIME
+# 7d1c0f3a92b4e   3 minutes ago    Ready   duo    default     0         (default)
+
+sudo crictl ps --pod 7d1c0f3a92b4e
+# CONTAINER       IMAGE           CREATED          STATE     NAME     ATTEMPT   POD ID          POD
+# 51e7a0c2d9f83   3c1b8ff2b6a4d   3 minutes ago    Running   writer   0         7d1c0f3a92b4e   duo
+# a90f4b1e6c27d   a8758716bb6aa   3 minutes ago    Running   web      0         7d1c0f3a92b4e   duo
+
+# The pause container is not in that list, but its process is on the node.
+ps -eo pid,args | grep '[/]pause'
+#   1874 /pause
+#   1903 /pause
+#   2381 /pause
+```
+
+There is one `/pause` process per Pod on the node, including the control-plane Pods. As Chapter 04 noted, `sudo ctr -n k8s.io containers ls` shows containerd's raw view, where the pause container is listed like any other container.
+
+<Takeaway>
+The pause container is a process that does nothing but exist, so that the Pod's network, IPC and UTS namespaces exist. App containers join it, which is why they share `localhost` and why a crashed container comes back with the same IP. If the sandbox itself is lost, the kubelet rebuilds the whole Pod.
+</Takeaway>
+
+## The Kubelet: The Node's Agent
+
+The **kubelet** is the agent that runs on every node. It takes the Pods assigned to its node, makes the container runtime run them, watches them, and reports their status back to the API server. It is the only component in Kubernetes that turns API objects into processes. In the terms of Chapter 06, it is a control loop: the desired state is the set of Pod specs for this node, the observed state is what the runtime reports, and its actions are CRI calls.
+
+The kubelet is not itself a container. It runs as a system service, usually a systemd unit, next to the container runtime.
+
+### Where the kubelet's Pods come from
+
+The kubelet merges Pods from up to three **sources**:
+
+| Source | How it works | Used for |
+|---|---|---|
+| **API server** | A watch on Pods with the field selector `spec.nodeName=<this node>` | Almost every Pod |
+| **Files** | Every manifest in the directory named by `staticPodPath` in the kubelet's config | Control-plane components on kubeadm and kind clusters |
+| **HTTP** | Manifests fetched from `staticPodURL` | Rare |
+
+The API watch is the one from Chapter 10's first diagram. The kubelet asks only for Pods bound to its own node, so when the scheduler's Binding sets `spec.nodeName`, the API server streams that Pod to exactly one kubelet:
+
+```bash
+# The request the kubelet keeps open (the field selector, URL-encoded):
+GET /api/v1/pods?fieldSelector=spec.nodeName%3Dnode-2&watch=true
+```
+
+It also reads the Secrets and ConfigMaps its Pods use, and the **Node authorizer** (Chapter 26) limits each kubelet to those, so a compromised node cannot read every Secret in the cluster.
+
+### Static Pods and mirror Pods
+
+A **static Pod** is a Pod the kubelet runs from a manifest file on its own disk, with no API server involved. This solves a bootstrap problem: on a kubeadm or kind cluster, the API server, etcd, the scheduler and the controller manager are themselves Pods, and something has to start them before there is an API to read from. The kubelet reads `/etc/kubernetes/manifests/`, starts what it finds, and restarts it if it fails. Chapter 09 used this to stop a controller manager by moving its manifest away.
+
+So that `kubectl get pods` can still show static Pods, the kubelet creates a **mirror Pod** for each one in the API, named after the static Pod with the node name appended (for example `kube-apiserver-pods-control-plane`). A mirror Pod is a read-only reflection. Deleting it does not stop the static Pod, and the kubelet soon creates it again; to change or stop a static Pod you edit or remove the file. Because a static Pod must work without the API, its spec cannot refer to API objects such as ServiceAccounts, ConfigMaps or Secrets.
+
+### Heartbeats
+
+The kubelet reports that the node is alive in two ways. It updates the Node object's `status` (conditions such as `Ready` and `MemoryPressure`, plus capacity and allocatable), and it renews a small **Lease** object named after the node in the `kube-node-lease` namespace, every 10 seconds by default. The node lifecycle controller (Chapter 09, sec 1) watches both; sec 9 covers what happens when they stop.
+
+### PLEG: noticing that a container changed
+
+Containers also change on their own: a process exits, the OOM killer strikes. The kubelet learns about this through the **Pod Lifecycle Event Generator (PLEG)**, which **relists** every container from the runtime about once a second, compares the result with the previous list, and turns each difference into an event such as "container died" that wakes the code handling that Pod. If a relist takes too long, usually because the runtime is overloaded, the kubelet reports **`PLEG is not healthy`** and the node turns `NotReady`. An event-driven variant exists behind a feature gate, but relisting is the default.
+
+### The sync loop
+
+The kubelet's main loop waits on several channels at once: Pod changes from the three sources, PLEG events, probe results, and a periodic timer that re-checks every Pod. Each Pod has its own **pod worker**, so a Pod stuck on a slow image pull does not delay any other Pod. Whatever woke it, the worker runs the same function for that Pod, **SyncPod**, which compares the whole desired spec with the whole observed state and does whatever is missing. This is the level-triggered design of Chapter 06: a missed event costs a little delay, never a wrong result.
+
+<Takeaway>
+The kubelet is the node's control loop. It gets Pods from a filtered API watch and from static manifest files, notices container changes by relisting the runtime (PLEG), heartbeats through a Lease, and handles each Pod in its own worker by repeatedly running one level-triggered sync.
+</Takeaway>
+
+## From Binding to Running
+
+Chapter 04 traced the CRI calls behind one Pod start, from the runtime's side. This section follows the same start from the kubelet's side, which adds the steps that happen before and after the runtime is involved. On a new Pod, the first run of **SyncPod** does nearly all of this work.
+
+<Diagram caption="The kubelet's sync of one Pod, from Binding to Running">
+	<KubeletSync />
+</Diagram>
+
+<Steps>
+
+1. **The Pod arrives.** The Binding from Chapter 10 sets `spec.nodeName`, the kubelet's watch delivers the Pod, and a pod worker for its UID starts.
+2. **Admit.** The kubelet runs its own admission checks, because the scheduler worked from a cache that may be out of date (and a Pod with `nodeName` set by hand skipped the scheduler entirely). Does the Pod fit in the node's allocatable resources? Do its node selector and affinity match? Are its host ports free? A Pod that fails here is **rejected**: its phase becomes `Failed` with a reason such as `OutOfcpu` or `NodeAffinity`, and the kubelet never retries it.
+3. **Prepare.** The kubelet creates the Pod-level cgroup (Chapter 02, sec 8), makes the Pod's directories under `/var/lib/kubelet/pods/<uid>/`, and waits for the volume manager to attach and mount every volume (Chapter 21). It also fetches the image pull secrets. A Pod stuck here shows `ContainerCreating` with `FailedMount` events.
+4. **Create the sandbox.** `RunPodSandbox`: the runtime creates the network namespace, the **CNI plugin** gives it an IP and routes (Chapter 16), and the pause container starts. The kubelet then sets the `PodReadyToStartContainers` condition (sec 7).
+5. **Pull images.** For each container, just before creating it, the kubelet applies `imagePullPolicy` and calls `PullImage` if needed (Chapter 03). Failures show as `ErrImagePull`, then `ImagePullBackOff`.
+6. **Run init containers.** One at a time, in the order listed. Each must exit with code 0 before the next starts. Native sidecars only need to start (sec 6). Meanwhile `kubectl get pods` shows `Init:1/3` and similar.
+7. **Start app containers.** `CreateContainer` and `StartContainer` for each one, in the order listed, without waiting for one to be ready before starting the next. If a container has a `postStart` hook, the kubelet runs it right after the start; the container is not reported as running until the hook finishes.
+8. **Probe and report.** The prober starts any startup, liveness and readiness probes (Chapter 24). The kubelet's status manager writes the result to the Pod's `status` subresource: phase, container states, conditions and the Pod IP.
+
+</Steps>
+
+After this first run, the same function runs whenever something changes: it restarts a dead container (sec 8) or stops everything when the Pod is deleted (sec 9). It never "resumes" a sequence; it looks at what exists and does the next missing thing.
+
+`kubectl describe pod` shows the run as events, in order, which is the fastest way to see which step a Pod is stuck on:
+
+```bash
+kubectl describe pod duo | sed -n '/^Events:/,$p'
+# Events:
+#   Type    Reason     Age   From               Message
+#   ----    ------     ----  ----               -------
+#   Normal  Scheduled  40s   default-scheduler  Successfully assigned default/duo to pods-control-plane
+#   Normal  Pulling    39s   kubelet            Pulling image "nginx:1.27"
+#   Normal  Pulled     31s   kubelet            Successfully pulled image "nginx:1.27" in 8.1s ...
+#   Normal  Created    31s   kubelet            Created container web
+#   Normal  Started    31s   kubelet            Started container web
+#   Normal  Pulling    31s   kubelet            Pulling image "busybox:1.36"
+#   ...
+```
+
+| What you see | Step | Where to look next |
+|---|---|---|
+| Phase `Failed`, reason `OutOfcpu`, `OutOfmemory` or `NodeAffinity` | 2: rejected by the kubelet | Requests and allocatable (Chapter 10) |
+| `ContainerCreating` with `FailedMount` events | 3: volumes | The PersistentVolumeClaim, ConfigMap or Secret named in the event (Chapters 21, 22) |
+| `ContainerCreating` with `FailedCreatePodSandBox` | 4: sandbox or CNI | The CNI plugin's logs (Chapter 16) |
+| `ErrImagePull` or `ImagePullBackOff` | 5: image | Name, tag and pull credentials (Chapter 03) |
+| `Init:0/2`, `Init:Error` or `Init:CrashLoopBackOff` | 6: an init container | `kubectl logs <pod> -c <init-container>` |
+| `CrashLoopBackOff` | 7 and after: the app keeps exiting | Sec 8 |
+
+<Takeaway>
+For each new Pod, the kubelet admits it, prepares its cgroup and volumes, creates the sandbox, pulls images, runs init containers, starts app containers and reports status. The same level-triggered sync then keeps running for the Pod's whole life, and the event list shows how far it got.
+</Takeaway>
+
+## Init Containers and Sidecars
+
+Not every container in a Pod plays the same role. Kubernetes has three kinds, set by where a container is listed and by one field.
+
+An **init container** is a container listed under `spec.initContainers` that runs **before** the app containers, **to completion**, **one at a time in order**. Each must exit with code 0 before the next one starts, and the app containers start only when all of them have finished. A **sidecar container** is an init container with **`restartPolicy: Always`**: it starts in its place in the init sequence, but instead of running to completion it **keeps running beside the app** for the Pod's whole life. **App containers** are the ones under `spec.containers`.
+
+### What init containers are for
+
+An init container does set-up work that must finish before the app starts, with an image and permissions the app does not need:
+
+- **Fetch or render configuration** into an `emptyDir` that the app then reads.
+- **Prepare a volume**, for example change ownership of files, using privileges the app should not have.
+- **Run a schema migration** before the new version starts. Be careful: with ten replicas, ten init containers race to migrate.
+- **Wait for a dependency** such as a database. This is common and often pointless: the dependency can disappear after the app starts, so the app needs retry logic anyway.
+
+If an init container fails, the kubelet restarts it with the usual back-off (sec 8), unless the Pod's `restartPolicy` is `Never`, in which case the whole Pod fails. Init containers may also run more than once: if the sandbox is rebuilt (sec 3), the init sequence starts again. Write them so they are safe to repeat.
+
+### The problem with classic sidecars
+
+Before native sidecars, a sidecar was simply a second entry under `containers`. That causes three problems:
+
+- **No start order.** App containers start without waiting for each other to be ready, so the app can try to send traffic through a proxy that is not listening yet.
+- **Jobs never finish.** A Job's Pod is complete when its containers exit. The batch program exits, the log shipper or proxy does not, and the Pod runs forever (Chapter 14).
+- **No stop order.** On deletion all containers get `SIGTERM` together, so the proxy can exit while the app is still draining requests through it.
+
+### Native sidecars
+
+Native sidecars fix all three with one field. Because the sidecar is listed among the init containers, it starts before every app container. The kubelet does not wait for it to exit; it moves on as soon as the sidecar has started, or, if it has a `startupProbe`, as soon as that probe passes. The sidecar is restarted whenever it exits, whatever the Pod's own restart policy, and it may have liveness and readiness probes. It does not keep a Pod from completing, and on shutdown it is stopped **after** the app containers, in reverse order of start-up.
+
+The feature, named `SidecarContainers`, has been beta and enabled by default since Kubernetes 1.29, and is stable since 1.33.
+
+<Diagram caption="Init containers run first and finish; sidecars start next and stop last">
+	<StartupOrder />
+</Diagram>
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: shop
+spec:
+  initContainers:
+  - name: migrate                     # a classic init container: runs, exits 0, done
+    image: registry.example.com/shop-migrate:2.4.0
+  - name: proxy                       # a native sidecar
+    image: registry.example.com/proxy:1.9.2
+    restartPolicy: Always             # this one field makes it a sidecar
+    startupProbe:                     # the app waits until this passes
+      tcpSocket:
+        port: 15001
+  containers:
+  - name: web
+    image: registry.example.com/shop:2.4.0
+```
+
+| | Init container | Sidecar container | App container |
+|---|---|---|---|
+| **Listed under** | `initContainers` | `initContainers`, with `restartPolicy: Always` | `containers` |
+| **Starts** | In order, after the previous one exits 0 | In order, after the previous init container | After all init containers finish and sidecars start |
+| **Runs until** | It exits | The Pod stops | It exits, or the Pod stops |
+| **Restarted on exit** | Only on failure, unless the Pod's policy is `Never` | Always | Following the Pod's `restartPolicy` |
+| **Probes** | Not allowed | Allowed | Allowed |
+| **On shutdown** | Already gone | Stopped after app containers | Stopped first |
+| **Typical use** | Migrations, config rendering, volume set-up | Service-mesh proxies, log shippers, config refreshers | The application |
+
+<Callout title="Rule of thumb: pick by lifetime">
+If the helper must finish before the app starts, make it an init container. If it must run for as long as the app runs, make it a native sidecar. Only fall back to a second entry under <code>containers</code> for a helper whose start and stop order really does not matter.
+</Callout>
+
+<Takeaway>
+Init containers run one at a time and must succeed before the app starts. A native sidecar is an init container with `restartPolicy: Always`: it starts before the app, runs beside it and stops after it, which fixes the ordering and Job-completion problems of classic sidecars.
+</Takeaway>
+
+## Phases, Container States and Conditions
+
+A Pod's `status` answers three different questions, and confusing them is the most common way to misread a Pod. The **phase** is one word that summarises the whole Pod. A **container state** says what each container is doing right now, and why. **Conditions** are a list of true-or-false checks that other parts of the cluster act on.
+
+<Diagram caption="Three layers of status, from a summary to the details">
+	<StatusLayers />
+</Diagram>
+
+### The phase
+
+`status.phase` takes one of five values:
+
+| Phase | Meaning |
+|---|---|
+| **Pending** | The API accepted the Pod, but its containers are not all created yet: it is waiting for a node, a volume, an image or its init containers |
+| **Running** | The Pod is bound to a node, its app containers have been created, and at least one is running, starting or restarting |
+| **Succeeded** | Every container exited with code 0 and none will be restarted |
+| **Failed** | Every container has stopped, at least one with an error or killed by the system, and none will be restarted |
+| **Unknown** | The Pod's state could not be obtained, usually because the node stopped reporting |
+
+The phase is deliberately coarse. A Pod whose only container is crashing every thirty seconds is still `Running`, because with `restartPolicy: Always` the kubelet keeps restarting it, so it is "running or restarting". With that restart policy a Pod never reaches `Succeeded` or `Failed` on its own.
+
+### Container states
+
+Each entry in `status.containerStatuses` (and `initContainerStatuses`) has a `state` with exactly one of three keys, and usually a `lastState` describing the previous run:
+
+| State | Fields | Common reasons |
+|---|---|---|
+| **waiting** | `reason`, `message` | `ContainerCreating`, `PodInitializing`, `ErrImagePull`, `ImagePullBackOff`, `CreateContainerConfigError`, `CrashLoopBackOff` |
+| **running** | `startedAt` | (none) |
+| **terminated** | `reason`, `exitCode`, `signal`, `startedAt`, `finishedAt` | `Completed`, `Error`, `OOMKilled`, `StartError` |
+
+Each entry also has `restartCount`, `ready` (whether its readiness probe passes), `started` and the exact `imageID` that is running, which is the digest from Chapter 03.
+
+### Conditions
+
+| Condition | Set by | True when |
+|---|---|---|
+| **PodScheduled** | Scheduler | The Pod has a node (Chapter 10) |
+| **PodReadyToStartContainers** | Kubelet | The sandbox exists and its network is configured |
+| **Initialized** | Kubelet | Every init container has finished, and every sidecar has started |
+| **ContainersReady** | Kubelet | Every container is ready, meaning readiness probes pass |
+| **Ready** | Kubelet | `ContainersReady` is true and every readiness gate is true |
+
+`Ready` is the condition with consequences. The EndpointSlice controller (Chapter 17) only sends Service traffic to Pods whose `Ready` is true, and Deployments count a Pod as available from it (Chapter 12). **Readiness gates** (`spec.readinessGates`) let an outside controller add its own conditions to that check; the AWS Load Balancer Controller uses one to hold a Pod out of service until the load balancer has registered it (Chapter 35).
+
+### What the STATUS column really shows
+
+The `STATUS` column of `kubectl get pods` is **not** the phase. kubectl computes it for display from the phase, the container states and the deletion timestamp. `CrashLoopBackOff` is a container's waiting reason, `Init:1/2` counts init containers, `Terminating` means `metadata.deletionTimestamp` is set, and `Completed` is a terminated reason. When the column and your expectations disagree, read the status itself:
+
+```yaml
+# kubectl get pod duo -o yaml   (status only; timestamps and IDs trimmed)
+status:
+  phase: Running
+  conditions:
+  - type: PodReadyToStartContainers
+    status: "True"
+  - type: Initialized
+    status: "True"
+  - type: Ready
+    status: "True"
+  - type: ContainersReady
+    status: "True"
+  - type: PodScheduled
+    status: "True"
+  containerStatuses:
+  - name: web
+    image: docker.io/library/nginx:1.27
+    imageID: docker.io/library/nginx@sha256:...
+    containerID: containerd://a90f4b1e6c27d...
+    ready: true
+    started: true
+    restartCount: 0
+    state:
+      running:
+        startedAt: "..."
+  - name: writer
+    # ... the same fields for the second container
+  hostIP: 172.18.0.2
+  podIP: 10.244.0.5
+  podIPs:
+  - ip: 10.244.0.5
+  qosClass: BestEffort
+  startTime: "..."
+```
+
+For scripts, ask for the fields directly:
+
+```bash
+kubectl get pod duo -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}'
+kubectl get pod duo -o jsonpath='{range .status.containerStatuses[*]}{.name} restarts={.restartCount} ready={.ready}{"\n"}{end}'
+```
+
+<Takeaway>
+The phase is a one-word summary, container states give the reason and exit code for each container, and conditions are the checks the rest of the cluster acts on, with `Ready` deciding whether a Pod gets traffic. The STATUS column is kubectl's blend of all three.
+</Takeaway>
+
+## Restarts and CrashLoopBackOff
+
+When a container exits, the kubelet decides what to do from the Pod's **`restartPolicy`**, a single field that applies to all of the Pod's app containers. (Sidecars, as sec 6 showed, always restart.)
+
+| `restartPolicy` | Container exits 0 | Container exits non-zero | Used by |
+|---|---|---|---|
+| **Always** (the default) | Restarted | Restarted | Deployments, StatefulSets, DaemonSets |
+| **OnFailure** | Left terminated | Restarted | Jobs |
+| **Never** | Left terminated | Left terminated | Jobs, one-off debugging Pods |
+
+### A restart happens in place
+
+A restart is local to the node. The kubelet creates a **new container** in the **same sandbox**: same Pod, same name, same UID, same node, same IP and the same volumes, so an `emptyDir` keeps its contents. What does not survive is the container's own writable layer (Chapter 01, sec 6): anything written outside a volume is gone. The container's `restartCount` goes up by one, and the previous run's state moves to `lastState`. The kubelet keeps the previous container's log, so you can still read what it printed before it died.
+
+### CrashLoopBackOff
+
+If a container keeps exiting, restarting it immediately would burn CPU and fill logs with the same error. So the kubelet waits before each restart, and the wait grows: by default it starts at 10 seconds and doubles after each crash (10, 20, 40 seconds and so on), up to a cap of five minutes. If the container then runs for ten minutes without trouble, the delay resets. While the kubelet is waiting, the container is in the `waiting` state with the reason **`CrashLoopBackOff`**.
+
+So `CrashLoopBackOff` is not a kind of error. It means "this container has exited several times and the kubelet is waiting before the next try". The cause is always in the **previous** run.
+
+### Debugging a crash loop
+
+<Steps>
+
+1. **Read the last termination.** `kubectl describe pod <pod>` shows `Last State: Terminated` with a `Reason` and an `Exit Code`, plus events such as `Back-off restarting failed container`.
+2. **Read the previous run's logs.** `kubectl logs <pod> -c <container> --previous`. The current container may not have printed anything yet; the one that crashed did.
+3. **Decode the exit code** with the table below.
+4. **If there are no logs at all**, the program probably never got going: check `command`, `args` and the image's entrypoint. Start a copy with a shell instead: `kubectl debug <pod> -it --copy-to=<pod>-debug --container=<container> -- sh`.
+5. **Check the events for probe failures.** A failing liveness probe makes the kubelet kill and restart an app that looks healthy from the inside, which looks like a crash. The events say `Liveness probe failed` (Chapter 24).
+
+</Steps>
+
+| Exit code | Meaning | Usual cause |
+|---|---|---|
+| **0** | Success (reason `Completed`) | The program finished; with `restartPolicy: Always` it is restarted anyway, which is a loop if it was meant to keep running |
+| **1** (or another small number) | The program reported an error (reason `Error`) | Bad config, a missing environment variable, an unreachable dependency: read the logs |
+| **126**, **127** | From a shell: command not executable, or not found | A wrong path in `command`, or a script without execute permission |
+| **137** | 128 + 9: killed by `SIGKILL` | Reason `OOMKilled`: the memory limit. Otherwise, the grace period ran out during a stop (sec 9) |
+| **143** | 128 + 15: ended by `SIGTERM` | A normal stop: a deletion, or a liveness-probe restart |
+
+`OOMKilled` means the container's cgroup reached `memory.max` and the kernel's OOM killer chose a victim inside it, exactly the mechanism of Chapter 02, sec 7. On the node, `memory.events` in the container's cgroup shows the `oom_kill` count. The fix is a higher limit or less memory use (Chapter 23).
+
+<Callout title="Rule of thumb: the cause is in the run that died" kind="warn">
+Every crash-loop investigation starts with <code>--previous</code> and the last exit code. Looking at the current container, which is waiting or has just started, tells you nothing about why the last one stopped.
+</Callout>
+
+<Takeaway>
+The restart policy decides whether a stopped container is started again, always in place in the same Pod. CrashLoopBackOff is the kubelet's growing wait between restarts of a container that keeps exiting; the reason is in the previous run's logs and exit code, with 137 and `OOMKilled` pointing to the memory limit.
+</Takeaway>
+
+## Termination, and Why a Bare Pod Stays Dead
+
+Stopping a Pod well is harder than starting it, because the app may be in the middle of requests or halfway through writing a file. **Graceful termination** is the sequence Kubernetes uses to stop a Pod: it takes the Pod out of service, asks each container to stop with a signal, waits up to a deadline, and only then kills what is left.
+
+<Steps>
+
+1. **The delete is recorded.** `kubectl delete pod` (or a controller, a drain or an eviction) sends a delete. The API server does not remove the object yet. It sets `metadata.deletionTimestamp` and `metadata.deletionGracePeriodSeconds`, taken from the Pod's `terminationGracePeriodSeconds`, which defaults to 30. `kubectl get pods` now shows `Terminating`.
+2. **Traffic is withdrawn, in parallel.** The EndpointSlice controller sees the deletion and marks the Pod's endpoint as terminating, so kube-proxy and load balancers stop sending it new connections (Chapter 17). This takes time to reach every node.
+3. **preStop hooks run.** The kubelet sees the same deletion. For each container with a `lifecycle.preStop` hook, it runs the hook first and waits for it.
+4. **The stop signal is sent.** The runtime sends the container's stop signal, `SIGTERM` unless the image sets `STOPSIGNAL`, to the container's PID 1. A well-written app stops accepting work, finishes what it has and exits.
+5. **The grace period runs out.** The grace period counts from the delete and covers both the hook and the shutdown. Any container still running when it ends gets `SIGKILL`.
+6. **Sidecars stop last.** Native sidecars get their signal after the app containers have exited, in reverse start order (sec 6).
+7. **The object is removed.** When every container has stopped, the kubelet tells the API server, which removes the Pod from etcd.
+
+</Steps>
+
+<Diagram caption="Graceful termination: traffic and signals in parallel, one deadline">
+	<GracefulStop />
+</Diagram>
+
+### The race between traffic and SIGTERM
+
+Steps 2 and 3 start at the same time and nothing coordinates them. If the app exits on `SIGTERM` within a few milliseconds, some nodes may still route new connections to it for a moment, and those clients get errors. The usual fix is to delay the signal with a short preStop hook, so that endpoint removal reaches every node first:
+
+```yaml
+    lifecycle:
+      preStop:
+        sleep:
+          seconds: 5          # built-in sleep action, no shell needed in the image
+```
+
+The built-in `sleep` action exists only in recent Kubernetes versions; on older clusters, an `exec` hook that runs `sleep 5` does the same if the image contains a `sleep` binary. Chapter 24 covers shutdown tuning together with probes.
+
+### The PID 1 problem, again
+
+Chapter 01 showed that PID 1 in a PID namespace ignores signals it has no handler for. In a Pod this has a visible symptom: **every deletion takes exactly the grace period**, and the container ends with exit code 137 instead of 143. Two common causes:
+
+- **The program never installs a `SIGTERM` handler**, because outside a container the default action (terminate) did the job.
+- **A shell is PID 1.** A Dockerfile line written as `CMD python app.py` (shell form) runs `/bin/sh -c "python app.py"`. The shell is PID 1, receives `SIGTERM`, and does not pass it on to Python.
+
+Fixes, from best to most convenient: write `CMD ["python", "app.py"]` (exec form) and handle `SIGTERM` in the program; end entrypoint scripts with `exec "$@"` so the app replaces the shell; use a tiny init such as `tini` as the entrypoint; or set `shareProcessNamespace: true` so that the pause container is PID 1 and your app gets normal signal behaviour.
+
+<Callout title="Force deletion does not stop anything" kind="warn">
+<code>kubectl delete pod --grace-period=0 --force</code> removes the object from the API immediately, without waiting for the kubelet to confirm. If the node is up, its kubelet still stops the containers, but nothing waits for it to finish; if the node is unreachable, they may keep running unseen. For Pods with a stable identity, such as StatefulSet members (Chapter 13), that can mean two copies at once.
+</Callout>
+
+### Why a bare Pod is never replaced
+
+A Pod is bound to one node for its whole life; `spec.nodeName` cannot be changed after binding. The kubelet restarts containers in place, but nothing in the Pod's own machinery can recreate a Pod that was deleted, or move it elsewhere. A **bare Pod**, one with no controller in its `ownerReferences`, is gone for good once it is deleted, whoever deleted it:
+
+- **You or a script** ran `kubectl delete`.
+- **A node drain** (Chapter 28) evicted it.
+- **The kubelet** evicted it under memory or disk pressure (Chapter 23).
+- **The scheduler** preempted it for a higher-priority Pod (Chapter 10).
+- **The node died.** The kubelet stops renewing its Lease. The node lifecycle controller (Chapter 09) marks the node's `Ready` condition `Unknown` and taints it with `node.kubernetes.io/unreachable:NoExecute`. Every Pod tolerates that taint for a while, because an admission plugin adds these defaults to every Pod that does not set its own:
+
+```yaml
+tolerations:
+- key: node.kubernetes.io/not-ready
+  operator: Exists
+  effect: NoExecute
+  tolerationSeconds: 300
+- key: node.kubernetes.io/unreachable
+  operator: Exists
+  effect: NoExecute
+  tolerationSeconds: 300
+```
+
+After those 300 seconds the Pod is evicted. A bare Pod simply disappears. A Pod owned by a ReplicaSet is replaced, because the ReplicaSet controller (Chapter 09) sees one Pod too few and creates a **new** Pod, with a new name, UID and IP, which the scheduler places on a healthy node. Self-healing in Kubernetes comes from controllers creating new Pods, never from a Pod repairing itself.
+
+<Takeaway>
+Deletion sets a timestamp; endpoints are withdrawn while the kubelet runs preStop, sends SIGTERM and waits up to the grace period before SIGKILL. A Pod never moves and is never recreated by itself, so anything that must keep running belongs to a controller.
+</Takeaway>
+
+## The Pod Spec, Annotated
+
+You rarely write bare Pods, but every Deployment, StatefulSet, DaemonSet and Job contains a Pod template with exactly this shape. Here is a realistic Pod with the fields that matter most, each pointing to the chapter that covers it.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  labels:
+    app: api                          # how Services and controllers find this Pod (Chapters 09, 17)
+spec:
+  serviceAccountName: api             # its API identity; a token is mounted automatically (Chapters 26, 34)
+  nodeSelector:
+    kubernetes.io/arch: arm64         # only nodes with this label (Chapter 10)
+  tolerations:
+  - key: dedicated
+    value: api
+    effect: NoSchedule                # allowed onto nodes tainted for this team (Chapter 10)
+  securityContext:                    # Pod level: applies to every container
+    runAsNonRoot: true
+    runAsUser: 10001
+    fsGroup: 10001                    # group ownership for mounted volumes
+    seccompProfile:
+      type: RuntimeDefault            # the runtime's default syscall filter (Chapter 02)
+  terminationGracePeriodSeconds: 30   # sec 9; 30 is also the default
+  initContainers:
+  - name: render-config
+    image: registry.example.com/config-render:1.3.0
+    args: ["--out", "/config/app.yaml"]
+    volumeMounts:
+    - name: config
+      mountPath: /config
+  containers:
+  - name: api
+    image: registry.example.com/api:3.2.1@sha256:...   # pin by digest (Chapter 03)
+    args: ["--config", "/config/app.yaml"]
+    ports:
+    - name: http
+      containerPort: 8080             # documentation, plus a name probes and Services can use
+    env:
+    - name: LOG_LEVEL
+      value: info
+    - name: POD_IP
+      valueFrom:
+        fieldRef:
+          fieldPath: status.podIP     # the downward API: facts about the Pod itself
+    - name: DB_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: api-db
+          key: password               # one key from a Secret (Chapter 22)
+    envFrom:
+    - configMapRef:
+        name: api-settings            # every key in a ConfigMap becomes a variable
+    resources:                        # Chapter 23
+      requests:
+        cpu: 250m                     # what the scheduler counts
+        memory: 256Mi
+      limits:
+        memory: 512Mi                 # memory.max in the container's cgroup
+    readinessProbe:                   # Chapter 24
+      httpGet:
+        path: /ready
+        port: http
+    lifecycle:
+      preStop:
+        sleep:
+          seconds: 5                  # sec 9
+    securityContext:                  # container level: overrides the Pod level
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    volumeMounts:
+    - name: config
+      mountPath: /config
+      readOnly: true
+    - name: tmp
+      mountPath: /tmp                 # writable scratch space with a read-only root
+  volumes:                            # Chapter 21
+  - name: config
+    emptyDir: {}
+  - name: tmp
+    emptyDir: {}
+```
+
+A few notes on the less obvious parts:
+
+- **`env` and `envFrom`.** `env` sets variables one by one; `envFrom` imports every key of a ConfigMap or Secret. Either way the values are read **when the container starts**, so changing the ConfigMap later does not change a running process (Chapter 22).
+- **`resources`.** Requests are what the scheduler counts (Chapter 10); limits become cgroup files (Chapter 02). Chapter 23 explains how to choose both.
+- **`securityContext`.** Pod-level settings apply to every container; container-level settings override them and add fields such as `capabilities`. The example meets the "restricted" Pod Security Standard (Chapter 26).
+- **`nodeSelector` and `tolerations`.** A recap of Chapter 10: a node selector says where a Pod must go, while a toleration only says where it may go.
+- **Changing a Pod.** Most of a Pod's spec cannot be changed after it is created. Container images are one of the few fields you can edit in place. In practice you change the template in a controller, which replaces Pods (Chapter 12).
+
+### Ephemeral containers: debugging a running Pod
+
+A Pod's container list is fixed, so debugging uses a separate mechanism. An **ephemeral container** is added to a running Pod through its `ephemeralcontainers` subresource, usually with `kubectl debug`. It cannot have ports, probes or resources, is never restarted, and stays listed until the Pod is deleted.
+
+```bash
+# Add a busybox shell to the Pod "api", in the PID namespace of its container "api".
+kubectl debug -it api --image=busybox:1.36 --target=api -- sh
+```
+
+`--target` puts the debug container into the target container's PID namespace, so `ps` shows the app's processes even when the app's image has no shell at all. Chapter 27 uses this for real investigations.
+
+<Takeaway>
+A Pod spec is a list of containers plus the things they share: volumes, a service account, scheduling rules, security settings and a grace period. Each field maps to a mechanism from an earlier or later chapter, and the same shape appears inside every workload controller's template.
+</Takeaway>
+
+## Hands-On: Pods in a kind Cluster
+
+These exercises use a one-node kind cluster. kind removes the control-plane taint on a single-node cluster, so Pods run on the control-plane node, which is a Docker container you can `docker exec` into.
+
+```bash
+kind create cluster --name pods
+kubectl get nodes        # one node, pods-control-plane, Ready
+```
+
+### 1. Two containers, one localhost, one emptyDir
+
+Save this as `duo.yaml`. The `writer` container writes the date into a shared `emptyDir` every five seconds, and nginx serves that directory.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: duo
+spec:
+  volumes:
+  - name: html
+    emptyDir: {}
+  containers:
+  - name: web
+    image: nginx:1.27
+    ports:
+    - containerPort: 80
+    volumeMounts:
+    - name: html
+      mountPath: /usr/share/nginx/html
+  - name: writer
+    image: busybox:1.36
+    command: ["sh", "-c", "while true; do date > /html/index.html; sleep 5; done"]
+    volumeMounts:
+    - name: html
+      mountPath: /html
+```
+
+```bash
+kubectl apply -f duo.yaml
+kubectl get pod duo -o wide
+# NAME   READY   STATUS    RESTARTS   AGE   IP           NODE                 ...
+# duo    2/2     Running   0          15s   10.244.0.5   pods-control-plane   ...
+```
+
+Now exec into each container and compare what they share and what they do not:
+
+<CodeTabs labels={['Shared', 'Private']}>
+
+```bash
+# writer has no web server, yet localhost:80 answers: nginx is in the same netns.
+kubectl exec duo -c writer -- wget -qO- http://localhost
+# Fri Nov 27 10:14:05 UTC 2026
+
+# The same hostname in both containers: the shared UTS namespace.
+kubectl exec duo -c writer -- hostname
+# duo
+kubectl exec duo -c web -- hostname
+# duo
+```
+
+```bash
+# Separate PID namespaces: each container sees only its own processes.
+kubectl exec duo -c writer -- ps
+# PID   USER     TIME  COMMAND
+#     1 root      0:00 sh -c while true; do date > /html/index.html; sleep 5; done
+#   ...           (a sleep, and ps itself)
+
+# Separate root filesystems: nginx's config does not exist in writer's mount namespace.
+kubectl exec duo -c writer -- ls /etc/nginx
+# ls: /etc/nginx: No such file or directory
+```
+
+</CodeTabs>
+
+### 2. Look at the Pod from the node
+
+Open a shell on the node, find the sandbox and the two containers, and compare their namespaces the way Chapter 02, sec 1 did.
+
+```bash
+docker exec -it pods-control-plane bash
+
+# Inside the node:
+POD=$(crictl pods --name duo -q)
+PAUSE=$(crictl inspectp -o go-template --template '{{.info.pid}}' $POD)
+WEB=$(crictl inspect -o go-template --template '{{.info.pid}}' $(crictl ps --pod $POD --name web -q))
+WRITER=$(crictl inspect -o go-template --template '{{.info.pid}}' $(crictl ps --pod $POD --name writer -q))
+
+for p in $PAUSE $WEB $WRITER; do
+  echo "$(ps -o comm= -p $p) net=$(readlink /proc/$p/ns/net) mnt=$(readlink /proc/$p/ns/mnt) pid=$(readlink /proc/$p/ns/pid)"
+done
+# pause net=net:[4026532712] mnt=mnt:[4026532710] pid=pid:[4026532714]
+# nginx net=net:[4026532712] mnt=mnt:[4026532790] pid=pid:[4026532791]
+# sh    net=net:[4026532712] mnt=mnt:[4026532795] pid=pid:[4026532796]
+```
+
+One network namespace, three mount namespaces, three PID namespaces: the table from sec 2, read straight from the kernel. Enter the pause container's network namespace and you find the Pod's IP there:
+
+```bash
+nsenter --target $PAUSE --net ip -brief addr
+# lo               UNKNOWN        127.0.0.1/8 ::1/128
+# eth0@if9         UP             10.244.0.5/24 ...
+```
+
+While you are on the node, look at the static Pods that run the control plane, then leave:
+
+```bash
+ls /etc/kubernetes/manifests
+# etcd.yaml  kube-apiserver.yaml  kube-controller-manager.yaml  kube-scheduler.yaml
+exit
+```
+
+```bash
+# Their mirror Pods carry the node name and record where they came from.
+kubectl get pods -n kube-system -o name | grep control-plane
+# pod/etcd-pods-control-plane
+# pod/kube-apiserver-pods-control-plane
+# ...
+kubectl get pod -n kube-system kube-scheduler-pods-control-plane \
+  -o jsonpath='{.metadata.annotations.kubernetes\.io/config\.source}{"\n"}'
+# file
+```
+
+### 3. Join nginx's PID namespace with an ephemeral container
+
+```bash
+kubectl debug -it duo --image=busybox:1.36 --target=web -- sh
+# Inside the ephemeral container:
+ps
+# PID   USER     TIME  COMMAND
+#     1 root      0:00 nginx: master process nginx -g daemon off;
+#    29 101       0:00 nginx: worker process
+#   ...
+exit
+```
+
+### 4. Break it: CrashLoopBackOff and OOMKilled
+
+```bash
+kubectl run crasher --image=busybox:1.36 -- sh -c 'echo starting; sleep 2; echo "config missing" >&2; exit 1'
+kubectl get pod crasher -w
+# NAME      READY   STATUS             RESTARTS      AGE
+# crasher   1/1     Running            0             4s
+# crasher   0/1     Error              0             6s
+# crasher   1/1     Running            1 (2s ago)    8s
+# crasher   0/1     Error              1 (4s ago)    10s
+# crasher   0/1     CrashLoopBackOff   1 (14s ago)   20s
+# ...         (the gaps between restarts keep growing; press Ctrl-C)
+```
+
+Now follow the debugging steps from sec 8:
+
+```bash
+kubectl describe pod crasher | grep -A6 'State:'
+#     State:          Waiting
+#       Reason:       CrashLoopBackOff
+#     Last State:     Terminated
+#       Reason:       Error
+#       Exit Code:    1
+#       ...
+
+kubectl logs crasher --previous
+# starting
+# config missing
+```
+
+Then a container that hits its memory limit. Save this as `hog.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hog
+spec:
+  containers:
+  - name: hog
+    image: python:3.12-alpine
+    command: ["python3", "-c", "x = bytearray(200 * 1024 * 1024)"]
+    resources:
+      limits:
+        memory: 100Mi
+```
+
+```bash
+kubectl apply -f hog.yaml
+# After the first restart, the last termination is recorded in lastState:
+kubectl get pod hog -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason} {.status.containerStatuses[0].lastState.terminated.exitCode}{"\n"}'
+# OOMKilled 137
+```
+
+### 5. A slow stop: PID 1 and SIGTERM
+
+```bash
+# sleep is PID 1 and has no SIGTERM handler, so it ignores the signal.
+kubectl run sleeper --image=busybox:1.36 -- sleep 3600
+kubectl wait --for=condition=Ready pod/sleeper
+time kubectl delete pod sleeper
+# pod "sleeper" deleted
+# real    0m31s          <- the whole 30-second grace period, then SIGKILL
+
+# A shell that traps SIGTERM exits as soon as it is asked.
+kubectl run sleeper2 --image=busybox:1.36 -- sh -c 'trap "exit 0" TERM; sleep 3600 & wait'
+kubectl wait --for=condition=Ready pod/sleeper2
+time kubectl delete pod sleeper2
+# real    0m2s
+```
+
+### 6. Delete a bare Pod
+
+```bash
+kubectl delete pod duo
+kubectl get pods
+# NAME      READY   STATUS             RESTARTS      AGE
+# crasher   0/1     CrashLoopBackOff   6 (90s ago)   8m
+# hog       0/1     CrashLoopBackOff   5 (60s ago)   6m
+```
+
+Nothing replaces `duo`, because no controller owns it. Compare a Pod that has an owner:
+
+```bash
+kubectl create deployment web --image=nginx:1.27
+kubectl get pods -l app=web
+# web-6d4cf56db6-x2k8q   1/1   Running   0   10s
+kubectl delete pod -l app=web
+kubectl get pods -l app=web
+# web-6d4cf56db6-m7tqz   1/1   Running   0   3s    <- a new Pod: new name, new UID
+```
+
+Clean up with `kind delete cluster --name pods`.
+
+### From one Pod to many
+
+Everything in this chapter happens to one Pod on one node. Nothing keeps a Pod alive once it is deleted, and nothing runs ten copies of it. That is the job of the controllers built on top of Pods, starting with ReplicaSets and Deployments in Chapter 12.
+
+<Takeaway>
+A Pod is a set of containers that share a sandbox: one network namespace with one IP, one hostname, IPC and volumes, held open by the pause container. The kubelet on its node turns the bound Pod into processes through the CRI, runs init containers and sidecars in order, restarts crashed containers in place with a growing back-off, and stops everything gracefully on deletion. A Pod is never moved or recreated by itself; controllers do that by making new Pods.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Which step of start-up a Pod is stuck on | `kubectl describe pod <pod>` (read the Events in order) |
+| Phase, conditions and container states | `kubectl get pod <pod> -o yaml` (the `status` section) |
+| Each condition on one line | `kubectl get pod <pod> -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}'` |
+| Why each container last stopped | `kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[*].lastState.terminated}'` |
+| The logs of the run that crashed | `kubectl logs <pod> -c <container> --previous` |
+| The logs of an init container | `kubectl logs <pod> -c <init-container>` |
+| A shell next to a running container, even a distroless one | `kubectl debug -it <pod> --image=busybox:1.36 --target=<container> -- sh` |
+| A copy of a crashing Pod with a shell instead of the app | `kubectl debug <pod> -it --copy-to=<pod>-debug --container=<container> -- sh` |
+| Whether a Pod has an owner that will replace it | `kubectl get pod <pod> -o jsonpath='{.metadata.ownerReferences[*].kind}'` |
+| The sandbox and containers on the node | `sudo crictl pods --name <pod>` and `sudo crictl ps -a --pod <pod-id>` |
+| A container's host PID, to compare namespaces | `sudo crictl inspect -o go-template --template '{{.info.pid}}' <container-id>` |
+| The Pod's network, as the pause container holds it | `sudo nsenter --target <pause-pid> --net ip -brief addr` |
+| Whether the kubelet is healthy | `journalctl -u kubelet` on the node (look for `PLEG is not healthy`) |
+| Which static Pods the kubelet runs | `ls /etc/kubernetes/manifests` (or the `staticPodPath` in the kubelet's config) |
+
+### Check yourself
+
+1. A Pod has two containers that both try to listen on port 9090. What happens, and why can the same two images run happily as two separate Pods?
+2. An app container in a Pod crashes and restarts. Does the Pod keep its IP? Explain which process holds the namespace, and name one event that can change the IP.
+3. A Pod shows `STATUS CrashLoopBackOff`. What is its phase, where do you find why it crashed, and what does exit code 137 with reason `OOMKilled` tell you?
+4. A Job's Pod runs a batch program plus a log shipper as two app containers, and never completes. What change fixes it, and what else does that change give you on start-up and shutdown?
+5. Every `kubectl delete pod` for one app takes almost exactly 30 seconds, and the container ends with exit code 137. Give two likely causes and a fix for each.
+6. The node running a bare Pod loses power. Walk through what the kubelet, the node lifecycle controller and the API server do over the next few minutes, and explain why the Pod never comes back.
