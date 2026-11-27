@@ -1,0 +1,72 @@
+<svg viewBox="0 0 720 352" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Ownership tree. The Deployment web owns two ReplicaSets: revision 1, web-7c5ddbdf54, scaled to 0 Pods and kept for rollback, and revision 2, web-6b8f9d7c4f, with 3 Pods. Each Pod has an ownerReference pointing up to ReplicaSet web-6b8f9d7c4f with controller true and blockOwnerDeletion true, and each ReplicaSet points up to the Deployment. Deleting the Deployment lets the garbage collector follow these links downwards">
+	<defs>
+		<linearGradient id="ch09-ot-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch09-ot-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WHO OWNS WHOM</text>
+
+	<!-- Deployment -->
+	<rect x="250" y="30" width="220" height="54" rx="10" fill="url(#ch09-ot-grad)" />
+	<text x="360" y="53" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">Deployment web</text>
+	<text x="360" y="72" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">replicas: 3</text>
+
+	<!-- ReplicaSets -->
+	<rect x="40" y="120" width="270" height="54" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2" />
+	<rect x="410" y="120" width="270" height="54" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.4" />
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="175" y="143">ReplicaSet (revision 1)</text>
+		<text x="545" y="143">ReplicaSet (revision 2)</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="175" y="162">web-7c5ddbdf54 · replicas 0</text>
+		<text x="545" y="162">web-6b8f9d7c4f · replicas 3</text>
+	</g>
+	<text x="175" y="200" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">no Pods: kept for rollback</text>
+
+	<!-- RS to Deployment -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4">
+		<line x1="175" y1="120" x2="298" y2="86" marker-end="url(#ch09-ot-arrow)" />
+		<line x1="545" y1="120" x2="422" y2="86" marker-end="url(#ch09-ot-arrow)" />
+	</g>
+	<text x="360" y="110" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">ownerReferences</text>
+
+	<!-- Pods -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2">
+		<rect x="420" y="222" width="80" height="44" rx="8" />
+		<rect x="505" y="222" width="80" height="44" rx="8" />
+		<rect x="590" y="222" width="80" height="44" rx="8" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="460" y="241">Pod</text>
+		<text x="545" y="241">Pod</text>
+		<text x="630" y="241">Pod</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="460" y="257">-x2v9q</text>
+		<text x="545" y="257">-m4j7d</text>
+		<text x="630" y="257">-p8wzn</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4">
+		<line x1="460" y1="222" x2="500" y2="177" marker-end="url(#ch09-ot-arrow)" />
+		<line x1="545" y1="222" x2="545" y2="177" marker-end="url(#ch09-ot-arrow)" />
+		<line x1="630" y1="222" x2="590" y2="177" marker-end="url(#ch09-ot-arrow)" />
+	</g>
+
+	<!-- YAML -->
+	<rect x="40" y="226" width="300" height="114" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="56" y="246" fill="var(--dg-ink-2)"># metadata of each Pod</text>
+		<text x="56" y="263">ownerReferences:</text>
+		<text x="56" y="280">- kind: ReplicaSet</text>
+		<text x="56" y="297">  name: web-6b8f9d7c4f</text>
+		<text x="56" y="314" fill="var(--dg-accent)">  controller: true</text>
+		<text x="56" y="331">  blockOwnerDeletion: true</text>
+	</g>
+
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="420" y="298">Arrows point from dependent to owner.</text>
+		<text x="420" y="315">Delete the Deployment, and the garbage</text>
+		<text x="420" y="332">collector follows them downwards.</text>
+	</g>
+</svg>

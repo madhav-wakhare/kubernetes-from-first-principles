@@ -1,28 +1,820 @@
 ---
 title: "Controllers"
-summary: "Many small loops, each owning one kind of object, working together through the API."
+summary: "A first-principles walkthrough of how real Kubernetes controllers are built: the informer that lists, watches and caches, the work queue that turns events into keys, the expectations that stop a lagging cache from causing double work, owner references and garbage collection, and the Lease that keeps one copy of each loop in charge. It traces a Deployment rollout through two stacked controllers and ends with a small working controller in Go. Written so that the toy loop from Chapter 06 and every production controller in the rest of the course read as the same program at different sizes."
 chapter: 9
 duration: "3-4 hours"
 part: control-loop
-status: outline
 ---
 
-## Informers, listers and work queues
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import InformerPipeline from '../../components/diagrams/ch09/InformerPipeline.astro';
+import SharedInformers from '../../components/diagrams/ch09/SharedInformers.astro';
+import Expectations from '../../components/diagrams/ch09/Expectations.astro';
+import OwnershipTree from '../../components/diagrams/ch09/OwnershipTree.astro';
+import RollingUpdate from '../../components/diagrams/ch09/RollingUpdate.astro';
+import LeaseElection from '../../components/diagrams/ch09/LeaseElection.astro';
 
-_To be written._
+## What a Controller Is
 
-## Owner references and garbage collection
+Chapter 06 wrote a control loop in a page of Python and listed what it got wrong: it polled, two copies fought, it acted on stale reads, it trusted labels anyone could fake, and it kept no public record. Chapters 07 and 08 built an API server that streams changes and a store that gives every object one true version. This chapter fixes each flaw in turn.
 
-_To be written._
+A **controller**, in Kubernetes, is a control loop that **owns one kind of object, or one aspect of one**. It reads desired and current state from the API server and writes whatever changes close the gap back to the API server. It never talks to another controller. The ReplicaSet controller owns "the right number of Pods exist for each ReplicaSet". The EndpointSlice controller owns "each Service's EndpointSlices list its ready Pods". Neither knows the other exists.
 
-## The Deployment controller, step by step
+### One process, dozens of loops
 
-_To be written._
+Most built-in controllers are compiled into one binary, **`kube-controller-manager`**, which runs a few dozen of them in one process. Each is still an independent loop with its own queue and workers; they share a process to share a cache and a leader election (sec 4 and sec 8).
 
-## Leader election
+| Controller | What it owns | Covered in |
+|---|---|---|
+| **Deployment** | ReplicaSets for each Deployment, and the rollout between them | sec 7, Chapter 12 |
+| **ReplicaSet** | The number of Pods for each ReplicaSet | sec 5, Chapter 12 |
+| **StatefulSet** | Pods with stable names and volumes, created in order | Chapter 13 |
+| **DaemonSet** | One Pod on each matching node | Chapter 14 |
+| **Job** and **CronJob** | Pods that run to completion, and Jobs created on a schedule | Chapter 14 |
+| **EndpointSlice** | The list of ready Pod addresses behind each Service | Chapter 17 |
+| **Namespace** | Deleting everything inside a namespace that is being deleted | Chapter 07 |
+| **ServiceAccount** and **token** | A `default` ServiceAccount in every namespace, and tokens for legacy token Secrets | Chapter 26 |
+| **Node lifecycle** | Marking nodes whose heartbeat Lease has gone stale, and tainting them so their Pods are evicted | Chapter 11 |
+| **Garbage collector** | Deleting objects whose owner has gone | sec 6 |
+| **PersistentVolume binder** | Matching PersistentVolumeClaims to PersistentVolumes | Chapter 21 |
+| **Horizontal Pod Autoscaler** | `spec.replicas` of a scale target, from metrics | Chapter 25 |
 
-_To be written._
+There are more: ResourceQuota, PodDisruptionBudget status, certificate signing, TTL cleanup of finished Jobs, and one that copies the cluster's CA certificate into a ConfigMap called `kube-root-ca.crt` in every namespace. That last one is very close to the controller you will write in sec 10.
 
-## Write a tiny controller
+### cloud-controller-manager
 
-_To be written._
+Loops that need a cloud provider's API, such as "this Node's machine was deleted in EC2" or "this `LoadBalancer` Service needs a load balancer", live in a separate binary, **`cloud-controller-manager`**, one per provider. It typically runs a node controller (fill in a new Node's provider ID, addresses and zone labels, and delete Nodes whose machine is gone), a route controller and a service controller for load balancers. On EKS the provider runs it for you (Chapter 32), and load balancers are often handed to the AWS Load Balancer Controller (Chapter 35).
+
+#### Why one owner per thing is a deliberate design, not a detail
+
+Chapter 06, sec 8 showed two writers with different goals for one field fighting forever. Kubernetes avoids most of those fights by construction: each controller writes a narrow set of fields on a narrow set of objects, and only reads everything else. The Deployment controller writes a ReplicaSet's `spec.replicas`; the ReplicaSet controller writes its `status`. Cooperation happens through fields one writes and the other reads. The small scope also makes each controller easy to reason about: you can state its whole job in one sentence.
+
+<Takeaway>
+A controller is a control loop that owns one kind of object, or one aspect of one, and talks only to the API server. `kube-controller-manager` runs a few dozen of them in one process; `cloud-controller-manager` runs the ones that need a cloud provider's API.
+</Takeaway>
+
+## From Polling to an Informer
+
+The toy loop's first flaw was cost: every pass listed everything. Chapter 07 gave the fix in protocol form: list once, watch from the list's `resourceVersion`, reconnect from the last version seen, and relist on `410 Gone`. An **informer** is that protocol packaged as a reusable component, with a cache on the end. We use the names from **client-go**, the Go library the built-in controllers use, because they are the names you will meet in code and logs.
+
+An informer has four parts, and each one does one job.
+
+| Part | Job |
+|---|---|
+| **Reflector** | Runs list-then-watch against the API server for one resource, handles reconnects, bookmarks and relists, and pushes every change it sees into a queue |
+| **DeltaFIFO** | A first-in, first-out queue of changes ("deltas") per object, so changes are applied in order and none is skipped |
+| **Indexer** | The cache: a thread-safe map from a key to the latest copy of each object, with optional extra indexes |
+| **Event handlers** | Functions the controller registers, called after the cache has been updated: on add, on update, on delete |
+
+<Diagram caption="One controller, from the watch stream to the write">
+	<InformerPipeline />
+</Diagram>
+
+### The cache and its keys
+
+The Indexer stores each object under a **key**: `namespace/name` for a namespaced object, such as `default/web-7c5ddbdf54`, and just the name for a cluster-scoped one such as a Node. It can also keep **indexes**, such as "Pods by node name", so that "all Pods on node-3" is a map lookup instead of a scan.
+
+### Listers: reading without asking
+
+A **lister** is a read-only view of the Indexer with typed methods: `Get(name)`, `List(selector)`, and per-namespace versions of both. When the ReplicaSet controller needs "all Pods in `default` with label `app=web`", its Pod lister answers from memory and sends nothing to the API server.
+
+Two rules come with that speed.
+
+- **The cache is a little behind.** It is as fresh as the last event the watch delivered: usually milliseconds old, sometimes much older. Sec 5 deals with the consequences.
+- **Objects from a lister are shared.** The lister returns a pointer into the cache. If your code changes that object, it changes the cache for every other reader in the process. Make a copy first (in Go, `obj.DeepCopy()`), change the copy, and send the copy to the API server.
+
+### Resync
+
+An informer can be given a **resync period**. When it expires, the informer hands every object in its cache to the update handlers again, as if each had changed. A resync does **not** contact the API server; it replays the cache, giving the controller a regular chance to reconsider every object. That catches decisions that depended on something outside the cluster, or that a bug got wrong: the level-triggered safety net from Chapter 06, sec 5. A handler can spot a resync because the old and new copies carry the same `resourceVersion`, and some built-in controllers ignore resyncs for that reason. `kube-controller-manager` bases its resync periods on `--min-resync-period`, which defaults to 12 hours.
+
+#### A relist and a resync fix different things
+
+They are easy to mix up. A **relist** goes to the API server and fixes the *cache* when the watch has missed changes, for example after `410 Gone`. A **resync** stays in memory and fixes the *controller* when it has missed a decision. A healthy informer relists rarely and resyncs on a timer.
+
+<Takeaway>
+An informer turns list-and-watch into a local cache. A reflector streams changes in, a FIFO keeps them in order, an indexer stores the latest copy of every object by key, and handlers are told after each update. Listers read that cache without touching the API server; never modify what they return.
+</Takeaway>
+
+## Keys, Not Events: The Work Queue
+
+The tempting design is to do the work inside the handler: a Pod was deleted, so create one. That is the edge-triggered design Chapter 06, sec 5 took apart. Real controllers do something smaller. **A handler only computes a key and adds it to a work queue.** Separate worker goroutines take keys off the queue and reconcile.
+
+### What a handler does
+
+When a ReplicaSet changes, the ReplicaSet controller's handler adds that ReplicaSet's key. When a Pod changes, the handler looks up the Pod's controlling owner (sec 6) and adds *the ReplicaSet's* key. No API calls, no decisions. Handlers are called one event at a time, so anything slow in one delays every later event for that controller.
+
+### What the work queue guarantees
+
+The **work queue** in client-go is not a plain FIFO. It has three properties that make level-triggered reconciling cheap and safe.
+
+- **Deduplication.** A key that is already waiting is not added twice. If a ReplicaSet's ten Pods all change in the same second, its key is queued once, and one reconcile handles all ten changes, because it reads current state rather than the events.
+- **One worker per key at a time.** While a worker holds a key, that key is not given to any other worker. If the key is added again during processing, the queue marks it **dirty** and hands it out again only after the first worker calls `Done`. Two workers can never reconcile the same object at once, so the controller cannot race with itself.
+- **Rate-limited retries.** If a reconcile fails, the worker calls `AddRateLimited(key)`. The key comes back after a delay that grows on each failure. When a reconcile succeeds, `Forget(key)` resets the delay. client-go's default controller limiter combines a per-key exponential backoff (starting at 5 milliseconds and doubling, up to 1,000 seconds) with an overall token bucket of 10 retries per second, bursting to 100.
+
+<p class="analogy">Think of the call-back list at a busy front desk. When a customer rings five times, the receptionist writes their name down once, not five messages. Whoever returns the call opens that customer's file and deals with where things stand now, not with what each of the five calls said.</p>
+
+### A key through the queue
+
+Follow one ReplicaSet key, `default/web-7c5ddbdf54`, through a busy moment.
+
+<Steps>
+
+1. **Three Pods change within a few milliseconds.** One is deleted, two update their status. The Pod informer applies each change to its cache and calls the ReplicaSet controller's handlers three times.
+2. **Each handler adds the same key.** The first `Add` puts `default/web-7c5ddbdf54` on the queue. The next two find it already waiting and change nothing.
+3. **A worker calls `Get`** and receives the key. The key is now marked as processing.
+4. **A fourth Pod event arrives** while the worker is busy. The handler adds the key again; the queue marks it dirty but does not hand it to a second worker.
+5. **The worker reconciles.** It splits the key into namespace and name, reads the ReplicaSet from the lister, lists its Pods from the Pod lister, compares, and creates one Pod through the API server.
+6. **The worker calls `Forget` and then `Done`.** Because the key was dirty, the queue puts it back straight away.
+7. **A worker picks it up again** and reconciles from scratch. This time the counts match, so it writes nothing. Four events cost two reconciles, and the second was a cheap no-op.
+
+</Steps>
+
+If step 5 had failed, say with a `409 Conflict`, the worker would have called `AddRateLimited` instead of `Forget`, and the key would return after 5 milliseconds, then 10, then 20, until a reconcile succeeds. A controller that cannot make progress backs off instead of hammering the API server.
+
+### Why the key, and not the event
+
+Putting only the key on the queue throws information away on purpose. The event said "Pod X was deleted"; the key says "look at ReplicaSet Y". By the time a worker gets to the key, the event may be out of date, but the reconcile reads current state, so it acts on what is true now. Missed, duplicate and out-of-order events all collapse into one outcome: the key is reconciled at least once after the last change.
+
+<Callout title="Rule of thumb: a reconcile takes a key and nothing else">
+Write the reconcile function as if it had never seen an event. It receives a namespace and a name, reads everything it needs from listers, works out the desired outcome, and makes idempotent writes. If it needs to know "what just happened" to decide correctly, the design will break the first time an event is lost.
+</Callout>
+
+<Takeaway>
+Event handlers only turn a change into a key and add it to a work queue. The queue removes duplicates, never gives one key to two workers at once, and retries failures with exponential backoff. Workers reconcile each key from current cached state, so many events cost one reconcile, and lost events cost nothing.
+</Takeaway>
+
+## Shared Informers
+
+Many controllers care about the same kinds. The Deployment, ReplicaSet, StatefulSet, DaemonSet, Job, EndpointSlice and disruption controllers all read Pods. If each built its own Pod informer, the process would hold seven watches on Pods and seven copies of every Pod in memory.
+
+A **shared informer** solves this. The process creates one **shared informer factory**, and each controller asks it for "the Pod informer" and registers its handlers on it. The first request creates the informer; later requests return the same one. When the factory starts, it runs **one reflector, one watch and one cache per kind**, and delivers each change to every registered handler.
+
+<Diagram caption="Controllers share informers: one watch and one cache per kind">
+	<SharedInformers />
+</Diagram>
+
+### What sharing costs and buys
+
+| | One informer per controller | Shared informers |
+|---|---|---|
+| Watches on the API server | One per controller per kind | One per kind |
+| Memory | A full copy of each kind per controller | One copy per kind |
+| Consistency between controllers | Each controller's cache may be at a slightly different point | Every controller reads the same cache |
+| Mistakes | A controller that modifies a cached object only damages its own copy | A controller that modifies a cached object damages everyone's view |
+
+The last row is why the "never modify what a lister returns" rule from sec 2 is strict. In a shared cache, one careless line corrupts the view of every controller in the process.
+
+The garbage collector, which must follow owner references across every kind including custom resources, goes further: it uses **metadata-only informers**, which cache just each object's `metadata`.
+
+#### Wait for the cache before you act
+
+An informer's cache starts empty. A controller that reconciled before the initial list arrived would see "no Pods" for every ReplicaSet and create a full new set. So every controller waits until its informers report **synced** before starting workers. In client-go this is `WaitForCacheSync`, which you will call in sec 10.
+
+<Takeaway>
+A shared informer factory gives each process one watch and one cache per kind, shared by every controller that registers handlers on it. That saves API server load and memory, makes the never-modify rule strict, and requires every controller to wait for the caches to sync before it acts.
+</Takeaway>
+
+## Expectations: Acting Ahead of the Cache
+
+The informer cache fixed polling and created the stale-read problem Chapter 06, sec 4 warned about. A ReplicaSet wants 3 Pods and its cache shows 1. The controller creates 2. Before the watch delivers those two new Pods, another event queues the ReplicaSet's key again: perhaps a status update on the one existing Pod. The worker reads the cache, still sees 1 Pod, and creates 2 more. Now there are 5, and on a later pass the controller deletes 2. It converges in the end, but Pods were started and killed for nothing, and on a large ReplicaSet the overshoot can be hundreds.
+
+`resourceVersion` cannot prevent this: it guards updates to an existing object, and these are **creates** of new objects with generated names, so there is nothing to conflict with.
+
+### Remember what you asked for
+
+The ReplicaSet controller (and the DaemonSet and Job controllers, among others) uses **expectations**: a small in-memory record, per owner key, of how many creations and deletions it has asked for and not yet seen in its cache.
+
+<Diagram caption="Without expectations a stale cache causes double creation; with them the controller waits">
+	<Expectations />
+</Diagram>
+
+<Steps>
+
+1. **Before creating, record the intent.** The controller is about to create 2 Pods for `default/web-7c5ddbdf54`, so it records "expect 2 additions" for that key.
+2. **Create the Pods** through the API server.
+3. **Count them down as they arrive.** The Pod informer's add handler sees each new Pod, finds its owning ReplicaSet, and lowers that key's expected additions by one. Deletions work the same way, tracked by Pod UID.
+4. **Skip work until expectations are met.** When a worker reconciles the key, it first asks "are this key's expectations satisfied?". If additions are still due, it does not create or delete Pods on this pass. It still updates the ReplicaSet's status, which is always safe.
+5. **Act again once the cache has caught up.** When the count reaches zero, the cache reflects everything the controller did, and the next reconcile acts normally.
+
+</Steps>
+
+Two details keep it from getting stuck. If a create call fails, the controller lowers the expectation itself, because no event will ever arrive for a Pod that was never created. And expectations **expire**: a record older than a timeout (five minutes in the ReplicaSet controller) is treated as satisfied. A lost event can delay the controller, but it cannot stall it forever.
+
+The ReplicaSet controller is cautious in one more way: when it needs many Pods, it sends creates in batches of 1, 2, 4 and so on, doubling while they succeed and stopping at the first failure. If a quota or webhook is rejecting Pods, it learns that after a handful of requests instead of hundreds.
+
+#### Why expectations are a hint, not a source of truth
+
+Expectations live only in memory. If the controller restarts they are gone, and that is fine: the new process syncs its cache from a fresh list and has nothing outstanding. Expectations never decide *what* the world should look like, only *when* the cache can be trusted again, so the design stays level-triggered.
+
+<Takeaway>
+A controller that creates objects can see a cache that does not yet include them, and create them twice. Expectations record how many creations and deletions are outstanding per owner, are counted down by informer events, and expire after a timeout. Until they are met, the controller does not act on that owner.
+</Takeaway>
+
+## Owner References and Garbage Collection
+
+The toy loop found its processes by a label anyone could fake. Kubernetes uses labels and selectors to *find* candidates, but records *ownership* separately, in **`metadata.ownerReferences`**. Chapter 07, sec 10 introduced the field and the deletion policies; here is how controllers and the garbage collector use it.
+
+### The fields
+
+Each entry in `ownerReferences` identifies one owner.
+
+| Field | Meaning |
+|---|---|
+| `apiVersion`, `kind`, `name` | Which object owns this one |
+| `uid` | The owner's unique ID. A new object with the same name is a different owner. |
+| `controller` | `true` if this owner is the **managing controller**. At most one owner reference per object may say `true`. |
+| `blockOwnerDeletion` | `true` if a foreground delete of the owner must wait for this dependent to be gone |
+
+An owner must be in the same namespace as its dependent, or be cluster-scoped. A cluster-scoped object cannot have a namespaced owner. The garbage collector treats a reference that breaks these rules as invalid and records a warning event.
+
+<Diagram caption="A Deployment owns ReplicaSets; each ReplicaSet owns its Pods">
+	<OwnershipTree />
+</Diagram>
+
+### How the ReplicaSet controller uses it
+
+The `controller: true` reference is what fixes the toy loop's fake-label problem. On every reconcile, the ReplicaSet controller lists the Pods in its namespace that match its selector, and sorts them:
+
+- **Pods it already controls** (their controller reference carries its UID) count towards its replicas.
+- **Orphans** that match its selector and have **no** controller reference are **adopted**: the controller patches an owner reference onto them, and they count from then on.
+- **Pods controlled by something else** are ignored, even if their labels match. A stray Pod with `app=web` owned by a Job is never counted or deleted by the `web` ReplicaSet.
+- **Pods it controls that no longer match the selector** are **released**: the controller removes its owner reference and creates a replacement. Relabelling a misbehaving Pod is therefore a way to pull it out, still running, for inspection.
+
+The Deployment controller does the same with ReplicaSets.
+
+### The garbage collector
+
+The **garbage collector** is a controller in `kube-controller-manager` that keeps a graph of every owner reference in the cluster, built from the metadata-only informers of sec 4. It acts in two situations.
+
+- **A dependent whose owner is gone.** If an object's owner reference names a UID that no longer exists, the garbage collector deletes the dependent. This is how a cascading delete reaches the bottom of the tree.
+- **An owner being deleted with a policy.** The policy decides the order.
+
+| Policy | `kubectl delete --cascade=` | What happens |
+|---|---|---|
+| **Background** | `background` (the default) | The owner is deleted at once. The garbage collector then finds dependents whose owner no longer exists and deletes them. |
+| **Foreground** | `foreground` | The owner gets a `deletionTimestamp` and the `foregroundDeletion` finalizer, so it stays visible as terminating. The garbage collector deletes dependents first, and removes the finalizer once every dependent with `blockOwnerDeletion: true` is gone. |
+| **Orphan** | `orphan` | The owner gets the `orphan` finalizer. The garbage collector removes the owner reference from each dependent, then removes the finalizer. The dependents keep running with no owner. |
+
+Finalizers work as Chapter 07, sec 10 described; `foregroundDeletion` and `orphan` are simply two finalizers whose controller is the garbage collector. Foreground deletion suits scripts where "the Deployment is gone" must mean "its Pods are gone too". Orphan deletion replaces an owner without disturbing what it owns, and you will use it in sec 9.
+
+<Callout title="Owner references lead you to the source" kind="ok">
+When something in the cluster keeps changing back, follow its owner references upwards until you reach an object that nothing owns. That top object is where the desired state lives, and it is the one to change. The Debugging Cheat-Sheet at the end of this chapter has the one-line command for each step.
+</Callout>
+
+<Takeaway>
+Ownership lives in `metadata.ownerReferences`, keyed by UID, with at most one controlling owner per object. Controllers count only what they control, adopt matching orphans and release objects that stop matching. The garbage collector deletes dependents whose owners are gone: in the background by default, first in foreground mode, or not at all in orphan mode.
+</Takeaway>
+
+## The Deployment Controller, Step by Step
+
+Chapter 06 showed that a Deployment is two loops stacked: the Deployment controller reconciles ReplicaSets, and the ReplicaSet controller reconciles Pods. Chapter 12 covers Deployments from the user's side; here we look from inside the controller.
+
+### What it watches and what it writes
+
+The Deployment controller puts **Deployment keys** on its queue. A Deployment event queues that Deployment; a ReplicaSet event, including a `status` change, queues its controlling Deployment. It also watches Pod deletions, which the `Recreate` strategy needs. It writes ReplicaSets, the Deployment's `status`, and Events. It never creates or deletes a Pod.
+
+### pod-template-hash: one ReplicaSet per template
+
+On each reconcile, the Deployment controller hashes the Pod template and looks for a ReplicaSet it controls with a matching template. The hash becomes a **`pod-template-hash`** label in the ReplicaSet's selector and Pod template, so every Pod carries it, and the suffix of the ReplicaSet's name. Sibling ReplicaSets therefore never select each other's Pods, even though all carry `app=web`. Any change to the template means a new hash and a new ReplicaSet; changing `spec.replicas` only scales the existing one.
+
+### A rolling update, traced
+
+Take a Deployment with `replicas: 4` and the default `RollingUpdate` strategy, where `maxSurge` and `maxUnavailable` are both 25%. A quarter of 4 is 1 Pod either way (surge rounds up, unavailable rounds down). So during the rollout there may be at most **5 Pods** (4 + 1), and at least **3 must be available** (4 - 1). You change the image.
+
+<Diagram caption="A rolling update with replicas 4, maxSurge 1, maxUnavailable 1 (simplified: one Pod becomes ready at a time)">
+	<RollingUpdate />
+</Diagram>
+
+<Steps>
+
+1. **The spec changes.** `kubectl set image` updates the Deployment, the API server increases `metadata.generation`, and the handler queues `default/web`.
+2. **A new ReplicaSet appears.** A worker finds no ReplicaSet for the new hash and creates one, owned by the Deployment, with the next number in its `deployment.kubernetes.io/revision` annotation and a size that keeps the total within the surge limit: 4 old + 1 new = 5.
+3. **The old ReplicaSet shrinks.** In the same reconcile, four old Pods are available and at least 3 must stay so, so it scales the old ReplicaSet from 4 to 3.
+4. **The ReplicaSet controller acts.** Only two numbers changed. The ReplicaSet controller creates one Pod for the new ReplicaSet and deletes one from the old, with expectations guarding both.
+5. **Readiness drives the next step.** When the kubelet marks the new Pod ready, the ReplicaSet controller updates the new ReplicaSet's `status.availableReplicas`. That status change queues `default/web` again, and the Deployment controller makes the next move: one more new, one fewer old.
+6. **Repeat until done.** When the new ReplicaSet has 4 available Pods and the old one has 0, the rollout is complete. The old ReplicaSet is kept, scaled to 0, as history.
+
+</Steps>
+
+Every step is the same reconcile, run again on fresh state. The controller has no "rollout at step 3" variable; it looks at the ReplicaSets and their available counts and computes the next safe move. If it crashes halfway, the next leader (sec 8) carries on. If you change the image mid-rollout, the next reconcile finds a third template and moves towards that. And the two controllers talk only through `status`: one reports, the other reads and decides.
+
+A Pod counts as **available** once it has been ready for `minReadySeconds` (0 by default); raising it catches Pods that crash soon after starting.
+
+### Revision history and rollback
+
+Old ReplicaSets, scaled to zero, are the Deployment's **revision history**. `spec.revisionHistoryLimit` (10 by default) is how many old ones the controller keeps; it deletes the oldest beyond that itself.
+
+A **rollback** is not special inside the controller. `kubectl rollout undo` copies the target revision's Pod template back into the Deployment's `spec.template`. To the controller that is an ordinary template change, but the hash matches an existing ReplicaSet, so it scales that one up and gives it the next revision number. Rolling back from revision 2 to revision 1 produces revision 3, and revision 1 leaves the history list.
+
+### Status, conditions and observedGeneration
+
+The Deployment controller ends every reconcile by writing `status`: `replicas`, `updatedReplicas` (Pods from the newest template), `readyReplicas`, `availableReplicas`, `unavailableReplicas`, and `observedGeneration`, which Chapter 06, sec 6 taught you to compare with `metadata.generation`. It also maintains two conditions.
+
+| Condition | `True` means | Typical reasons |
+|---|---|---|
+| `Available` | At least `replicas - maxUnavailable` Pods are available | `MinimumReplicasAvailable`, or `MinimumReplicasUnavailable` when `False` |
+| `Progressing` | The rollout is moving, or has finished | `NewReplicaSetCreated`, `ReplicaSetUpdated`, and `NewReplicaSetAvailable` when complete |
+
+If no progress is made for `spec.progressDeadlineSeconds` (600 by default), the controller sets `Progressing` to `False` with reason `ProgressDeadlineExceeded`. It does not roll back on its own; it reports, and `kubectl rollout status` exits with an error so a pipeline can decide.
+
+<Takeaway>
+The Deployment controller never touches Pods. It hashes the Pod template, keeps one ReplicaSet per template, and on every reconcile moves replicas from old ReplicaSets to the new one within `maxSurge` and `maxUnavailable`, paced by the ReplicaSets' reported availability. Old ReplicaSets are the revision history, a rollback is just a template change, and status reports progress against `observedGeneration`.
+</Takeaway>
+
+## Leader Election
+
+The toy loop's second flaw was that two copies fight. A production control plane runs `kube-controller-manager` on every control plane node, usually three. If all three reconciled at once, each would act on its own cache, and each process's expectations would know nothing of the others' creates. So only **one copy acts at a time**; the others keep their informers warm and wait.
+
+Choosing that copy is **leader election**, and Kubernetes builds it out of an ordinary API object: a **`Lease`** in the API group `coordination.k8s.io/v1`. Chapter 08, sec 7 showed the object and its compare-and-swap foundations. Here is the protocol on top.
+
+<Diagram caption="Leader election with a Lease: one holder renews, the others wait for it to go stale">
+	<LeaseElection />
+</Diagram>
+
+### The Lease fields
+
+| Field | Meaning |
+|---|---|
+| `spec.holderIdentity` | Who holds the lease. For `kube-controller-manager` this is the host name plus a random suffix, unique per process start. |
+| `spec.leaseDurationSeconds` | How long the others must wait after the last renewal before they may take over |
+| `spec.acquireTime` | When the current holder took the lease |
+| `spec.renewTime` | When the current holder last renewed it |
+| `spec.leaseTransitions` | How many times the lease has changed hands |
+
+### The protocol
+
+`kube-controller-manager` uses client-go's leader election package with these defaults: a lease duration of 15 seconds (`--leader-elect-lease-duration`), a renew deadline of 10 seconds (`--leader-elect-renew-deadline`), and a retry period of 2 seconds (`--leader-elect-retry-period`).
+
+- **Every candidate tries every retry period.** It reads the Lease. If there is no holder, or the record has not changed for longer than the lease duration, it writes its own `holderIdentity`, `acquireTime` and `renewTime`.
+- **The write is guarded** by the `resourceVersion` it read (Chapter 07, sec 6). If two standbys try at once, one gets `409 Conflict`, reads again, and sees the new holder.
+- **The leader renews every retry period** by updating `renewTime`: a small write through the API server into etcd.
+- **The leader gives up first.** If it cannot renew within the renew deadline (10 s), it stops leading, and `kube-controller-manager` exits and restarts as an ordinary candidate. Because 10 is less than 15, a leader that is cut off stops acting a few seconds before anyone else may start.
+
+Candidates judge staleness by their **own** clock: each one notes when it last saw the Lease record change and counts from there. They do not compare `renewTime` with their local time, so modest clock differences between control plane machines do not matter.
+
+### When the leader dies
+
+If the leader's machine loses power, nobody releases the Lease. The standbys see the record stop changing, wait out the lease duration, and the first to retry takes over: a pause of roughly 15 to 20 seconds with the defaults. Nothing is lost: desired state is in etcd, the new leader's informers are already synced, and its first reconciles see whatever happened in the gap. Running workloads are not affected.
+
+The whole process shares one Lease, `kube-system/kube-controller-manager`, so all its controllers move together. `kube-scheduler`, `cloud-controller-manager` and the operators you install each hold their own.
+
+#### Why leader election is not a perfect lock
+
+Chapter 08, sec 2 warned that two schedulers can briefly run at once. Suppose the leader is frozen for 20 seconds, say by a stalled virtual machine. Its Lease goes stale and a standby takes over. When the old leader wakes, it has not yet noticed, and for a moment it may still send writes based on its old view. Nothing in the API server checks "is this writer the current leader?".
+
+Kubernetes makes that window harmless with earlier tools. A stale leader's update to an object the new leader has changed fails with `409 Conflict`, and any extra object it creates is seen and corrected on the next level-triggered pass. Leader election makes overlap rare; optimistic concurrency and idempotent reconciles make it survivable.
+
+<Callout title="When controller managers keep restarting" kind="warn">
+A leader that cannot renew its Lease within the renew deadline exits on purpose. If <code>kube-controller-manager</code> or <code>kube-scheduler</code> restarts every few minutes with a log line about losing its lease, the cause is almost never the controller itself. Look at how long API writes take, and behind that at etcd's disk latency (Chapter 08, sec 10).
+</Callout>
+
+<Takeaway>
+Only one copy of each control plane process acts at a time. The holder renews a `coordination.k8s.io/v1` Lease every couple of seconds; standbys take over once it has been stale for `leaseDurationSeconds`, with a `resourceVersion`-guarded write so only one wins. The leader stops itself before the lease can expire, and optimistic concurrency covers the brief overlap that can still happen.
+</Takeaway>
+
+## Hands-On: Watch the Controllers Work
+
+You need `kind` and `kubectl`. Everything here is safe to run on a throwaway cluster.
+
+```bash
+kind create cluster
+kubectl create deployment web --image=nginx:1.27 --replicas=4
+kubectl rollout status deployment/web
+# deployment "web" successfully rolled out
+```
+
+`kubectl create deployment` labels everything `app=web` and names the container `nginx`, after the image.
+
+### Watch a rollout through two controllers
+
+Open a second terminal and watch ReplicaSets. In the first, change the image.
+
+```bash
+# Terminal 2
+kubectl get rs -l app=web -w
+
+# Terminal 1
+kubectl set image deployment/web nginx=nginx:1.28
+```
+
+Terminal 2 shows replicas moving between the ReplicaSets one step at a time. Trimmed, with your own hashes, and with interleaving that varies from run to run, it looks something like this:
+
+```text
+NAME             DESIRED   CURRENT   READY   AGE
+web-7c5ddbdf54   4         4         4       2m
+web-6b8f9d7c4f   1         0         0       0s
+web-7c5ddbdf54   3         4         4       2m
+web-6b8f9d7c4f   1         1         0       0s
+web-7c5ddbdf54   3         3         3       2m
+web-6b8f9d7c4f   1         1         1       3s
+web-6b8f9d7c4f   2         1         1       3s
+web-7c5ddbdf54   2         3         3       2m
+...
+web-7c5ddbdf54   0         0         0       2m
+web-6b8f9d7c4f   4         4         4       12s
+```
+
+Read the columns as two loops. `DESIRED` is `spec.replicas`, written by the **Deployment** controller. `CURRENT` and `READY` come from `status`, written by the **ReplicaSet** controller. Each change to `DESIRED` is followed a moment later by `CURRENT` catching up.
+
+The Events tell the same story in words:
+
+```bash
+kubectl get events --sort-by=.lastTimestamp | grep -E 'deployment/web|replicaset/web'
+```
+
+```text
+40s   Normal   ScalingReplicaSet   deployment/web              Scaled up replica set web-6b8f9d7c4f from 0 to 1
+40s   Normal   SuccessfulCreate    replicaset/web-6b8f9d7c4f   Created pod: web-6b8f9d7c4f-x2v9q
+40s   Normal   ScalingReplicaSet   deployment/web              Scaled down replica set web-7c5ddbdf54 from 4 to 3
+40s   Normal   SuccessfulDelete    replicaset/web-7c5ddbdf54   Deleted pod: web-7c5ddbdf54-4xk2p
+```
+
+`ScalingReplicaSet` events come from the Deployment controller, `SuccessfulCreate` and `SuccessfulDelete` from the ReplicaSet controller. The wording varies a little between versions.
+
+### History and rollback
+
+```bash
+kubectl rollout history deployment/web
+# deployment.apps/web
+# REVISION  CHANGE-CAUSE
+# 1         <none>
+# 2         <none>
+
+kubectl rollout undo deployment/web
+# deployment.apps/web rolled back
+
+kubectl rollout history deployment/web
+# REVISION  CHANGE-CAUSE
+# 2         <none>
+# 3         <none>
+
+kubectl get rs -l app=web
+# NAME             DESIRED   CURRENT   READY   AGE
+# web-6b8f9d7c4f   0         0         0       4m
+# web-7c5ddbdf54   4         4         4       6m
+```
+
+Revision 1 became revision 3, and its original ReplicaSet was scaled back up; no new one was created, because the template hash matched. `CHANGE-CAUSE` shows the Deployment's `kubernetes.io/change-cause` annotation, if you set one. `--to-revision=2` picks a specific revision.
+
+### Follow the owners, then cut them
+
+```bash
+POD=$(kubectl get pods -l app=web -o jsonpath='{.items[0].metadata.name}')
+kubectl get pod $POD -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
+# ReplicaSet/web-7c5ddbdf54
+kubectl get rs web-7c5ddbdf54 -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
+# Deployment/web
+```
+
+Now delete the Deployment with the orphan policy, and look at what is left.
+
+```bash
+kubectl delete deployment web --cascade=orphan
+kubectl get deploy,rs,pods -l app=web
+# No Deployment. Both ReplicaSets and all four Pods are still there.
+
+kubectl get rs web-7c5ddbdf54 -o jsonpath='{.metadata.ownerReferences}{"\n"}'
+# (empty: the garbage collector removed the owner reference)
+
+kubectl create deployment web --image=nginx:1.27 --replicas=4
+kubectl get rs web-7c5ddbdf54 -o jsonpath='{.metadata.ownerReferences[0].name}{"\n"}'
+# web
+```
+
+The new Deployment produced the same template, and so the same hash. It adopted the orphaned ReplicaSets its selector matched and recognised `web-7c5ddbdf54` as current. No Pod was restarted.
+
+### Find the leader
+
+```bash
+kubectl -n kube-system get lease
+# NAME                      HOLDER                                  AGE
+# apiserver-…               apiserver-…_…                           20m
+# kube-controller-manager   kind-control-plane_6f3e2a1c-…           20m
+# kube-scheduler            kind-control-plane_b81d07e4-…           20m
+
+kubectl -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.renewTime}{"\n"}'
+# run it twice, a few seconds apart: the time moves forward
+```
+
+The controller manager's flags and logs are in its static Pod:
+
+```bash
+kubectl -n kube-system get pod kube-controller-manager-kind-control-plane -o yaml | grep -E -- '--(controllers|leader-elect)'
+#     - --controllers=*,bootstrapsigner,tokencleaner
+#     - --leader-elect=true
+
+kubectl -n kube-system logs kube-controller-manager-kind-control-plane | grep -i 'lease'
+# ... attempting to acquire leader lease kube-system/kube-controller-manager...
+# ... successfully acquired lease kube-system/kube-controller-manager
+```
+
+`--controllers` chooses which controllers run: `*` means every controller that is on by default, named entries add ones that are off by default (here, two that kubeadm needs for bootstrap tokens), and a `-` prefix turns one off. `kube-controller-manager --help` lists the names your version accepts, and tuning flags such as `--concurrent-deployment-syncs`, the number of workers on the Deployment controller's queue.
+
+### Optional: a leader handover
+
+A single-node kind cluster has only one candidate. A three-node control plane lets you watch a handover:
+
+<CodeTabs labels={['kind config', 'Stop the leader', 'Watch the Lease']}>
+
+```yaml
+# ha.yaml, then: kind create cluster --name ha --config ha.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: control-plane
+  - role: control-plane
+```
+
+```bash
+# Which node holds the lease? The holder starts with the node's name.
+kubectl -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}{"\n"}'
+# ha-control-plane2_…
+
+# Move that node's static Pod manifest away; its kubelet stops the controller manager.
+docker exec ha-control-plane2 mv /etc/kubernetes/manifests/kube-controller-manager.yaml /root/
+
+# Put it back afterwards:
+docker exec ha-control-plane2 mv /root/kube-controller-manager.yaml /etc/kubernetes/manifests/
+```
+
+```bash
+# Run this in another terminal before stopping the leader.
+kubectl -n kube-system get lease kube-controller-manager -w
+# NAME                      HOLDER                  AGE
+# kube-controller-manager   ha-control-plane2_…     9m
+# kube-controller-manager   ha-control-plane3_…     9m   <- roughly 15-20 seconds later
+```
+
+</CodeTabs>
+
+<Takeaway>
+`kubectl get rs -w` during a rollout shows two loops at work: the Deployment controller writes `DESIRED`, and the ReplicaSet controller brings `CURRENT` and `READY` up to it. Events name the controller behind each step, owner references can be followed upwards and cut with `--cascade=orphan`, and `kubectl get lease -n kube-system` shows which copy is in charge.
+</Takeaway>
+
+## Write a Tiny Controller
+
+Now build one. The goal is small and safe: **every Namespace with a `team` label gets a ConfigMap called `team-info` whose `data.team` matches the label.** If someone deletes or edits the ConfigMap, it comes back; if the label changes, the ConfigMap follows.
+
+The program uses client-go directly, so every piece from secs 2 to 4 is visible. The typed work queue API it uses needs client-go v0.31 or later.
+
+### The program
+
+```go
+// main.go: every Namespace labelled team=<name> gets a ConfigMap
+// called team-info with data.team set to <name>.
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/workqueue"
+)
+
+const cmName = "team-info"
+
+type controller struct {
+	client   kubernetes.Interface
+	nsLister corelisters.NamespaceLister
+	cmLister corelisters.ConfigMapLister
+	queue    workqueue.TypedRateLimitingInterface[string]
+}
+
+func main() {
+	// Uses $KUBECONFIG or ~/.kube/config, like kubectl.
+	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+		clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{}).ClientConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	client := kubernetes.NewForConfigOrDie(cfg)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// One factory: one list+watch and one cache per kind, resynced every 10 minutes.
+	factory := informers.NewSharedInformerFactory(client, 10*time.Minute)
+	namespaces := factory.Core().V1().Namespaces()
+	configMaps := factory.Core().V1().ConfigMaps()
+
+	c := &controller{
+		client:   client,
+		nsLister: namespaces.Lister(),
+		cmLister: configMaps.Lister(),
+		queue: workqueue.NewTypedRateLimitingQueue(
+			workqueue.DefaultTypedControllerRateLimiter[string]()),
+	}
+
+	// Handlers only enqueue a key. Namespaces are cluster-scoped, so the key is the name.
+	namespaces.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { c.queue.Add(obj.(*corev1.Namespace).Name) },
+		UpdateFunc: func(_, obj any) { c.queue.Add(obj.(*corev1.Namespace).Name) },
+	})
+	configMaps.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: func(_, obj any) { c.enqueueConfigMap(obj) },
+		DeleteFunc: func(obj any) { c.enqueueConfigMap(obj) },
+	})
+
+	factory.Start(ctx.Done())
+	for typ, synced := range factory.WaitForCacheSync(ctx.Done()) {
+		if !synced {
+			log.Fatalf("cache for %v did not sync", typ)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		go wait.UntilWithContext(ctx, c.runWorker, time.Second)
+	}
+	log.Print("caches synced, workers running")
+	<-ctx.Done()
+	c.queue.ShutDown()
+}
+
+func (c *controller) enqueueConfigMap(obj any) {
+	if tomb, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tomb.Obj // the delete happened while the watch was down
+	}
+	if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == cmName {
+		c.queue.Add(cm.Namespace) // the key of the Namespace it belongs to
+	}
+}
+
+func (c *controller) runWorker(ctx context.Context) {
+	for {
+		key, shutdown := c.queue.Get()
+		if shutdown {
+			return
+		}
+		if err := c.reconcile(ctx, key); err != nil {
+			log.Printf("reconcile %q: %v (will retry)", key, err)
+			c.queue.AddRateLimited(key)
+		} else {
+			c.queue.Forget(key)
+		}
+		c.queue.Done(key)
+	}
+}
+
+func (c *controller) reconcile(ctx context.Context, nsName string) error {
+	ns, err := c.nsLister.Get(nsName) // current state, from the cache
+	if apierrors.IsNotFound(err) {
+		return nil // the namespace is gone, and its ConfigMaps with it
+	} else if err != nil {
+		return err
+	}
+	team, labelled := ns.Labels["team"]
+	if !labelled || ns.DeletionTimestamp != nil {
+		return nil // not ours to manage
+	}
+
+	cm, err := c.cmLister.ConfigMaps(nsName).Get(cmName)
+	switch {
+	case apierrors.IsNotFound(err):
+		cm = &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: cmName, Namespace: nsName},
+			Data:       map[string]string{"team": team},
+		}
+		_, err = c.client.CoreV1().ConfigMaps(nsName).Create(ctx, cm, metav1.CreateOptions{})
+	case err != nil:
+		return err
+	case cm.Data["team"] == team:
+		return nil // already right: the usual case
+	default:
+		cm = cm.DeepCopy() // the cached object is shared: change a copy
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+		cm.Data["team"] = team
+		_, err = c.client.CoreV1().ConfigMaps(nsName).Update(ctx, cm, metav1.UpdateOptions{})
+	}
+	if err == nil {
+		log.Printf("%s/%s now says team %q", nsName, cmName, team)
+	}
+	return err
+}
+```
+
+Every idea in this chapter is somewhere in those lines.
+
+- **Keys, not events.** Both handlers reduce whatever happened to the namespace name, just as the ReplicaSet controller turns a Pod event into its owner's key.
+- **Tombstones.** If a delete happened while the watch was down, the informer learns of it on relist and hands the delete handler a `DeletedFinalStateUnknown` wrapper holding the last copy it had.
+- **Synced caches first, then reads from listers and writes through the clientset.**
+- **A stale cache is handled by retrying.** If the cache is behind, `Create` fails with `AlreadyExists` or `Update` with `409 Conflict`, the key goes back on the queue, and the retry sees a fresher cache. One object per key makes retrying enough; many objects per key would need the expectations of sec 5.
+- **Resync as a safety net.** Every 10 minutes every Namespace is replayed through the update handler and checked again.
+
+### Run it against kind
+
+You need a recent Go toolchain and a cluster where your kubeconfig has admin rights, such as the kind cluster from sec 9.
+
+```bash
+mkdir team-info && cd team-info
+go mod init example.com/team-info
+# save the program above as main.go, then:
+go get k8s.io/client-go@latest
+go mod tidy
+go run .
+# ... caches synced, workers running
+```
+
+In a second terminal, exercise it:
+
+```bash
+kubectl create namespace payments
+kubectl label namespace payments team=payments-core
+# controller: payments/team-info now says team "payments-core"
+
+kubectl get configmap team-info -n payments -o jsonpath='{.data.team}{"\n"}'
+# payments-core
+
+kubectl delete configmap team-info -n payments
+# controller: payments/team-info now says team "payments-core"
+
+kubectl label namespace payments team=billing --overwrite
+# controller: payments/team-info now says team "billing"
+
+kubectl patch configmap team-info -n payments --type=merge -p '{"data":{"team":"someone-else"}}'
+# controller: payments/team-info now says team "billing"
+```
+
+Stop it, change the label, and start it again: the initial list delivers every Namespace as an add, and the first reconcile fixes the drift. Like `reconcile.py`, it keeps no memory worth losing.
+
+### What it leaves out
+
+This is a teaching controller, and its gaps are the ones a production framework fills.
+
+| Missing | Why it matters | Where it is covered |
+|---|---|---|
+| Leader election | Two copies would both reconcile; harmless here because the writes are idempotent, but wasteful | sec 8; controller-runtime does it with one setting |
+| A narrow ConfigMap cache | It caches every ConfigMap in the cluster. A real controller would use a second factory with a field selector such as `metadata.name=team-info`, or a label selector | Chapter 29 |
+| RBAC | It runs with your admin credentials. In a Pod it needs a ServiceAccount allowed to list and watch Namespaces and ConfigMaps, and to create and update ConfigMaps | Chapter 26 |
+| Cleanup when the label is removed | It leaves the old ConfigMap behind. Deleting it in reconcile, or a finalizer, would make cleanup explicit | sec 6, Chapter 29 |
+| Status, events and metrics | You can only see what it did by reading its log | Chapters 27 and 29 |
+
+Writing all of this by hand is repetitive, which is why most new controllers are built with **controller-runtime** and scaffolded with **Kubebuilder**. They wrap exactly the machinery above: a manager that owns the shared caches and leader election, a `Reconcile` function that receives a namespace and name, and a builder that wires watches to keys. Chapter 29 builds an operator with them.
+
+<Takeaway>
+A real controller fits in a couple of pages of client-go: a shared informer factory, handlers that enqueue keys, a rate-limited work queue, workers, and a reconcile that reads from listers and writes through the clientset. Stale reads become retries, missed events are covered by relists and resyncs, and frameworks such as controller-runtime add leader election, scoped caches and the rest.
+</Takeaway>
+
+## The Toy Loop, Fixed
+
+Chapter 06, sec 4 listed what `reconcile.py` got wrong. Every item now has an answer.
+
+| Flaw in the toy loop | What a real controller does | Section |
+|---|---|---|
+| Lists everything on every pass | Lists once, watches, and reads from an informer cache through listers | 2 |
+| Its action depends on what triggered the pass | Handlers enqueue keys; a deduplicating queue feeds a reconcile that reads current state | 3 |
+| Every copy of the loop would keep its own view of the world | One shared informer per kind per process | 4 |
+| Acts on stale reads and creates too many | Expectations for creates and deletes, `resourceVersion` conflicts for updates, retries with backoff | 5, 3 |
+| Trusts a label anyone can set | Counts only objects whose controller reference has its UID; adopts and releases explicitly | 6 |
+| No record of what it did | Writes `status`, conditions and `observedGeneration`, and records Events | 7 |
+| Two copies fight | One leader per process, chosen and kept with a Lease | 8 |
+
+The shape has not changed: read the goal, observe the world, act on the difference with idempotent writes, repeat. Everything else exists to make that shape cheap, safe under concurrency, and trustworthy when what it reads is late.
+
+<Takeaway>
+A Kubernetes controller is the Chapter 06 loop with production plumbing. A shared informer lists and watches once and keeps a local cache; handlers turn every change into a key on a deduplicating, rate-limited work queue; workers reconcile each key from cached state and write through the API server. Expectations stop a lagging cache from causing double work, owner references say who controls what, and a Lease keeps one copy in charge. The scheduler in Chapter 10 and every operator you install are built from the same parts.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Who owns an object | `kubectl get <kind> <name> -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}'` |
+| Whether a controller has seen your change | `kubectl get <kind> <name> -o jsonpath='{.metadata.generation} {.status.observedGeneration}'` |
+| What controllers have been doing | `kubectl get events --sort-by=.lastTimestamp`, or `kubectl events --for <kind>/<name>` |
+| Watch a rollout step by step | `kubectl get rs -l app=<label> -w` and `kubectl rollout status deployment/<name>` |
+| Why a rollout is stuck | `kubectl describe deployment <name>` (look for `Progressing` with `ProgressDeadlineExceeded`, then at the new ReplicaSet's events) |
+| A Deployment's revisions, and how to go back | `kubectl rollout history deployment/<name>`, then `kubectl rollout undo deployment/<name> --to-revision=<n>` |
+| Delete an owner but keep what it owns | `kubectl delete <kind> <name> --cascade=orphan` |
+| Why a delete is stuck in Terminating | `kubectl get <kind> <name> -o jsonpath='{.metadata.finalizers}'` (`foregroundDeletion` means dependents are still being removed) |
+| Which copy of the controller manager is leader | `kubectl -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}'` |
+| Whether the leader is renewing | Read `.spec.renewTime` on the Lease twice, a few seconds apart |
+| Which controllers are enabled, and with which flags | `kubectl -n kube-system get pod kube-controller-manager-<node> -o yaml` (look at `--controllers`) |
+| Why the controller manager restarts | `kubectl -n kube-system logs kube-controller-manager-<node> --previous \| grep -i lease` |
+| Whether a controller is falling behind | Its `workqueue_depth`, `workqueue_queue_duration_seconds` and `workqueue_retries_total` metrics (Chapter 27) |
+
+### Check yourself
+
+1. A ReplicaSet's ten Pods all change status within one second. Roughly how many times does the ReplicaSet controller reconcile it, and which property of the work queue decides that?
+2. Why do event handlers add a key to a queue instead of creating or deleting Pods themselves? Give two things that would go wrong if they acted directly.
+3. The ReplicaSet controller creates 50 Pods, and before its cache shows any of them, another event queues the same ReplicaSet. What stops it from creating 50 more, and what happens if one of the creation events is lost?
+4. You run `kubectl rollout undo` on a Deployment at revision 4 to go back to revision 2. Does the Deployment controller create a new ReplicaSet? Which revision numbers does `kubectl rollout history` show afterwards, and why?
+5. A Pod labelled `app=web` was created by hand, and a ReplicaSet with selector `app=web` already has its full count. What does the ReplicaSet controller do with the extra Pod? What changes if the Pod has an owner reference with `controller: true` pointing to a Job?
+6. The `kube-controller-manager` leader is frozen for 25 seconds and then resumes. Walk through what happens to the Lease, which copy reconciles during and after the freeze, and why writes the frozen copy sends on waking do not corrupt the cluster.

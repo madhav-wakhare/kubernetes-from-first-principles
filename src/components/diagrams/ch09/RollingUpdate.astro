@@ -1,0 +1,84 @@
+<svg viewBox="0 0 720 338" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A rolling update of 4 replicas with maxSurge 1 and maxUnavailable 1, in six steps. t0: 4 old Pods ready. t1: the new ReplicaSet is created with 1 Pod starting, the old ReplicaSet drops to 3 and one old Pod terminates. t2 to t4: each time a new Pod becomes ready, the new ReplicaSet grows by one and the old one shrinks by one. t5: 4 new Pods ready, the old ReplicaSet is at 0. There are never more than 5 Pods and never fewer than 3 ready">
+	<defs>
+		<linearGradient id="ch09-ru-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ROLLING UPDATE · REPLICAS 4, MAXSURGE 1, MAXUNAVAILABLE 1</text>
+
+	<!-- Column headers -->
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="72" y="50">t0</text>
+		<text x="187" y="50">t1</text>
+		<text x="302" y="50">t2</text>
+		<text x="417" y="50">t3</text>
+		<text x="532" y="50">t4</text>
+		<text x="647" y="50">t5</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="72" y="68">old 4 · new 0</text>
+		<text x="187" y="68">old 3 · new 1</text>
+		<text x="302" y="68">old 2 · new 2</text>
+		<text x="417" y="68">old 1 · new 3</text>
+		<text x="532" y="68">old 0 · new 4</text>
+		<text x="647" y="68">old 0 · new 4</text>
+	</g>
+
+	<!-- Baseline -->
+	<line x1="20" y1="244" x2="700" y2="244" stroke="var(--dg-line)" stroke-width="1.2" />
+
+	<!-- Old, ready (slots: y = 216, 186, 156, 126, 96) -->
+	<g fill="var(--dg-info)" opacity="0.85">
+		<rect x="40" y="216" width="64" height="24" rx="5" /><rect x="40" y="186" width="64" height="24" rx="5" /><rect x="40" y="156" width="64" height="24" rx="5" /><rect x="40" y="126" width="64" height="24" rx="5" />
+		<rect x="155" y="216" width="64" height="24" rx="5" /><rect x="155" y="186" width="64" height="24" rx="5" /><rect x="155" y="156" width="64" height="24" rx="5" />
+		<rect x="270" y="216" width="64" height="24" rx="5" /><rect x="270" y="186" width="64" height="24" rx="5" />
+		<rect x="385" y="216" width="64" height="24" rx="5" />
+	</g>
+
+	<!-- New, ready -->
+	<g fill="url(#ch09-ru-grad)">
+		<rect x="270" y="156" width="64" height="24" rx="5" />
+		<rect x="385" y="186" width="64" height="24" rx="5" /><rect x="385" y="156" width="64" height="24" rx="5" />
+		<rect x="500" y="216" width="64" height="24" rx="5" /><rect x="500" y="186" width="64" height="24" rx="5" /><rect x="500" y="156" width="64" height="24" rx="5" />
+		<rect x="615" y="216" width="64" height="24" rx="5" /><rect x="615" y="186" width="64" height="24" rx="5" /><rect x="615" y="156" width="64" height="24" rx="5" /><rect x="615" y="126" width="64" height="24" rx="5" />
+	</g>
+
+	<!-- New, starting -->
+	<g fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="4 3">
+		<rect x="155" y="126" width="64" height="24" rx="5" />
+		<rect x="270" y="126" width="64" height="24" rx="5" />
+		<rect x="385" y="126" width="64" height="24" rx="5" />
+		<rect x="500" y="126" width="64" height="24" rx="5" />
+	</g>
+
+	<!-- Old, terminating -->
+	<g fill="none" stroke="var(--dg-ink-2)" stroke-width="1.3" stroke-dasharray="2 3">
+		<rect x="155" y="96" width="64" height="24" rx="5" />
+		<rect x="270" y="96" width="64" height="24" rx="5" />
+		<rect x="385" y="96" width="64" height="24" rx="5" />
+		<rect x="500" y="96" width="64" height="24" rx="5" />
+	</g>
+
+	<!-- Column notes -->
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="72" y="264">start</text>
+		<text x="187" y="264">new RS created</text>
+		<text x="302" y="264">1 new ready</text>
+		<text x="417" y="264">2 new ready</text>
+		<text x="532" y="264">3 new ready</text>
+		<text x="647" y="264">done</text>
+	</g>
+
+	<!-- Legend -->
+	<rect x="20" y="284" width="16" height="14" rx="3" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="190" y="284" width="16" height="14" rx="3" fill="url(#ch09-ru-grad)" />
+	<rect x="360" y="284" width="16" height="14" rx="3" fill="none" stroke="var(--dg-accent)" stroke-width="1.5" stroke-dasharray="4 3" />
+	<rect x="530" y="284" width="16" height="14" rx="3" fill="none" stroke="var(--dg-ink-2)" stroke-width="1.3" stroke-dasharray="2 3" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="44" y="295">old, ready</text>
+		<text x="214" y="295">new, ready</text>
+		<text x="384" y="295">new, starting</text>
+		<text x="554" y="295">old, terminating</text>
+	</g>
+
+	<text x="20" y="326" class="mono" font-size="10.5" fill="var(--dg-ink)">Never more than 5 Pods (4 + maxSurge), never fewer than 3 ready (4 - maxUnavailable).</text>
+</svg>

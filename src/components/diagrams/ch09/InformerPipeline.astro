@@ -1,0 +1,68 @@
+<svg viewBox="0 0 720 322" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Inside one controller. The Reflector lists and then watches the API server and pushes each change into a DeltaFIFO. Each change is applied to the Indexer, the local cache, and then passed to the event handlers, which add a key to the work queue. A worker takes the key from the queue, reads current state from the cache through a lister, and writes any changes directly to the API server. If reconciling fails, the key goes back on the queue with a backoff delay">
+	<defs>
+		<linearGradient id="ch09-ip-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch09-ip-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+		<marker id="ch09-ip-arrow-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+		<marker id="ch09-ip-arrow-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-warn)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">INSIDE ONE CONTROLLER</text>
+
+	<!-- Row 1: from the API server into the cache -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2">
+		<rect x="20" y="36" width="110" height="56" rx="9" />
+		<rect x="165" y="36" width="130" height="56" rx="9" />
+		<rect x="330" y="36" width="130" height="56" rx="9" />
+	</g>
+	<rect x="495" y="36" width="205" height="56" rx="9" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.4" />
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)" text-anchor="middle">
+		<text x="75" y="60">API server</text>
+		<text x="230" y="60">Reflector</text>
+		<text x="395" y="60">DeltaFIFO</text>
+		<text x="597" y="60">Indexer (the cache)</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)" text-anchor="middle">
+		<text x="75" y="79">watch stream</text>
+		<text x="230" y="79">list, then watch</text>
+		<text x="395" y="79">queued changes</text>
+		<text x="597" y="79">objects by key, indexes</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4">
+		<line x1="130" y1="64" x2="163" y2="64" marker-end="url(#ch09-ip-arrow)" />
+		<line x1="295" y1="64" x2="328" y2="64" marker-end="url(#ch09-ip-arrow)" />
+		<line x1="460" y1="64" x2="493" y2="64" marker-end="url(#ch09-ip-arrow)" />
+	</g>
+
+	<!-- DeltaFIFO to handlers -->
+	<path d="M395 92 V120 H115 V148" fill="none" stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch09-ip-arrow)" />
+	<text x="255" y="113" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">notify after the cache is updated</text>
+
+	<!-- Row 2: handlers, queue, worker -->
+	<rect x="20" y="150" width="190" height="56" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2" />
+	<rect x="265" y="150" width="180" height="56" rx="9" fill="url(#ch09-ip-grad)" />
+	<rect x="500" y="150" width="200" height="56" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2" />
+	<text x="115" y="174" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Event handlers</text>
+	<text x="115" y="193" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">enqueue a key</text>
+	<text x="355" y="174" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">Work queue</text>
+	<text x="355" y="193" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">dedup, retry, backoff</text>
+	<text x="600" y="174" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Worker</text>
+	<text x="600" y="193" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">reconcile(key)</text>
+
+	<line x1="210" y1="170" x2="263" y2="170" stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch09-ip-arrow)" />
+	<text x="237" y="163" text-anchor="middle" class="mono" font-size="10" fill="var(--dg-ink-2)">Add</text>
+	<line x1="445" y1="170" x2="498" y2="170" stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch09-ip-arrow)" />
+	<text x="471" y="163" text-anchor="middle" class="mono" font-size="10" fill="var(--dg-ink-2)">Get</text>
+	<line x1="500" y1="196" x2="447" y2="196" stroke="var(--dg-warn)" stroke-width="1.4" marker-end="url(#ch09-ip-arrow-warn)" />
+	<text x="472" y="226" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-warn)">on error: AddRateLimited(key)</text>
+
+	<!-- Worker reads the cache -->
+	<line x1="650" y1="148" x2="650" y2="94" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch09-ip-arrow-acc)" />
+	<text x="642" y="126" text-anchor="end" class="mono" font-size="10.5" fill="var(--dg-ink)">lister: Get, List</text>
+
+	<!-- Worker writes to the API server -->
+	<path d="M600 206 V256 H8 V64 H18" fill="none" stroke="var(--dg-accent)" stroke-width="1.4" marker-end="url(#ch09-ip-arrow-acc)" />
+	<text x="300" y="249" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">writes go to the API server: create, update, delete</text>
+
+	<rect x="20" y="274" width="680" height="36" rx="9" fill="url(#ch09-ip-grad)" />
+	<text x="360" y="297" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">Handlers say when to look. The cache says what is true.</text>
+</svg>

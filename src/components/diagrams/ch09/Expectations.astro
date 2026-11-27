@@ -1,0 +1,74 @@
+<svg viewBox="0 0 720 332" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two timelines for a ReplicaSet that wants 3 Pods and has 1. Without expectations: sync 1 creates 2 Pods, sync 2 runs before the cache shows them, still sees 1 and creates 2 more, the cache catches up with 5 Pods, and sync 3 deletes 2. With expectations: sync 1 creates 2 Pods and records that it expects 2 additions, sync 2 sees the additions are still due and does nothing, the 2 Pod add events arrive and satisfy the expectations, and sync 3 finds 3 of 3 with nothing to do">
+	<defs>
+		<linearGradient id="ch09-ex-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch09-ex-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<!-- Without -->
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WITHOUT EXPECTATIONS · WANT 3 PODS, HAVE 1</text>
+	<g fill="var(--dg-surface)" stroke-width="1.3">
+		<rect x="20" y="34" width="150" height="72" rx="9" stroke="var(--dg-line)" />
+		<rect x="197" y="34" width="150" height="72" rx="9" stroke="var(--dg-warn)" />
+		<rect x="374" y="34" width="150" height="72" rx="9" stroke="var(--dg-warn)" />
+		<rect x="551" y="34" width="150" height="72" rx="9" stroke="var(--dg-line)" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="95" y="58">sync #1</text>
+		<text x="272" y="58">sync #2</text>
+		<text x="449" y="58">cache catches up</text>
+		<text x="626" y="58">sync #3</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="95" y="78">cache: 1 of 3 Pods</text>
+		<text x="95" y="94">creates 2</text>
+		<text x="272" y="78">cache still: 1 of 3</text>
+		<text x="272" y="94" fill="var(--dg-warn)">creates 2 more</text>
+		<text x="449" y="78">5 Pods exist</text>
+		<text x="449" y="94" fill="var(--dg-warn)">2 more than wanted</text>
+		<text x="626" y="78">deletes 2 Pods</text>
+		<text x="626" y="94">work thrown away</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="170" y1="70" x2="195" y2="70" marker-end="url(#ch09-ex-arrow)" />
+		<line x1="347" y1="70" x2="372" y2="70" marker-end="url(#ch09-ex-arrow)" />
+		<line x1="524" y1="70" x2="549" y2="70" marker-end="url(#ch09-ex-arrow)" />
+	</g>
+
+	<!-- With -->
+	<text x="20" y="140" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WITH EXPECTATIONS</text>
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.3">
+		<rect x="20" y="154" width="150" height="72" rx="9" />
+		<rect x="374" y="154" width="150" height="72" rx="9" />
+		<rect x="551" y="154" width="150" height="72" rx="9" stroke="var(--dg-ok)" />
+	</g>
+	<rect x="197" y="154" width="150" height="72" rx="9" fill="url(#ch09-ex-grad)" />
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="95" y="178">sync #1</text>
+		<text x="272" y="178" fill="var(--dg-on-accent)">sync #2</text>
+		<text x="449" y="178">2 adds observed</text>
+		<text x="626" y="178">sync #3</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="95" y="198">creates 2 Pods</text>
+		<text x="95" y="214">expects 2 adds</text>
+		<text x="272" y="198" fill="var(--dg-on-accent)">2 adds still due</text>
+		<text x="272" y="214" fill="var(--dg-on-accent)">does nothing</text>
+		<text x="449" y="198">from Pod add events</text>
+		<text x="449" y="214">expectations met</text>
+		<text x="626" y="198">cache: 3 of 3</text>
+		<text x="626" y="214" fill="var(--dg-ok)">nothing to do</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="170" y1="190" x2="195" y2="190" marker-end="url(#ch09-ex-arrow)" />
+		<line x1="347" y1="190" x2="372" y2="190" marker-end="url(#ch09-ex-arrow)" />
+		<line x1="524" y1="190" x2="549" y2="190" marker-end="url(#ch09-ex-arrow)" />
+	</g>
+
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="20" y="254">Expectations are cleared when the cache shows the new Pods, or after a timeout</text>
+		<text x="20" y="271">in case an event was lost, so a missed event delays the controller but cannot stop it.</text>
+	</g>
+
+	<rect x="20" y="288" width="680" height="34" rx="9" fill="url(#ch09-ex-grad)" />
+	<text x="360" y="310" text-anchor="middle" font-size="13" font-weight="700" fill="var(--dg-on-accent)">Remember what you asked for until the cache shows it.</text>
+</svg>
