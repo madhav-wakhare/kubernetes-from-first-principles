@@ -1,0 +1,70 @@
+<svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The same task fails twice and then succeeds, under two restart policies. With restartPolicy OnFailure, all three attempts are containers inside one Pod on one node: the kubelet restarts the container in place, and the Pod's restartCount reaches 2. With restartPolicy Never, each attempt is a separate Pod: two Pods end in Failed and the third Succeeds, the Job controller creates each new Pod, and the new Pods may land on different nodes. In both cases the failures count toward the Job's backoffLimit, but only Never keeps every failed Pod and its logs">
+	<defs>
+		<linearGradient id="ch14-rm-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch14-rm-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">FAIL, FAIL, SUCCEED: WHERE THE RETRIES HAPPEN</text>
+
+	<!-- Panel A: OnFailure -->
+	<text x="20" y="50" font-size="12.5" font-weight="700" fill="var(--dg-ink)">restartPolicy: OnFailure</text>
+	<rect x="20" y="62" width="330" height="152" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.4" />
+	<text x="36" y="84" class="mono" font-size="10.5" fill="var(--dg-ink)">one Pod, on node worker</text>
+
+	<g fill="var(--dg-bg)" stroke="var(--dg-line)" stroke-width="1.2">
+		<rect x="36" y="98" width="86" height="58" rx="8" />
+		<rect x="142" y="98" width="86" height="58" rx="8" />
+	</g>
+	<rect x="248" y="98" width="86" height="58" rx="8" fill="url(#ch14-rm-grad)" />
+	<g font-size="12.5" font-weight="700" text-anchor="middle">
+		<text x="79" y="121" fill="var(--dg-ink)">run 1</text>
+		<text x="185" y="121" fill="var(--dg-ink)">run 2</text>
+		<text x="291" y="121" fill="var(--dg-on-accent)">run 3</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle">
+		<text x="79" y="142" fill="var(--dg-warn)">exit 1</text>
+		<text x="185" y="142" fill="var(--dg-warn)">exit 1</text>
+		<text x="291" y="142" fill="var(--dg-on-accent)">exit 0</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="123" y1="127" x2="140" y2="127" marker-end="url(#ch14-rm-arrow)" />
+		<line x1="229" y1="127" x2="246" y2="127" marker-end="url(#ch14-rm-arrow)" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="36" y="180">restartCount: 2</text>
+		<text x="36" y="197">same Pod name, IP, node, volumes</text>
+	</g>
+	<text x="20" y="236" class="mono" font-size="10.5" fill="var(--dg-ink-2)">The kubelet restarts the container.</text>
+
+	<!-- Panel B: Never -->
+	<text x="370" y="50" font-size="12.5" font-weight="700" fill="var(--dg-ink)">restartPolicy: Never</text>
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-width="1.2">
+		<rect x="370" y="62" width="100" height="152" rx="10" />
+		<rect x="485" y="62" width="100" height="152" rx="10" />
+	</g>
+	<rect x="600" y="62" width="100" height="152" rx="10" fill="url(#ch14-rm-grad)" />
+	<g font-size="12.5" font-weight="700" text-anchor="middle">
+		<text x="420" y="88" fill="var(--dg-ink)">Pod 1</text>
+		<text x="535" y="88" fill="var(--dg-ink)">Pod 2</text>
+		<text x="650" y="88" fill="var(--dg-on-accent)">Pod 3</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle">
+		<text x="420" y="118" fill="var(--dg-warn)">exit 1</text>
+		<text x="420" y="138" fill="var(--dg-ink-2)">worker</text>
+		<text x="420" y="190" fill="var(--dg-warn)">Failed</text>
+		<text x="535" y="118" fill="var(--dg-warn)">exit 1</text>
+		<text x="535" y="138" fill="var(--dg-ink-2)">worker2</text>
+		<text x="535" y="190" fill="var(--dg-warn)">Failed</text>
+		<text x="650" y="118" fill="var(--dg-on-accent)">exit 0</text>
+		<text x="650" y="138" fill="var(--dg-on-accent)">worker</text>
+		<text x="650" y="190" fill="var(--dg-on-accent)">Succeeded</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3">
+		<line x1="471" y1="138" x2="483" y2="138" marker-end="url(#ch14-rm-arrow)" />
+		<line x1="586" y1="138" x2="598" y2="138" marker-end="url(#ch14-rm-arrow)" />
+	</g>
+	<text x="370" y="236" class="mono" font-size="10.5" fill="var(--dg-ink-2)">The Job controller creates a new Pod.</text>
+
+	<line x1="20" y1="256" x2="700" y2="256" stroke="var(--dg-line)" stroke-width="1" />
+	<text x="20" y="280" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Both count toward backoffLimit. Only Never keeps every failed Pod, and its logs.</text>
+</svg>

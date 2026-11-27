@@ -1,0 +1,68 @@
+<svg viewBox="0 0 720 345" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Three Job shapes on a timeline. A single run has completions 1 and parallelism 1: one Pod runs and the Job is done. A fixed completion count has completions 5 and parallelism 2: two Pods run at a time, and as each one succeeds the next starts, until five have succeeded. A work queue leaves completions unset and sets parallelism 3: three Pods start together and each pulls items from a shared queue; when the first one finds the queue empty and exits successfully, no new Pods are started, and the Job is complete once the others have exited">
+	<defs>
+		<linearGradient id="ch14-cp-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">THREE JOB SHAPES OVER TIME</text>
+
+	<!-- Panel 1: single run -->
+	<text x="20" y="56" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Single run</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="74">completions: 1</text>
+		<text x="20" y="90">parallelism: 1</text>
+	</g>
+	<rect x="180" y="52" width="230" height="22" rx="5" fill="url(#ch14-cp-grad)" />
+	<text x="295" y="67" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">Pod</text>
+	<text x="424" y="67" class="mono" font-size="10.5" fill="var(--dg-ok)">1/1: Complete</text>
+
+	<line x1="20" y1="108" x2="700" y2="108" stroke="var(--dg-line)" stroke-width="1" />
+
+	<!-- Panel 2: fixed count -->
+	<text x="20" y="136" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Fixed count</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="154">completions: 5</text>
+		<text x="20" y="170">parallelism: 2</text>
+	</g>
+	<g fill="url(#ch14-cp-grad)">
+		<rect x="180" y="126" width="118" height="22" rx="5" />
+		<rect x="304" y="126" width="110" height="22" rx="5" />
+		<rect x="420" y="126" width="106" height="22" rx="5" />
+		<rect x="180" y="154" width="148" height="22" rx="5" />
+		<rect x="334" y="154" width="134" height="22" rx="5" />
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="239" y="141">Pod 1</text>
+		<text x="359" y="141">Pod 3</text>
+		<text x="473" y="141">Pod 5</text>
+		<text x="254" y="169">Pod 2</text>
+		<text x="401" y="169">Pod 4</text>
+	</g>
+	<text x="540" y="141" class="mono" font-size="10.5" fill="var(--dg-ok)">5/5: Complete</text>
+	<text x="540" y="169" class="mono" font-size="10.5" fill="var(--dg-ink-2)">2 at a time</text>
+
+	<line x1="20" y1="194" x2="700" y2="194" stroke="var(--dg-line)" stroke-width="1" />
+
+	<!-- Panel 3: work queue -->
+	<text x="20" y="222" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Work queue</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="240">completions: unset</text>
+		<text x="20" y="256">parallelism: 3</text>
+	</g>
+	<g fill="url(#ch14-cp-grad)">
+		<rect x="180" y="212" width="300" height="20" rx="5" />
+		<rect x="180" y="236" width="330" height="20" rx="5" />
+		<rect x="180" y="260" width="316" height="20" rx="5" />
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="330" y="226">Pod A: pulls items</text>
+		<text x="345" y="250">Pod B: pulls items</text>
+		<text x="338" y="274">Pod C: pulls items</text>
+	</g>
+	<text x="494" y="226" class="mono" font-size="10.5" fill="var(--dg-ok)">queue empty, exit 0</text>
+	<text x="524" y="250" class="mono" font-size="10.5" fill="var(--dg-ok)">Complete</text>
+	<text x="180" y="302" class="mono" font-size="10.5" fill="var(--dg-ink-2)">After the first success no new Pods start; done when the rest have exited.</text>
+
+	<!-- Axis -->
+	<line x1="180" y1="318" x2="700" y2="318" stroke="var(--dg-line)" stroke-width="1.2" />
+	<text x="700" y="336" text-anchor="end" class="mono" font-size="10.5" fill="var(--dg-ink-2)">time →</text>
+</svg>

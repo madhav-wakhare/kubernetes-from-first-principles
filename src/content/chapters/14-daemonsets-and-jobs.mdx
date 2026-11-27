@@ -1,24 +1,974 @@
 ---
 title: "DaemonSets, Jobs and CronJobs"
-summary: "One Pod per node, and Pods that are meant to finish."
+summary: "A first-principles walkthrough of the two workload shapes a Deployment cannot express: one Pod on every node, and Pods that are meant to finish. It covers DaemonSets for node agents, Jobs with their retries, parallelism and indexes, and CronJobs that create Jobs on a clock, then closes Part III with a guide to choosing the right controller. Written so that node agents and batch work stop being special cases and become two more control loops you can predict."
 chapter: 14
 duration: "2 hours"
 part: workloads
-status: outline
 ---
 
-## DaemonSets for node agents
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import DaemonSetNodes from '../../components/diagrams/ch14/DaemonSetNodes.astro';
+import RetryModes from '../../components/diagrams/ch14/RetryModes.astro';
+import CompletionsParallelism from '../../components/diagrams/ch14/CompletionsParallelism.astro';
+import IndexedJob from '../../components/diagrams/ch14/IndexedJob.astro';
+import ConcurrencyPolicy from '../../components/diagrams/ch14/ConcurrencyPolicy.astro';
+import WorkloadTree from '../../components/diagrams/ch14/WorkloadTree.astro';
 
-_To be written._
+## Two Shapes a Deployment Cannot Express
 
-## Jobs: completions, parallelism and backoff
+Chapter 12 ended with a table of things a Deployment does not give you, and Chapter 13 took the first row: Pods that need their own identity. This chapter takes the other two. Both break an assumption so basic that Deployments never state it.
 
-_To be written._
+A Deployment assumes that **the count is a number you choose** and that **a Pod should run for ever**. You say "four replicas", the scheduler puts them wherever they fit, and if any of them exits, it is replaced. Two common kinds of work fit neither half of that assumption.
 
-## CronJobs and concurrency policy
+| Work | What it needs | Why a Deployment is wrong |
+|---|---|---|
+| A log shipper, a metrics exporter, a network agent | **One Pod on every node**, including nodes that join tomorrow | The right count is "the number of nodes", which changes on its own, and the scheduler is free to put two replicas on one node and none on another |
+| A database backup, a report, a batch of image resizes | **Run until the work is done, then stop**, and retry if it fails | A Pod that exits with code 0 is restarted, so the work runs again and again, for ever |
 
-_To be written._
+Kubernetes has one controller for each shape. A **DaemonSet** keeps exactly one copy of a Pod on each eligible node. A **Job** runs Pods until a stated number of them have finished successfully. A **CronJob** creates Jobs on a schedule. All three are ordinary control loops of the kind Chapter 09 built: they watch their own object and the Pods they own, compare, and act. What differs is the question each loop asks.
 
-## Indexed Jobs for batch work
+| Controller | The question its loop asks |
+|---|---|
+| ReplicaSet | Are there N Pods matching my selector? |
+| StatefulSet | Is Pod number *i* present, with its own name and volume? |
+| **DaemonSet** | Does every eligible node have exactly one of my Pods? |
+| **Job** | Have enough of my Pods succeeded, or have too many failed? |
+| **CronJob** | Is it time to create a Job, and what about the ones already running? |
 
-_To be written._
+<Takeaway>
+Deployments assume a count you choose and Pods that never finish. DaemonSets replace the count with "one per eligible node"; Jobs replace "never finish" with "finish successfully, N times". CronJobs add a clock on top of Jobs.
+</Takeaway>
+
+## DaemonSets: One Pod per Node
+
+A **DaemonSet** is a controller that ensures that every **eligible node** runs exactly one Pod from its template. A node is eligible when it matches the template's `nodeSelector` and node affinity, and when the Pod tolerates the node's taints. There is no `replicas` field. The desired count is whatever the number of eligible nodes happens to be, and the controller recomputes it every time a node joins, leaves or changes its labels.
+
+### The problem: work that belongs to a machine
+
+Some software exists to look after the node it runs on. It reads the node's files, watches its network or talks to its kernel. One copy per node is not a tuning choice; it is the definition of the job.
+
+| Node agent | What it does on each node | Examples |
+|---|---|---|
+| **Log shipper** | Reads container log files from the node's disk and sends them to a central store | Fluent Bit, Vector |
+| **Metrics exporter** | Reports the node's CPU, memory, disk and network figures | Prometheus node-exporter |
+| **CNI agent** | Sets up Pod networking and routes on the node (Chapter 16) | Cilium, Calico, the Amazon VPC CNI's `aws-node` (Chapter 33) |
+| **kube-proxy** | Programs the node's Service rules (Chapter 17) | `kube-proxy` itself, on most clusters |
+| **CSI node plugin** | Mounts volumes into Pods on this node (Chapter 21) | The node half of the EBS and EFS CSI drivers (Chapter 36) |
+| **Security and runtime agents** | Watch system calls, scan files, enforce policy | Falco, vendor agents |
+
+You could install these as system services in the machine image, or run them as static Pods (Chapter 11, sec 4), but both put the agent outside the API: no rollouts with `kubectl`, no status in one place. A DaemonSet keeps node agents inside the same model as everything else.
+
+<p class="analogy">Think of the smoke detectors in a hotel. Nobody decides "the hotel needs 212 detectors". The rule is one per room. When a new wing opens, every new room gets one, and when a wing is closed, its detectors go with it. The total is a consequence of the rule, never a setting.</p>
+
+### How the controller places its Pods
+
+The DaemonSet controller and the scheduler share the work, and the split is worth understanding exactly.
+
+<Diagram caption="One Pod per eligible node: the tainted control plane is skipped, and a node that joins later gets its Pod at once">
+	<DaemonSetNodes />
+</Diagram>
+
+<Steps>
+
+1. **The controller lists nodes and decides eligibility.** For each node it checks the template's `nodeSelector`, required node affinity and tolerations against the node's labels and taints. It does not check CPU or memory; that is the scheduler's job.
+2. **For each eligible node with no Pod, it creates one.** The new Pod is a copy of the template plus one addition: a required node affinity term that matches exactly one node, by name. If the template had its own required node affinity, the controller has already taken it into account in step 1, and the Pod gets the single-node term in its place.
+3. **The default scheduler binds it.** The Pod enters the scheduling queue like any other (Chapter 10, sec 3). The affinity term leaves one possible node, so the scheduler's only real question is whether the Pod fits there.
+4. **For each node with too many Pods, or a node that is no longer eligible, it deletes the extras.** A label removed from a node, or a new `NoExecute` taint the Pod does not tolerate, takes the agent away.
+
+</Steps>
+
+You can see the added term on any DaemonSet Pod:
+
+```yaml
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+      - matchFields:              # matches a field of the Node object, not a label
+        - key: metadata.name
+          operator: In
+          values:
+          - ch14-worker2
+```
+
+#### Why going through the scheduler is a deliberate design, not a detail
+
+Early versions of the DaemonSet controller wrote `spec.nodeName` itself and skipped the scheduler. Two components then placed Pods with two views of the node's free capacity, and the scheduler's features did not apply: no preemption, no scheduling events. Pinning by affinity and letting the scheduler bind keeps one placement engine in the cluster. The DaemonSet controller decides **which node**; the scheduler decides **whether it fits** and writes the binding.
+
+### Tolerations the controller adds for you
+
+Chapter 10, sec 5 showed the taints Kubernetes puts on unhealthy nodes, and noted that DaemonSet Pods get special treatment. Here it is. The DaemonSet controller adds these tolerations to every Pod it creates, whatever the template says:
+
+| Toleration key | Effect | What it means for the agent |
+|---|---|---|
+| `node.kubernetes.io/not-ready` | `NoExecute` | Not evicted when the node's `Ready` condition goes false, and with no `tolerationSeconds`, so it never times out |
+| `node.kubernetes.io/unreachable` | `NoExecute` | Not evicted when the node stops reporting, again with no time limit |
+| `node.kubernetes.io/disk-pressure` | `NoSchedule` | Can still be placed on a node short of disk |
+| `node.kubernetes.io/memory-pressure` | `NoSchedule` | Can still be placed on a node short of memory |
+| `node.kubernetes.io/pid-pressure` | `NoSchedule` | Can still be placed on a node short of process IDs |
+| `node.kubernetes.io/unschedulable` | `NoSchedule` | Can still be placed on a cordoned node |
+| `node.kubernetes.io/network-unavailable` | `NoSchedule` | Added only for Pods that use `hostNetwork`, so a CNI agent can start on a node whose network is not set up yet |
+
+The reasoning is the same in every row. A node agent is often what **repairs** the condition: the CNI agent makes the network available, the log shipper frees disk. Evicting it would remove the cure, and there is nowhere better to send it anyway.
+
+The `unschedulable` row has a practical side effect. `kubectl drain` cordons a node and evicts its Pods, but DaemonSet Pods tolerate the cordon and would come straight back. So `drain` refuses to start while DaemonSet Pods are present, unless you pass `--ignore-daemonsets`, which leaves them where they are. Chapter 28 uses this flag on every node upgrade.
+
+What the controller does **not** add is a toleration for the control-plane taint, or for any taint you invent. Those stay your decision.
+
+### Choosing the nodes
+
+By default, a DaemonSet runs on every node whose taints it tolerates. Narrow the set with the same tools Chapter 10 used for any Pod, placed in the template:
+
+<CodeTabs labels={['nodeSelector', 'Node affinity', 'Control plane too']}>
+
+```yaml
+# Only nodes with a GPU label, for a GPU device plugin or exporter.
+spec:
+  template:
+    spec:
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+```
+
+```yaml
+# Linux nodes that are not spot capacity, for an agent you only need on long-lived nodes.
+spec:
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/os
+                operator: In
+                values: ["linux"]
+              - key: karpenter.sh/capacity-type
+                operator: NotIn
+                values: ["spot"]
+```
+
+```yaml
+# Every node, including control plane nodes that carry the kubeadm taint.
+spec:
+  template:
+    spec:
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+```
+
+</CodeTabs>
+
+Use whatever label your GPU nodes actually carry. Agents that must see every machine, such as a CNI agent, often tolerate everything with a single entry that has `operator: Exists` and no key. Keep that for agents that truly belong everywhere, because it also overrides taints other teams set to keep work off their nodes. On EKS the control plane nodes are not part of your cluster at all (Chapter 32), so the third tab matters only on self-managed clusters and `kind`.
+
+<Takeaway>
+A DaemonSet runs one Pod on each node that its selector, affinity and tolerations allow. The controller decides which node and pins the Pod there with node affinity on the node's name; the default scheduler checks the fit and binds it. The controller adds tolerations for unhealthy, pressured and cordoned nodes, but never for the control-plane taint or your own taints.
+</Takeaway>
+
+## Operating a DaemonSet: Updates, Privilege and Capacity
+
+### Updating one node at a time
+
+A DaemonSet's **update strategy** decides what happens to running Pods when you change the template. There are two.
+
+**`RollingUpdate`** is the default. The controller replaces old Pods with new ones, node by node, inside two limits that mean the same as in Chapter 12, sec 4, counted in **nodes** rather than replicas:
+
+- **`maxUnavailable`** (default `1`): how many nodes may be without an available agent Pod at once.
+- **`maxSurge`** (default `0`): how many nodes may run an old and a new agent Pod side by side.
+
+Both take a number or a percentage of the eligible nodes. As with Deployments, they cannot both be zero. With the defaults, the update looks like this:
+
+<Steps>
+
+1. **You change the template**, for example a new image. The controller records it as a new revision.
+2. **It picks a node and deletes that node's old Pod.** One node is now without its agent, which uses up the single unavailable slot.
+3. **It creates the new Pod for that node.** The Pod is pinned to the same node and bound by the scheduler.
+4. **It waits for the new Pod to be available**: ready, and ready for at least `minReadySeconds` if you set it.
+5. **It moves to the next node**, and repeats until every node runs the new template. There is no promised order across nodes.
+
+</Steps>
+
+On 300 nodes, one at a time is slow; `maxUnavailable: 10%` is faster but leaves more nodes without the agent at once. `maxSurge: 1` with `maxUnavailable: 0` reverses the order on each node: start the new Pod beside the old one, then remove the old one, so the node is never without an agent. That needs room for both Pods, and it does not work for agents that bind a `hostPort` or take an exclusive lock: the second copy cannot get it, and the update stalls on the first node.
+
+**`OnDelete`** is the manual mode. Changing the template changes nothing that is running; a node gets the new version only when its Pod is deleted. Use it for agents, such as CNI or storage plugins, whose upgrade you want to pair with draining each node.
+
+```yaml
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 10%
+      maxSurge: 0
+  minReadySeconds: 10
+```
+
+The rollout commands from Chapter 12 work on DaemonSets too: `kubectl rollout status ds/<name>`, `kubectl rollout history ds/<name>` and `kubectl rollout undo ds/<name>`. A DaemonSet has no ReplicaSets, so it records each revision of its template in a **ControllerRevision** object instead; `spec.revisionHistoryLimit` (10 by default) says how many it keeps.
+
+### Host access, and what it costs
+
+Node agents are the main legitimate reason for a Pod to reach outside its own namespaces. Chapter 01 built a container out of private views of the machine; these fields hand some of those views back.
+
+| Field | What the Pod gets | Typical use |
+|---|---|---|
+| `hostNetwork: true` | The node's network namespace: its interfaces, its IP, its ports | CNI agents, kube-proxy, agents that must listen on the node's address |
+| `hostPID: true` | The node's PID namespace: it sees every process on the machine | Runtime security tools, profilers |
+| `hostPath` volume | A directory of the node's filesystem, such as `/var/log` or `/var/lib/kubelet` | Log shippers reading container logs; CSI plugins mounting volumes |
+| `hostPort` on a container port | One port on the node's IP, forwarded to the Pod | Agents that applications reach at the node's address |
+| `securityContext.privileged: true` | Almost every capability and device on the host, with most isolation turned off | Agents that load kernel modules or change network settings |
+| Specific `capabilities.add` such as `NET_ADMIN` | One slice of root's powers | A narrower alternative to `privileged` |
+
+Each row removes part of the wall between the Pod and the node. A privileged Pod with the host's root directory mounted can do anything root can, including reading every other Pod's credentials on that node. A DaemonSet puts that Pod on **every** node, so a compromised agent image is a compromised cluster.
+
+<Callout title="Rule of thumb: ask for the smallest hole" kind="warn">
+Mount the one host directory the agent reads, not <code>/</code>, and mount it read-only when it only reads. Add the one capability it needs rather than <code>privileged</code>. Run node agents in their own namespace, so that the Pod Security Standards and admission policies of Chapter 26 can allow these fields there and forbid them everywhere else.
+</Callout>
+
+### Requests, priority, and a Pod that does not fit
+
+The scheduler counts a DaemonSet Pod's requests against each node's allocatable capacity like any other (Chapter 10, sec 2). Multiply by every node: an agent requesting 200 millicores on 100 nodes reserves 20 cores before any application runs. Keep agent requests honest and small.
+
+What happens when a node is full and the agent's Pod does not fit? Its affinity allows only that one node, so it stays `Pending` with a `FailedScheduling` event. That is all. **A DaemonSet Pod that does not fit blocks nothing but itself**: other nodes' agents run normally, and no application Pod is affected. The cost is one node without its agent, which is serious if the agent is your CNI. It can also stall a rolling update, if a node's new Pod cannot fit after the old one was removed.
+
+Two habits prevent most of this:
+
+- **Give critical agents a high priority.** The built-in PriorityClasses `system-node-critical` and `system-cluster-critical` exist for components the node or cluster cannot work without; your own agents can use one you define (Chapter 10, sec 7). Then the scheduler can preempt lower-priority Pods on that node to make room for the agent.
+- **Count the agents when sizing nodes.** The node autoscalers already do. When Cluster Autoscaler simulates a new node from a node group (Chapter 25), it includes the DaemonSet Pods that would land on it, and Karpenter does the same arithmetic when it chooses an instance type (Chapter 37). In the other direction, both treat a node running only DaemonSet Pods as empty when deciding what to remove.
+
+<Takeaway>
+`RollingUpdate` replaces agents node by node inside `maxUnavailable` and `maxSurge`; `OnDelete` waits for you to delete each Pod. Host networking, host paths and privilege are what make node agents useful and what make them dangerous, so ask for the smallest hole. An agent Pod that does not fit stays Pending on its own node and harms nothing else; a priority class and honest requests make sure it fits.
+</Takeaway>
+
+## Jobs: Pods That Must Finish
+
+A **Job** is a controller that creates Pods until a stated number of them have **completed successfully**, retrying failures up to a limit. A Pod succeeds when all its app containers exit with code 0. When enough Pods have succeeded, the Job is complete, and it starts no more Pods. When too many have failed, or a deadline passes, the Job has failed.
+
+### The problem: work with an end
+
+Batch work has an **end**: a backup is done when the file is written, and running it again is waste at best. And it can **fail part-way**, through a network blip or a node that disappears, so you want it retried, but not for ever. A Job captures both: "run this until it succeeds, but give up after so many tries".
+
+The smallest Job looks like a Pod with a wrapper:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: backup
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure        # must be OnFailure or Never
+      containers:
+      - name: backup
+        image: registry.example.com/db-backup:3.1.0
+        args: ["--target", "s3://backups/orders"]
+```
+
+You do not write a selector. The Job controller generates a unique one and labels its Pods to match, including `batch.kubernetes.io/job-name=backup`, which is the label you will use to find them. The Job's Pods are named after the Job with a random suffix.
+
+### OnFailure and Never: two places to retry
+
+Chapter 11, sec 8 introduced the three restart policies. A Job allows only two, because `Always` would restart a container that exited with 0, and the Job would never see a success. The choice between the remaining two decides **where** a retry happens.
+
+<Diagram caption="OnFailure retries inside one Pod; Never retries by creating new Pods">
+	<RetryModes />
+</Diagram>
+
+| | `restartPolicy: OnFailure` | `restartPolicy: Never` |
+|---|---|---|
+| **Who retries** | The kubelet, restarting the container in place | The Job controller, creating a new Pod |
+| **A retry runs on** | The same node, in the same Pod, with the same `emptyDir` contents | Whichever node the scheduler picks |
+| **Delay between tries** | The kubelet's crash-loop back-off (Chapter 11, sec 8) | The Job controller's back-off (below) |
+| **Failed attempts leave behind** | A `restartCount` and the previous container's log | One `Failed` Pod per attempt, each with its logs |
+| **Helps when** | Failures are transient and the node is fine | Failures may be caused by the node, or you need every attempt's logs |
+
+Both kinds of failure count toward the same limit. With `Never`, each Pod that ends in `Failed` counts as one. With `OnFailure`, each container restart inside a Pod that is still running counts as one.
+
+<Callout title="Debug with Never" kind="warn">
+When a Job with <code>OnFailure</code> reaches its retry limit, the controller terminates its running Pod, and the evidence goes with it. With <code>Never</code>, every failed Pod stays until the Job is deleted, so <code>kubectl logs</code> works on each attempt. Prefer <code>Never</code> while you are getting a Job to work, and whenever a failure on one node should be retried on another.
+</Callout>
+
+### backoffLimit and the back-off
+
+**`spec.backoffLimit`** is the number of retries a Job allows before it gives up. Its default is **6**. When the Job controller replaces a failed Pod, it waits first, and the wait grows: 10 seconds, then 20, then 40, doubling up to a cap of six minutes. Here is a Job with `backoffLimit: 3` and `restartPolicy: Never` whose program always fails:
+
+<Steps>
+
+1. **First attempt.** Pod 1 runs and exits 1. One failure.
+2. **Wait about 10 seconds, retry.** Pod 2 runs and fails. Two failures.
+3. **Wait about 20 seconds, retry.** Pod 3 fails. Three failures, which equals the limit.
+4. **Wait about 40 seconds, retry.** Pod 4 fails. Four failures is more than the limit of 3.
+5. **The Job fails.** It gets a `Failed` condition with reason `BackoffLimitExceeded`, any Pods still running are terminated, and no more Pods are created. The four failed Pods remain for you to read.
+
+</Steps>
+
+So `backoffLimit: 3` means up to four attempts in total, and `backoffLimit: 0` means exactly one. The back-off protects a shared dependency: a Job hammering a database that is down would only make the outage worse.
+
+### activeDeadlineSeconds: a wall clock for the whole Job
+
+`backoffLimit` limits the number of attempts. It does not limit time, and a Job whose program hangs never fails at all. **`spec.activeDeadlineSeconds`** is a limit on the Job's total running time, counted from when it starts, across all its Pods and retries. When it passes, the controller terminates every running Pod and marks the Job `Failed` with reason `DeadlineExceeded`, however many retries were left. The deadline wins over the retry count.
+
+The Pod spec also has a field called `activeDeadlineSeconds`, which limits one Pod. They are easy to confuse. For batch work you almost always want the one under the Job's `spec`.
+
+### ttlSecondsAfterFinished: cleaning up
+
+A finished Job and its Pods stay in the API, useful for reading logs and wasteful when thousands accumulate. **`spec.ttlSecondsAfterFinished`** tells the **TTL-after-finished controller** to delete the Job, and its Pods with it, that many seconds after it completes or fails. Without the field, finished Jobs stay until someone deletes them. Jobs created by a CronJob are cleaned up by the CronJob's history limits instead (sec 7).
+
+```yaml
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 1800       # give up after 30 minutes, whatever happens
+  ttlSecondsAfterFinished: 86400    # delete the Job and its Pods a day after it ends
+```
+
+### Conditions: how you know it finished
+
+A Job reports its result in `status.conditions`, the pattern from Chapter 06, sec 6. The two that mean "finished" are **`Complete`** and **`Failed`**, and exactly one of them ends up `True`. Scripts and pipelines should wait on them rather than on Pod phases:
+
+```bash
+kubectl wait --for=condition=complete job/backup --timeout=30m
+# job.batch/backup condition met
+```
+
+Recent versions also add a condition before the final one: **`SuccessCriteriaMet`** on the way to `Complete`, and **`FailureTarget`** on the way to `Failed`. They mean "the outcome is decided, and the controller is waiting for the remaining Pods to terminate". Treat `Complete` and `Failed` as the final answer. A Job that is paused carries a `Suspended` condition (sec 6).
+
+### How the controller keeps count
+
+A Job must count results exactly, even if Pods are deleted soon after they finish. So the controller puts a **finalizer**, `batch.kubernetes.io/job-tracking`, on every Pod it creates, records each finished Pod's result in the Job's status, and only then removes the finalizer. Seeing it in `kubectl get pod -o yaml` is normal. If finished Pods pile up with the finalizer still on them, the Job controller is usually not running or cannot reach the API server.
+
+<Takeaway>
+A Job runs Pods until enough succeed, with `restartPolicy` set to `OnFailure` (retry in place) or `Never` (retry with new Pods, keeping every failed one). `backoffLimit` counts retries with a growing delay, `activeDeadlineSeconds` caps total time and wins over retries, and `ttlSecondsAfterFinished` cleans up. Wait on the `Complete` and `Failed` conditions, not on Pods.
+</Takeaway>
+
+## Completions, Parallelism and Indexed Jobs
+
+### Two numbers, three patterns
+
+Two fields shape how much work a Job does and how fast:
+
+- **`completions`**: how many Pods must succeed for the Job to be complete. Default 1.
+- **`parallelism`**: the most Pods that may run at the same time. Default 1.
+
+Combining them gives three patterns, and each suits a different kind of work.
+
+<Diagram caption="The same two fields describe a single run, a fixed number of tasks, and a pool of workers draining a queue">
+	<CompletionsParallelism />
+</Diagram>
+
+| Pattern | `completions` | `parallelism` | The Job is complete when | Fits |
+|---|---|---|---|---|
+| **Single run** | 1 (or unset) | 1 (or unset) | One Pod has succeeded | A backup, a migration, a one-off report |
+| **Fixed completion count** | N | 1 to N | N Pods have succeeded | N independent tasks of the same kind |
+| **Work queue** | unset | N | At least one Pod has succeeded and all Pods have exited | Workers pulling items from a queue until it is empty |
+
+The fixed count has a catch: the Pods are identical, so how does Pod 3 know which part of the work is its own? With a plain `completions: 5`, it does not. Either each Pod takes "some" work from a shared store, which is really a queue, or you use an Indexed Job (below).
+
+The work queue pattern hands coordination to the program. Each worker takes items from a queue such as SQS or Redis and exits with 0 when it finds the queue empty. The first success tells the controller the work has run out, so it starts no new Pods and waits for the rest to exit. So "the queue is empty" must be the only reason a worker exits with 0. Chapter 38 shows KEDA's `ScaledJob`, which creates Jobs from queue length instead.
+
+You can change `parallelism` on a running Job, for example with `kubectl patch job/<name> --type=merge -p '{"spec":{"parallelism":4}}'`, to speed up or slow down a long batch. `completions` is fixed once the Job exists, with one exception: an Indexed Job may change `completions` if `parallelism` is changed to the same value in the same update.
+
+### Indexed Jobs: a number for every Pod
+
+An **Indexed Job** is a Job with `completionMode: Indexed`. Each of its `completions` gets an **index** from 0 to N-1, and the controller runs Pods until every index has one successful Pod. Each Pod knows its index, so you can split a fixed list of work without any queue.
+
+<Diagram caption="Each index is a piece of work; a failed index is retried with the same number until it succeeds">
+	<IndexedJob />
+</Diagram>
+
+A Pod finds its index in four places:
+
+| Where | Name |
+|---|---|
+| Environment variable | `JOB_COMPLETION_INDEX` |
+| Annotation | `batch.kubernetes.io/job-completion-index` |
+| Label (newer versions) | `batch.kubernetes.io/job-completion-index` |
+| Hostname | `<job-name>-<index>`, for example `shards-3` |
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: shards
+spec:
+  completionMode: Indexed
+  completions: 5          # indexes 0 to 4
+  parallelism: 2          # two at a time
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: work
+        image: registry.example.com/resize:2.0.1
+        args: ["--input", "s3://photos/shard-$(JOB_COMPLETION_INDEX).csv"]
+```
+
+The `$(JOB_COMPLETION_INDEX)` syntax in `args` is Kubernetes' own variable expansion, done by the kubelet before the container starts; it works without a shell. Pod names follow the pattern `<job>-<index>-<random>`, and `status.completedIndexes` lists the indexes that have succeeded in a compact form such as `0-2,4`.
+
+Indexed Jobs fit **static partitioning**: rendering frames 0 to 999, one file or one test shard per index. The work is known when the Job is created, and the index is the whole contract between the Job and the program. Because the hostnames are predictable, Pods of an Indexed Job can also find each other through a headless Service (Chapters 13 and 18), which is how distributed training and MPI-style jobs often start.
+
+<Takeaway>
+`completions` says how many successes finish the Job and `parallelism` says how many Pods run at once; together they give a single run, a fixed count or a work queue. An Indexed Job numbers its completions 0 to N-1 and gives each Pod its index in `JOB_COMPLETION_INDEX`, so a fixed list of work can be split without a queue.
+</Takeaway>
+
+## Shaping Failure: Pod Failure Policy, Per-Index Limits and Suspend
+
+`backoffLimit` treats every failure the same, but a Pod evicted by a node drain did nothing wrong, and a program that exits with "invalid input file" will fail the same way on every retry. The fields in this section tell the Job controller the difference.
+
+### podFailurePolicy
+
+A **Pod failure policy** is a list of rules that the Job controller checks, in order, whenever a Pod fails. The first rule that matches decides what the failure means. It is stable since Kubernetes 1.31, and it requires `restartPolicy: Never`, because the controller has to see each failure as a failed Pod.
+
+```yaml
+spec:
+  backoffLimit: 6
+  podFailurePolicy:
+    rules:
+    - action: FailJob              # this exit code means the input is bad: retrying is pointless
+      onExitCodes:
+        containerName: work
+        operator: In
+        values: [42]
+    - action: Ignore               # evicted, preempted or drained: not the program's fault
+      onPodConditions:
+      - type: DisruptionTarget
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: work
+        image: registry.example.com/import:1.4.0
+```
+
+| Action | What the matching failure does |
+|---|---|
+| `FailJob` | Fails the whole Job at once, with reason `PodFailurePolicy`, and terminates its running Pods |
+| `Ignore` | Does not count toward `backoffLimit`; the Pod is replaced |
+| `Count` | Counts as a normal failure, the same as having no rule |
+| `FailIndex` | For Indexed Jobs with a per-index limit: fails this index only |
+
+A rule matches either on **exit codes** (`In` or `NotIn` a list, optionally for one named container) or on **Pod conditions**. The useful condition is `DisruptionTarget`, which Kubernetes adds to a Pod when it is being removed for reasons outside the program: eviction by a drain, preemption by a higher-priority Pod (Chapter 10, sec 7), or a `NoExecute` taint. Ignoring those keeps a long batch from failing because the cluster was doing maintenance, while real bugs still use up the retry budget.
+
+<Callout title="Rule of thumb: give your program exit codes that mean something" kind="ok">
+A failure policy is only as good as the exit codes behind it. Reserve one code for "retrying cannot help" (bad input, missing permission) and let everything else mean "maybe try again". Then a <code>FailJob</code> rule turns six wasted retries into one fast, clear failure.
+</Callout>
+
+### backoffLimitPerIndex
+
+In an Indexed Job, one bad input file should not use up the retries of the other 999. **`backoffLimitPerIndex`** gives each index its own retry limit instead of one shared `backoffLimit`. An index that exceeds its limit is marked failed and recorded in `status.failedIndexes`; the other indexes carry on. When every index has finished, the Job is `Complete` if all succeeded and `Failed` if any did not. **`maxFailedIndexes`** adds an early stop: once more than that many indexes have failed, the whole Job fails at once. The feature became stable in Kubernetes 1.33 and has been enabled by default since 1.29.
+
+```yaml
+spec:
+  completionMode: Indexed
+  completions: 1000
+  parallelism: 20
+  backoffLimitPerIndex: 2     # each index gets up to 3 attempts
+  maxFailedIndexes: 10        # more than 10 bad indexes: stop everything
+```
+
+Indexed Jobs can also declare a **`successPolicy`**, which ends the Job as `Complete` early once chosen indexes, or a count of them, have succeeded. It suits jobs where one leader's success is what matters. That is the source of the `SuccessCriteriaMet` condition from sec 4.
+
+### suspend
+
+**`spec.suspend: true`** pauses a Job. When you suspend a running Job, the controller terminates its active Pods and creates no new ones; completed work stays counted. When you set it back to `false`, the controller starts Pods again, and the clock for `activeDeadlineSeconds` starts again from that moment.
+
+```bash
+kubectl patch job/shards --type=merge -p '{"spec":{"suspend":true}}'
+kubectl patch job/shards --type=merge -p '{"spec":{"suspend":false}}'
+```
+
+You can also **create** a Job suspended. Nothing runs until something sets the field to `false`. That is the hook that batch queueing systems use: Kueue, for example, admits a suspended Job only when the team's quota has room, then unsuspends it (sec 8).
+
+<Takeaway>
+`podFailurePolicy` sorts failures: fail fast on exit codes that mean "retrying is useless", and ignore disruptions such as drains and preemptions. `backoffLimitPerIndex` gives each index of an Indexed Job its own retry budget. `suspend` pauses a Job by terminating its Pods, and creating Jobs suspended is how queueing systems decide when work may start.
+</Takeaway>
+
+## CronJobs: Jobs on a Clock
+
+A **CronJob** is a controller that creates a Job from a template at times given by a **cron schedule**. It never runs Pods itself. Every run is a full Job, with its own retries, deadlines and status, and the CronJob only decides **when** to create one and what to do about the ones still running.
+
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly-report
+spec:
+  schedule: "30 2 * * *"             # 02:30 every day
+  timeZone: "Europe/London"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: report
+            image: registry.example.com/report:5.2.0
+```
+
+### The schedule
+
+`schedule` uses the standard five-field cron format: minute, hour, day of the month, month, day of the week.
+
+| Schedule | Runs |
+|---|---|
+| `*/5 * * * *` | Every five minutes |
+| `0 * * * *` | At the start of every hour |
+| `30 2 * * *` | At 02:30 every day |
+| `0 9 * * 1-5` | At 09:00 Monday to Friday |
+| `0 0 1 * *` | At midnight on the first of each month |
+| `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly` | Shorthand for the obvious schedules |
+
+Without a time zone, times are read in the zone of the `kube-controller-manager` process, which you do not control on a managed service. The **`timeZone`** field, stable since Kubernetes 1.27, names an IANA zone such as `Europe/London` or `Etc/UTC`. Always set it, and remember daylight saving: a job at 01:30 local time can run twice one night a year and not at all on another.
+
+CronJob names are limited to 52 characters, because the controller appends a suffix to make each Job's name. That suffix is a number derived from the **scheduled time**, so the Job for a given slot always has the same name.
+
+### concurrencyPolicy
+
+If a run takes longer than the gap between runs, the next slot arrives while a Job is still going. **`concurrencyPolicy`** decides what happens then.
+
+<Diagram caption="Allow overlaps runs, Forbid skips a slot while a Job is running, Replace deletes the running Job">
+	<ConcurrencyPolicy />
+</Diagram>
+
+| Policy | When a slot arrives and a Job from this CronJob is still running | Use it when |
+|---|---|---|
+| **`Allow`** (default) | Creates the new Job anyway; both run | Runs are independent and cheap, and overlap is harmless |
+| **`Forbid`** | Skips this slot | Runs must not overlap, such as two backups writing one file |
+| **`Replace`** | Deletes the running Job (its Pods are terminated) and creates the new one | Only the newest run matters, such as refreshing a cache |
+
+The policy only looks at Jobs created by the same CronJob. It does not stop a manually created Job, or another CronJob, from touching the same data at the same time.
+
+### startingDeadlineSeconds and missed slots
+
+A slot can be missed: the controller manager was restarting, the CronJob was suspended, or `Forbid` blocked it. The controller does not run every missed slot when it catches up; it starts at most one Job, for the most recent missed slot. **`startingDeadlineSeconds`** says how late that start may be. If the Job cannot be created within that many seconds of its scheduled time, the slot is dropped and counted as missed.
+
+Without a deadline, a slot can start very late. The most common surprise is with `Forbid`: a run blocked at 10:01 because the 10:00 Job is still running may start the moment that Job finishes at 10:01:30, because nothing said it was too late. Setting `startingDeadlineSeconds` to a value shorter than the gap between slots makes `Forbid` really skip. Keep the value comfortably above a few seconds, because the controller does not act at the exact instant a slot begins.
+
+### History and suspend
+
+A CronJob keeps the last **`successfulJobsHistoryLimit`** completed Jobs (3 by default) and the last **`failedJobsHistoryLimit`** failed ones (1 by default), and deletes older ones with their Pods.
+
+**`spec.suspend: true`** stops the CronJob from creating new Jobs. Jobs that are already running carry on. Slots that pass while it is suspended count as missed, so when you resume, one of them may start at once unless `startingDeadlineSeconds` says it is too late. If an immediate run on resume would be a problem, set a deadline first.
+
+### At least once, not exactly once
+
+The CronJob controller is a control loop like every other. It aims to create **one Job per slot**, and the deterministic Job name stops it from creating two Jobs for the same slot: a second attempt finds the name taken. That is the naming trick from Chapter 06, sec 5. But it cannot promise that the **work** happens exactly once. Some ways it fails:
+
+- **A slot is missed.** The controller was down for longer than the deadline, or `Forbid` skipped it.
+- **The work runs twice.** A Pod finished the work, then failed before exiting with 0, perhaps because its node died. The Job retries, and the work runs again.
+- **Two runs overlap.** With `Allow`, a slow run and the next one run together. A manual `kubectl create job --from` can do the same.
+
+So treat every scheduled job as **at least once, sometimes not at all**, and write it to be safe either way. That is the idempotency rule from Chapter 06, sec 5, applied to batch work: phrase the work relative to a goal, not relative to the last step.
+
+| Not idempotent | Idempotent version |
+|---|---|
+| Send yesterday's invoices | Send yesterday's invoices that are not marked as sent, and mark each one as you send it |
+| Append today's totals to the report table | Upsert today's totals, keyed by date |
+| Copy new files to the archive | Copy each file to a path named by its checksum, skipping files that exist |
+| Charge every subscription due today | Charge each subscription due today with a payment key made from its ID and the date |
+
+And watch for the missed case: a job that "processes yesterday" will silently skip a day if one run never happens. A job that "processes every day since the last successful run" heals itself.
+
+### Running a CronJob now
+
+To test a CronJob, or to rerun a failed night by hand, create a Job from its template:
+
+```bash
+kubectl create job nightly-report-manual-1 --from=cronjob/nightly-report
+# job.batch/nightly-report-manual-1 created
+```
+
+The new Job uses the CronJob's `jobTemplate` as it is now. It is a normal Job, so it does not wait for the schedule and is not held back by `concurrencyPolicy`.
+
+<Takeaway>
+A CronJob creates a Job per cron slot; set `timeZone` explicitly. `concurrencyPolicy` chooses between overlapping, skipping and replacing, and `startingDeadlineSeconds` decides when a missed slot is too late to run. Delivery is at least once and sometimes not at all, so every scheduled job must be idempotent and should catch up on missed work by itself.
+</Takeaway>
+
+## Choosing a Workload Type
+
+Part III has now covered every built-in controller that owns Pods. They share one Pod template and differ in a few questions. Ask them in order:
+
+<Diagram caption="Four questions pick the controller: does it finish, is it scheduled, is it per node, does each Pod need its own identity">
+	<WorkloadTree />
+</Diagram>
+
+| | Deployment | StatefulSet | DaemonSet | Job | CronJob | Bare Pod |
+|---|---|---|---|---|---|---|
+| **How many Pods** | `replicas`, set by you or an HPA | `replicas` | One per eligible node | Until `completions` succeed, `parallelism` at a time | One Job per slot | One |
+| **Pod identity** | Interchangeable, random names | Ordinal names, own volumes (Chapter 13) | Tied to a node | Random names, or an index | As Job | Whatever you name it |
+| **When a Pod exits** | Restarted, always | Restarted, always | Restarted, always | Retried on failure, finished on success | As Job | Per `restartPolicy`, never replaced |
+| **Placement** | Scheduler, anywhere that fits | Scheduler, often spread | Pinned by the controller, bound by the scheduler | Scheduler | Scheduler | Scheduler |
+| **Updating** | Rolling or Recreate, with history | Rolling by ordinal, or OnDelete (Chapter 13) | Rolling by node, or OnDelete | Template is fixed: create a new Job | Next Job uses the new template | Delete and recreate |
+| **Typical work** | Web services, APIs, stateless workers | Databases, queues, clustered stores | Log, metrics, network and storage agents | Migrations, backups, batch processing | Reports, clean-ups, scheduled syncs | Debugging, one-off experiments |
+
+The last column is there for completeness. A bare Pod is never replaced when its node fails (Chapter 11, sec 9), so use one only for work you are watching yourself, such as a `kubectl run --rm -it` debugging shell.
+
+<Callout title="Rule of thumb: when two rows both fit">
+A long-running consumer of a queue can be a Deployment with an autoscaler or a Job in the work-queue pattern. Pick the Deployment when work arrives for ever, and the Job when there is a known batch that is finished when the queue is empty. A per-node agent that only needs to run on a few nodes is still a DaemonSet with a <code>nodeSelector</code>, not a Deployment with anti-affinity.
+</Callout>
+
+### Beyond Jobs: queues and workflows
+
+The Job API runs one batch of Pods well. It does not decide **whether** a Job should start now, when other teams want the same GPUs, and it cannot say "run these five Jobs in order, and this one only if that one succeeded". Two families of tools sit above it:
+
+- **Kueue**, a Kubernetes SIGs project, adds **queueing and quota**. Jobs are created suspended, and Kueue unsuspends them when their queue has capacity, sharing it between teams by fairness rules.
+- **Workflow engines** such as **Argo Workflows** describe **pipelines**: steps and dependencies as a graph, with retries and artefacts between steps, each step a Pod.
+
+Both build on this chapter's primitives. Start with plain Jobs and CronJobs, and reach for these when many teams compete for capacity or many steps depend on each other.
+
+<Takeaway>
+Choose by asking: does the work finish, is it on a schedule, is it one per node, does each Pod need its own identity. The answers lead to CronJob, Job, DaemonSet, StatefulSet or Deployment; a bare Pod is only for work you watch yourself. Queueing (Kueue) and workflows (Argo Workflows) are layers on top of Jobs, not replacements.
+</Takeaway>
+
+## Hands-On with kind
+
+You need Docker, `kind` and `kubectl`. This part needs several nodes, so save this as `ch14.yaml`:
+
+```yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: ch14
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+```
+
+```bash
+kind create cluster --config ch14.yaml
+kubectl get nodes -o name
+# node/ch14-control-plane
+# node/ch14-worker
+# node/ch14-worker2
+```
+
+The cluster already runs DaemonSets. Look at them before you write your own:
+
+```bash
+kubectl get daemonsets -n kube-system
+# NAME         DESIRED   CURRENT   READY   ...
+# kindnet      3         3         3       ...
+# kube-proxy   3         3         3       ...
+```
+
+`kindnet` is kind's CNI agent and `kube-proxy` programs Service rules. Both want 3 Pods, one per node, including the control plane: they tolerate its taint.
+
+### 1. A DaemonSet on every worker
+
+Save this as `agent.yaml`. The container prints the name of its node, which it reads from the Pod's own `spec.nodeName` through the downward API:
+
+```yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-agent
+spec:
+  selector:
+    matchLabels:
+      app: node-agent
+  template:
+    metadata:
+      labels:
+        app: node-agent
+    spec:
+      containers:
+      - name: agent
+        image: busybox:1.36
+        command:
+        - sh
+        - -c
+        - |
+          while true; do
+            echo "agent on $NODE_NAME"
+            sleep 30
+          done
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+```
+
+```bash
+kubectl apply -f agent.yaml
+kubectl rollout status ds/node-agent
+# daemon set "node-agent" successfully rolled out
+
+kubectl get ds node-agent
+# NAME         DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE
+# node-agent   2         2         2       2            2           <none>          15s
+
+kubectl get pods -l app=node-agent -o wide
+# NAME               READY   STATUS    ...   NODE
+# node-agent-4kx9t   1/1     Running   ...   ch14-worker
+# node-agent-v7m2q   1/1     Running   ...   ch14-worker2
+```
+
+`DESIRED` is 2, not 3: the control plane's taint is not tolerated, so that node is not eligible. Your Pod names will differ. Now look at what the controller added to one of the Pods:
+
+```bash
+POD=$(kubectl get pods -l app=node-agent -o jsonpath='{.items[0].metadata.name}')
+kubectl get pod $POD -o jsonpath='{.spec.affinity.nodeAffinity}'; echo
+# a matchFields term: metadata.name In [the Pod's node]
+
+kubectl get pod $POD -o jsonpath='{range .spec.tolerations[*]}{.key}{"\t"}{.effect}{"\n"}{end}'
+# the not-ready, unreachable, pressure and unschedulable tolerations from sec 2
+```
+
+### 2. Include the control plane
+
+Add the toleration. It is a change to the template, so it also starts a rolling update of the two existing Pods:
+
+```bash
+kubectl patch ds node-agent -p \
+  '{"spec":{"template":{"spec":{"tolerations":[{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}]}}}}'
+kubectl rollout status ds/node-agent
+
+kubectl get pods -l app=node-agent -o wide
+# three Pods now: on ch14-control-plane, ch14-worker and ch14-worker2
+
+kubectl logs -l app=node-agent --prefix
+# [pod/node-agent-.../agent] agent on ch14-control-plane
+# ...
+```
+
+Run `kubectl rollout history ds/node-agent`: two revisions, stored as ControllerRevisions (`kubectl get controllerrevisions`).
+
+### 3. A Job with completions and parallelism
+
+Save as `batch.yaml`:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: batch
+spec:
+  completions: 6
+  parallelism: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: work
+        image: busybox:1.36
+        command: ["sh", "-c", "echo working on $(hostname); sleep 5"]
+```
+
+Watch the Pods in a second terminal, then create the Job:
+
+```bash
+# Terminal 2
+kubectl get pods -l batch.kubernetes.io/job-name=batch -w
+
+# Terminal 1
+kubectl apply -f batch.yaml
+kubectl wait --for=condition=complete job/batch --timeout=2m
+# job.batch/batch condition met
+kubectl get job batch
+```
+
+Terminal 2 never shows more than two Pods running at once; as each completes, another starts, until six have `Completed`. `kubectl get job batch` shows `6/6` in the `COMPLETIONS` column.
+
+### 4. An Indexed Job
+
+Save as `shards.yaml`. The shell's `set --` loads five shard names, and `shift` moves along the list by the Pod's index, so `$1` is that Pod's own item:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: shards
+spec:
+  completionMode: Indexed
+  completions: 5
+  parallelism: 5
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: work
+        image: busybox:1.36
+        command:
+        - sh
+        - -c
+        - |
+          set -- a b c d e
+          shift "$JOB_COMPLETION_INDEX"
+          echo "index $JOB_COMPLETION_INDEX processes shard-$1.csv"
+```
+
+```bash
+kubectl apply -f shards.yaml
+kubectl wait --for=condition=complete job/shards --timeout=2m
+
+kubectl get pods -l batch.kubernetes.io/job-name=shards
+# shards-0-..., shards-1-..., up to shards-4-...: the index is in the name
+
+kubectl logs -l batch.kubernetes.io/job-name=shards --prefix
+# [pod/shards-0-.../work] index 0 processes shard-a.csv
+# [pod/shards-1-.../work] index 1 processes shard-b.csv
+# ...
+
+kubectl get job shards -o jsonpath='{.status.completedIndexes}'; echo
+# 0-4
+```
+
+### 5. A failing Job: back-off and backoffLimit
+
+Save as `flaky.yaml`. The program always fails:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: flaky
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: work
+        image: busybox:1.36
+        command: ["sh", "-c", "echo attempt on $(hostname); exit 1"]
+```
+
+```bash
+# Terminal 2
+kubectl get pods -l batch.kubernetes.io/job-name=flaky -w
+
+# Terminal 1
+kubectl apply -f flaky.yaml
+kubectl wait --for=condition=failed job/flaky --timeout=5m
+# job.batch/flaky condition met
+```
+
+Terminal 2 shows four Pods, one after another, each ending in `Error`, with the gaps between them growing: about 10, 20 and 40 seconds. Then nothing more. Now read what the controller says:
+
+```bash
+kubectl describe job flaky
+# ...
+# Pods Statuses:  0 Active ... / 0 Succeeded / 4 Failed
+# ...
+# Events:
+#   ...  Warning  BackoffLimitExceeded  ...  Job has reached the specified backoff limit
+
+kubectl logs -l batch.kubernetes.io/job-name=flaky --prefix
+# one "attempt on flaky-..." line from each of the four failed Pods
+```
+
+For contrast, copy the file, change the name to `flaky-onfailure` and `restartPolicy` to `OnFailure`, and apply it. You see **one** Pod whose `RESTARTS` column climbs, on the same node, until the limit is reached, and then the Pod is terminated, taking its logs with it. That is the difference drawn in sec 4.
+
+### 6. A CronJob every minute, with Forbid
+
+Save as `tick.yaml`. Each run takes 90 seconds and the schedule is every minute, so runs would overlap:
+
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tick
+spec:
+  schedule: "* * * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 20
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: tick
+            image: busybox:1.36
+            command: ["sh", "-c", "date; sleep 90"]
+```
+
+```bash
+# Terminal 2
+kubectl get jobs -w
+
+# Terminal 1
+kubectl apply -f tick.yaml
+kubectl get cronjob tick
+```
+
+Wait about five minutes. Terminal 2 shows a new `tick-<number>` Job roughly every **two** minutes. Each Job runs for 90 seconds, so the next slot finds it running and `Forbid` skips it; by the time it finishes, the skipped slot is more than 20 seconds old and too late to start. Without `startingDeadlineSeconds`, the skipped slot could start as soon as the previous Job ended. You also never see more than three completed `tick` Jobs: the history limit deletes older ones.
+
+Now run it by hand, without waiting for the clock:
+
+```bash
+kubectl create job tick-now --from=cronjob/tick
+# job.batch/tick-now created
+kubectl logs job/tick-now
+# prints the date, once the container has started
+```
+
+Try the other policies with `kubectl patch cronjob tick -p '{"spec":{"concurrencyPolicy":"Replace"}}'` and watch each Job be deleted when the next minute arrives, then stop it with `kubectl patch cronjob tick -p '{"spec":{"suspend":true}}'`.
+
+When you are done:
+
+```bash
+kind delete cluster --name ch14
+```
+
+<Takeaway>
+On a three-node cluster you can watch a DaemonSet skip the tainted control plane and then cover it after one toleration, a Job keep two Pods running until six succeed, an Indexed Job hand each Pod its own shard, a failing Job back off and stop at its limit, and a CronJob with `Forbid` skip the slots that would overlap.
+</Takeaway>
+
+## Part III, End to End
+
+Part III started with one Pod on one node and ends with five controllers that create Pods for you. Chapter 11 showed the unit: containers sharing a sandbox, restarted in place by the kubelet but never replaced once the Pod is gone. Each chapter since added a controller that replaces Pods by a different rule: N interchangeable copies (Deployment), N numbered copies with their own storage (StatefulSet), one copy per eligible node (DaemonSet), copies until enough finish (Job), and Jobs on a clock (CronJob). Each is the control loop from Part II asking a different question about the same Pod template, and the scheduler from Chapter 10 places every Pod they create. Part IV turns from what runs to how it talks, starting with the Pod network model in Chapter 15.
+
+<Takeaway>
+A DaemonSet runs one Pod on each eligible node, pinning it with node affinity and letting the scheduler bind it, with built-in tolerations so agents survive unhealthy and cordoned nodes. A Job runs Pods until enough succeed, retrying in place (`OnFailure`) or with new Pods (`Never`) up to `backoffLimit`, with `completions`, `parallelism`, indexes and failure policies to shape the work. A CronJob creates Jobs on a schedule, at least once and sometimes not at all, so the work must be idempotent. With Deployments and StatefulSets, these cover every shape of workload: choose by whether the work finishes, whether it is scheduled, whether it belongs to a node, and whether each Pod needs its own identity.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Why a DaemonSet has fewer Pods than nodes | `kubectl get ds <name>` (compare `DESIRED` with the node count), then the taints: `kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints[*].key` |
+| Which node each agent Pod is on | `kubectl get pods -l <selector> -o wide` |
+| Why one agent Pod is Pending | `kubectl describe pod <pod>` (look for `FailedScheduling`: usually not enough CPU or memory on that one node) |
+| Whether a DaemonSet update has finished | `kubectl rollout status ds/<name>` |
+| A DaemonSet's revisions | `kubectl rollout history ds/<name>`, `kubectl get controllerrevisions` |
+| Drain a node that runs DaemonSet Pods | `kubectl drain <node> --ignore-daemonsets` |
+| A Job's progress | `kubectl get job <name>` (`COMPLETIONS`), `kubectl describe job <name>` (`Pods Statuses`, conditions, events) |
+| A Job's Pods, including failed ones | `kubectl get pods -l batch.kubernetes.io/job-name=<name>` |
+| Logs from every attempt | `kubectl logs -l batch.kubernetes.io/job-name=<name> --prefix` (with `restartPolicy: Never`; for `OnFailure`, `kubectl logs <pod> --previous`) |
+| Why a Job failed | `kubectl get job <name> -o jsonpath='{.status.conditions}'` (reasons such as `BackoffLimitExceeded`, `DeadlineExceeded`, `PodFailurePolicy`) |
+| Wait for a Job in a script | `kubectl wait --for=condition=complete job/<name> --timeout=30m` |
+| Which indexes succeeded or failed | `kubectl get job <name> -o jsonpath='{.status.completedIndexes} {.status.failedIndexes}'` |
+| Pause or resume a Job | `kubectl patch job/<name> --type=merge -p '{"spec":{"suspend":true}}'` |
+| When a CronJob last ran | `kubectl get cronjob <name>` (`LAST SCHEDULE`, `ACTIVE`), or `.status.lastScheduleTime` and `.status.lastSuccessfulTime` |
+| Why a CronJob did not run | `kubectl describe cronjob <name>` (events), then check `suspend`, `concurrencyPolicy`, `startingDeadlineSeconds` and `timeZone` |
+| Run a CronJob now | `kubectl create job <name>-manual --from=cronjob/<name>` |
+| Stop a CronJob without deleting it | `kubectl patch cronjob <name> -p '{"spec":{"suspend":true}}'` |
+
+### Check yourself
+
+1. A cluster has 10 nodes. Two are control plane nodes with the kubeadm taint, and one worker is cordoned. How many Pods does a DaemonSet with no tolerations of its own want, and why does the cordoned node count?
+2. A DaemonSet Pod for one node stays `Pending` with `FailedScheduling`. What happens to the agents on other nodes and to application Pods? Name two ways to make it fit.
+3. A Job uses `restartPolicy: OnFailure` and `backoffLimit: 4`. Its program crashes every time. What do you see in `kubectl get pods` while it runs and after it fails, and why is `Never` easier to debug?
+4. You have 500 image files to process, known in advance, and want 20 running at once, with one bad file not failing the rest. Which Job fields do you use?
+5. A CronJob runs every 5 minutes with `concurrencyPolicy: Forbid` and no `startingDeadlineSeconds`. One run takes 7 minutes. When does the next run start, and what changes if you set `startingDeadlineSeconds: 60`?
+6. A nightly CronJob sends invoices. Give two ways it could send an invoice twice or not at all, and how you would write the job so that neither matters.
