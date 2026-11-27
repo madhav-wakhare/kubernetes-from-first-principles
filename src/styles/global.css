@@ -1,11 +1,13 @@
 /* ---------------------------------------------------------------
    Design tokens
-   Warm neutrals, one accent, three typefaces:
-   Geist for interface, Source Serif 4 for reading, Geist Mono for labels.
+   Warm neutrals, one accent, two typefaces:
+   Anthropic Sans (the Smriti Obsidian theme font) for interface and reading text,
+   Geist Mono for labels and code. Anthropic Sans is not on any public CDN, so it is
+   used only when installed on the reader's computer; everyone else gets Inter.
 ---------------------------------------------------------------- */
 :root {
-	--font-ui: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
-	--font-prose: 'Source Serif 4 Variable', ui-serif, Georgia, serif;
+	--font-ui: 'Anthropic Sans', 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+	--font-prose: var(--font-ui);
 	--font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', monospace;
 	--font-diagram: 'JetBrains Mono Variable', ui-monospace, monospace;
 
