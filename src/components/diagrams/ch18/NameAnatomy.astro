@@ -1,0 +1,51 @@
+<svg viewBox="0 0 720 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The anatomy of a Service DNS name. web.default.svc.cluster.local splits into the Service name web, the namespace default, the fixed label svc, the cluster domain cluster.local, and the root. Related names follow the same pattern: web-0.web.default.svc.cluster.local for a StatefulSet Pod with hostname web-0 and subdomain web; _http._tcp.web.default.svc.cluster.local for the SRV record of the named port http over TCP; and 10-244-1-5.default.pod.cluster.local for a Pod looked up by its IP address">
+	<defs>
+		<linearGradient id="ch18-na-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE SERVICE NAME, READ FROM RIGHT TO LEFT</text>
+	<rect x="20" y="32" width="680" height="268" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+
+	<!-- Row 1: the boxes -->
+	<rect x="40" y="52" width="90" height="44" rx="8" fill="url(#ch18-na-grad)" />
+	<rect x="152" y="52" width="130" height="44" rx="8" fill="var(--dg-bg)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<rect x="304" y="52" width="80" height="44" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<rect x="406" y="52" width="180" height="44" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<g class="mono" font-size="15" text-anchor="middle">
+		<text x="85" y="79" fill="var(--dg-on-accent)" font-weight="700">web</text>
+		<text x="217" y="79" fill="var(--dg-ink)">default</text>
+		<text x="344" y="79" fill="var(--dg-ink)">svc</text>
+		<text x="496" y="79" fill="var(--dg-ink)">cluster.local</text>
+		<g fill="var(--dg-ink-2)" font-weight="700">
+			<text x="141" y="80">.</text>
+			<text x="293" y="80">.</text>
+			<text x="395" y="80">.</text>
+			<text x="600" y="80">.</text>
+		</g>
+	</g>
+	<g font-size="12.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="85" y="118">Service</text>
+		<text x="217" y="118">namespace</text>
+		<text x="344" y="118">"a Service"</text>
+		<text x="496" y="118">cluster domain</text>
+		<text x="602" y="118">root</text>
+	</g>
+	<line x1="40" y1="136" x2="680" y2="136" stroke="var(--dg-line)" />
+
+	<!-- Related names -->
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="40" y="166">StatefulSet Pod</text>
+		<text x="40" y="216">Named port (SRV)</text>
+		<text x="40" y="266">Pod by IP</text>
+	</g>
+	<g class="mono" font-size="13" fill="var(--dg-ink-2)">
+		<text x="190" y="166"><tspan fill="var(--dg-accent)" font-weight="700">web-0</tspan>.<tspan fill="var(--dg-accent)" font-weight="700">web</tspan>.default.svc.cluster.local</text>
+		<text x="190" y="216"><tspan fill="var(--dg-accent)" font-weight="700">_http._tcp</tspan>.web.default.svc.cluster.local</text>
+		<text x="190" y="266"><tspan fill="var(--dg-accent)" font-weight="700">10-244-1-5</tspan>.default.<tspan fill="var(--dg-accent)" font-weight="700">pod</tspan>.cluster.local</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="190" y="184">hostname . subdomain (a headless Service) . namespace ...</text>
+		<text x="190" y="234">port name . protocol . Service . namespace ...</text>
+		<text x="190" y="284">dashed Pod IP . namespace . pod ... (legacy, avoid)</text>
+	</g>
+	<text x="20" y="320" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Every name ends in the cluster domain. Only the leftmost labels change from object to object.</text>
+</svg>

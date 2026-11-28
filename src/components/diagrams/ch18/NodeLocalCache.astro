@@ -1,0 +1,65 @@
+<svg viewBox="0 0 720 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="NodeLocal DNSCache on one node. Two Pods on the node send their DNS queries to 169.254.20.10, a link-local address held by the node-local-dns Pod, which runs from a DaemonSet with host networking. Rules on the node mark this traffic NOTRACK, so it creates no conntrack entries and needs no DNAT. A cache hit is answered without leaving the node. On a miss, names in cluster.local and the reverse zones are sent to CoreDNS over TCP through a separate kube-dns-upstream Service, and all other names go to the upstream resolvers in the node's resolv.conf">
+	<defs>
+		<linearGradient id="ch18-nl-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch18-nl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE NODE, ONE CACHE</text>
+	<rect x="20" y="32" width="470" height="236" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="36" y="54" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">node-1</text>
+
+	<!-- Pods -->
+	<rect x="36" y="68" width="160" height="56" rx="8" fill="var(--dg-bg)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<rect x="36" y="140" width="160" height="56" rx="8" fill="var(--dg-bg)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="50" y="88">Pod A</text>
+		<text x="50" y="160">Pod B</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="50" y="108">ns 169.254.20.10</text>
+		<text x="50" y="180">ns 169.254.20.10</text>
+	</g>
+
+	<!-- node-local-dns -->
+	<rect x="236" y="68" width="236" height="128" rx="10" fill="url(#ch18-nl-grad)" />
+	<text x="252" y="92" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">node-local-dns</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-on-accent)">
+		<text x="252" y="114">listens 169.254.20.10:53</text>
+		<text x="252" y="132">DaemonSet, hostNetwork</text>
+		<text x="252" y="150">cache per node</text>
+		<text x="252" y="176" font-weight="700">hit: answered here</text>
+	</g>
+
+	<!-- NOTRACK -->
+	<rect x="236" y="212" width="236" height="40" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ok)" stroke-width="1.5" />
+	<text x="252" y="237" class="mono" font-size="10.5" fill="var(--dg-ok)" font-weight="700">NOTRACK: no conntrack, no DNAT</text>
+
+	<!-- Right side -->
+	<rect x="540" y="56" width="150" height="80" rx="10" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<text x="554" y="78" font-size="12.5" font-weight="700" fill="var(--dg-ink)">CoreDNS</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="554" y="98">cluster.local</text>
+		<text x="554" y="114">over TCP, via</text>
+		<text x="554" y="128">kube-dns-upstream</text>
+	</g>
+	<rect x="540" y="160" width="150" height="72" rx="10" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<text x="554" y="182" font-size="12.5" font-weight="700" fill="var(--dg-ink)">upstream DNS</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="554" y="202">other names, from</text>
+		<text x="554" y="218">node's resolv.conf</text>
+	</g>
+
+	<!-- Arrows -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.5" fill="none">
+		<line x1="196" y1="96" x2="232" y2="110" marker-end="url(#ch18-nl-arrow)" />
+		<line x1="196" y1="168" x2="232" y2="154" marker-end="url(#ch18-nl-arrow)" />
+		<line x1="472" y1="110" x2="536" y2="96" marker-end="url(#ch18-nl-arrow)" />
+		<line x1="472" y1="160" x2="536" y2="192" marker-end="url(#ch18-nl-arrow)" />
+	</g>
+	<text x="506" y="146" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">miss</text>
+
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="296">Pods ask a cache on their own node. Hits never leave the node; misses to</text>
+		<text x="20" y="314">CoreDNS travel over TCP, which conntrack handles without the UDP race.</text>
+		<text x="20" y="338">In iptables mode the cache can also listen on the kube-dns ClusterIP, so Pods need no change.</text>
+	</g>
+</svg>

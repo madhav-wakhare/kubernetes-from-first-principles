@@ -1,0 +1,65 @@
+<svg viewBox="0 0 720 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The query fan-out for api.example.com with ndots:5. The name has two dots, fewer than five, so the resolver tries the search list first. It sends an A and an AAAA query for api.example.com.default.svc.cluster.local, then api.example.com.svc.cluster.local, then api.example.com.cluster.local, and every one of those six queries returns NXDOMAIN. Only then does it ask for api.example.com. as an absolute name, and that pair succeeds. Eight queries for one lookup; with a trailing dot the application would have sent two">
+	<defs>
+		<linearGradient id="ch18-nd-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE LOOKUP, EIGHT QUERIES</text>
+	<rect x="20" y="32" width="680" height="266" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+
+	<text x="40" y="58" font-size="12.5" font-weight="700" fill="var(--dg-ink)">getaddrinfo("api.example.com")</text>
+	<text x="40" y="78" class="mono" font-size="10.5" fill="var(--dg-ink-2)">2 dots, fewer than ndots:5, so the search list goes first</text>
+
+	<!-- Header -->
+	<g class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">
+		<text x="40" y="108">#</text>
+		<text x="66" y="108">name sent to CoreDNS</text>
+		<text x="490" y="108" text-anchor="middle">A</text>
+		<text x="620" y="108" text-anchor="middle">AAAA</text>
+	</g>
+	<line x1="36" y1="116" x2="684" y2="116" stroke="var(--dg-line)" />
+
+	<!-- Rows -->
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="40" y="142">1</text>
+		<text x="66" y="142">api.example.com.default.svc.cluster.local.</text>
+		<text x="40" y="180">2</text>
+		<text x="66" y="180">api.example.com.svc.cluster.local.</text>
+		<text x="40" y="218">3</text>
+		<text x="66" y="218">api.example.com.cluster.local.</text>
+		<text x="40" y="256">4</text>
+	</g>
+	<rect x="60" y="238" width="150" height="26" rx="6" fill="url(#ch18-nd-grad)" />
+	<text x="68" y="256" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-on-accent)">api.example.com.</text>
+
+	<g fill="var(--dg-bg)" stroke="var(--dg-warn)">
+		<rect x="436" y="126" width="108" height="24" rx="6" />
+		<rect x="566" y="126" width="108" height="24" rx="6" />
+		<rect x="436" y="164" width="108" height="24" rx="6" />
+		<rect x="566" y="164" width="108" height="24" rx="6" />
+		<rect x="436" y="202" width="108" height="24" rx="6" />
+		<rect x="566" y="202" width="108" height="24" rx="6" />
+	</g>
+	<g fill="var(--dg-bg)" stroke="var(--dg-ok)" stroke-width="1.5">
+		<rect x="436" y="240" width="108" height="24" rx="6" />
+		<rect x="566" y="240" width="108" height="24" rx="6" />
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle">
+		<g fill="var(--dg-warn)">
+			<text x="490" y="142">NXDOMAIN</text>
+			<text x="620" y="142">NXDOMAIN</text>
+			<text x="490" y="180">NXDOMAIN</text>
+			<text x="620" y="180">NXDOMAIN</text>
+			<text x="490" y="218">NXDOMAIN</text>
+			<text x="620" y="218">NXDOMAIN</text>
+		</g>
+		<g fill="var(--dg-ok)" font-weight="700">
+			<text x="490" y="256">answer</text>
+			<text x="620" y="256">answer</text>
+		</g>
+	</g>
+	<text x="40" y="286" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Each search domain the node adds (for example a cloud region's domain) adds two more rows.</text>
+
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="322"><tspan fill="var(--dg-warn)" font-weight="700">6 wasted round trips</tspan> before the real answer. Each is fast alone; together, and</text>
+		<text x="20" y="340">across every Pod, they multiply CoreDNS load. Asking for "api.example.com." sends 2.</text>
+	</g>
+</svg>

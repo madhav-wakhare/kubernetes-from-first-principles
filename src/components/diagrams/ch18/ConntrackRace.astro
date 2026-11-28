@@ -1,0 +1,68 @@
+<svg viewBox="0 0 720 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The conntrack race behind the five-second DNS delay. A glibc resolver in a Pod sends an A query and an AAAA query at the same moment from the same UDP socket, so both packets have the same source address and port and the same destination, the kube-dns ClusterIP on port 53. Both pass through the node's conntrack and DNAT rules at once. Each tries to create the same conntrack entry; the first insert wins and its packet is sent to a CoreDNS Pod, and the second insert fails and that packet is dropped. The A answer comes back in about a millisecond, but the AAAA answer never does, so the resolver waits its full timeout, five seconds by default, and then retries">
+	<defs>
+		<linearGradient id="ch18-cr-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch18-cr-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">TWO PACKETS, ONE CONNTRACK ENTRY</text>
+	<rect x="20" y="32" width="680" height="200" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+
+	<!-- Pod -->
+	<rect x="36" y="58" width="150" height="120" rx="10" fill="var(--dg-bg)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<text x="50" y="80" font-size="12.5" font-weight="700" fill="var(--dg-ink)">app Pod</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="50" y="102">glibc resolver</text>
+		<text x="50" y="120">one UDP socket</text>
+		<text x="50" y="138">10.244.1.5</text>
+		<text x="50" y="154">port 41000</text>
+	</g>
+
+	<!-- conntrack -->
+	<rect x="268" y="50" width="200" height="164" rx="10" fill="var(--dg-bg)" stroke="var(--dg-warn)" stroke-width="1.5" />
+	<text x="282" y="72" font-size="12.5" font-weight="700" fill="var(--dg-ink)">node: conntrack + DNAT</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="282" y="94">udp 10.244.1.5:41000</text>
+		<text x="282" y="110">→ 10.96.0.10:53</text>
+		<text x="282" y="136">both packets try to</text>
+		<text x="282" y="152">create this entry</text>
+		<text x="282" y="178" fill="var(--dg-warn)" font-weight="700">second insert fails:</text>
+		<text x="282" y="194" fill="var(--dg-warn)" font-weight="700">packet dropped</text>
+	</g>
+
+	<!-- CoreDNS -->
+	<rect x="540" y="66" width="144" height="46" rx="8" fill="url(#ch18-cr-grad)" />
+	<rect x="540" y="138" width="144" height="46" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<g font-size="12.5" font-weight="700">
+		<text x="554" y="94" fill="var(--dg-on-accent)">CoreDNS Pod</text>
+		<text x="554" y="166" fill="var(--dg-ink-2)">CoreDNS Pod</text>
+	</g>
+
+	<!-- Packets -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.5" fill="none">
+		<line x1="186" y1="100" x2="264" y2="100" marker-end="url(#ch18-cr-arrow)" />
+		<line x1="186" y1="140" x2="264" y2="140" marker-end="url(#ch18-cr-arrow)" />
+		<line x1="468" y1="89" x2="536" y2="89" marker-end="url(#ch18-cr-arrow)" />
+	</g>
+	<line x1="468" y1="186" x2="500" y2="186" stroke="var(--dg-warn)" stroke-width="1.5" stroke-dasharray="4 3" />
+	<g stroke="var(--dg-warn)" stroke-width="2.2">
+		<line x1="502" y1="178" x2="518" y2="194" />
+		<line x1="518" y1="178" x2="502" y2="194" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)" text-anchor="middle">
+		<text x="226" y="93">A query</text>
+		<text x="226" y="133">AAAA query</text>
+		<text x="226" y="160">same instant</text>
+	</g>
+
+	<!-- Timeline -->
+	<text x="20" y="262" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WHAT THE APPLICATION SEES</text>
+	<line x1="60" y1="296" x2="660" y2="296" stroke="var(--dg-line)" stroke-width="2" />
+	<line x1="60" y1="288" x2="60" y2="304" stroke="var(--dg-ink-2)" stroke-width="1.5" />
+	<line x1="640" y1="288" x2="640" y2="304" stroke="var(--dg-warn)" stroke-width="2" />
+	<rect x="60" y="290" width="580" height="12" rx="4" fill="var(--dg-warn)" opacity="0.18" />
+	<g class="mono" font-size="10.5">
+		<text x="60" y="322" fill="var(--dg-ink-2)">0 s: A answer arrives</text>
+		<text x="640" y="322" text-anchor="end" fill="var(--dg-warn)" font-weight="700">5 s: timeout, AAAA retried</text>
+		<text x="350" y="284" text-anchor="middle" fill="var(--dg-ink-2)">the resolver waits for the AAAA answer that will never come</text>
+	</g>
+	<text x="20" y="348" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Rare per lookup, but a busy cluster makes millions of lookups, so it shows up as a 5 s tail.</text>
+</svg>

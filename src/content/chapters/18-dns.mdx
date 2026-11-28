@@ -1,24 +1,838 @@
 ---
 title: "Cluster DNS"
-summary: "How my-svc.my-ns.svc.cluster.local becomes an IP address."
+summary: "A first-principles walkthrough of how a name such as my-svc.my-ns.svc.cluster.local becomes an IP address inside a cluster: the records Kubernetes defines for Services and Pods, CoreDNS and its Corefile, the resolv.conf the kubelet writes into every Pod, and the search list and ndots rules that quietly turn one lookup into eight. Written so that when a request stalls for five seconds or a name will not resolve, you know which file, query, cache or packet to look at."
 chapter: 18
 duration: "1-2 hours"
 part: networking
-status: outline
 ---
 
-## CoreDNS and its Corefile
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import NameAnatomy from '../../components/diagrams/ch18/NameAnatomy.astro';
+import LookupPath from '../../components/diagrams/ch18/LookupPath.astro';
+import PluginChain from '../../components/diagrams/ch18/PluginChain.astro';
+import NdotsFanout from '../../components/diagrams/ch18/NdotsFanout.astro';
+import ConntrackRace from '../../components/diagrams/ch18/ConntrackRace.astro';
+import NodeLocalCache from '../../components/diagrams/ch18/NodeLocalCache.astro';
 
-_To be written._
+## Names for Things That Move
 
-## Search domains and ndots
+Chapter 17 gave us a fixed point in a cluster where everything moves. A Service has a **ClusterIP** that stays the same for the Service's whole life, while the Pods behind it come and go. That solves half of the problem from Chapter 15. The other half is that nobody wants to write `10.96.112.40` into a config file.
 
-_To be written._
+**Service discovery** is the job of turning "the thing I want to talk to" into an address I can connect to. In Kubernetes the thing you want is almost always a Service, and the answer is **cluster DNS**: a DNS server inside the cluster that knows every Service by name and answers with its address.
 
-## Why DNS is often the cause of latency
+### Why an IP in config is not enough
 
-_To be written._
+A ClusterIP is stable, but it is not known in advance and it is not portable:
+
+- **It is assigned at creation time.** Delete and recreate a Service, as a Helm uninstall and reinstall does, and it usually gets a different IP. Every client that stored the old one breaks.
+- **It differs between clusters.** The same manifests in staging and production produce different ClusterIPs. A name like `payments` is the same in both.
+- **Namespaces need a scope.** Two teams can each have a Service called `api` in their own namespace. Clients need a way to say "my namespace's `api`" by default and "the `billing` namespace's `api`" when they mean it.
+- **The set of names changes all the time.** Services are created and deleted by deploys, operators and CI pipelines. A static file of names, like `/etc/hosts`, would be stale within minutes.
+
+### Why DNS, and not something new
+
+Kubernetes could have invented its own discovery API. It chose DNS because **every program already speaks it**: a Java service, a Python script and `curl` can all reach `payments` with no client library and no code change.
+
+The price is that DNS was designed for a slow-changing internet, with caching at every layer and resolver rules written long before containers. Most of the latency stories in this chapter come from that gap.
+
+<Takeaway>
+
+Services give stable IPs, but people and programs need stable names that follow Services as they are created and deleted, scoped by namespace. Kubernetes uses DNS for this because every program already knows how to use it, and inherits DNS's caching and resolver quirks along with it.
+
+</Takeaway>
+
+## The DNS Records Kubernetes Defines
+
+Kubernetes publishes a short **DNS-based service discovery specification**: a document that says which names must exist for which objects, and what each must return. Any cluster DNS server that follows it is valid. CoreDNS is the one almost every cluster runs (sec 3), but the records are defined by the specification, not by CoreDNS.
+
+Every name lives under the **cluster domain**, which is `cluster.local` unless someone chose otherwise when the cluster was built. The domain is set in two places that must agree: the kubelet's `clusterDomain` setting, which goes into each Pod's search list (sec 5), and the zone the DNS server answers for. Changing it on a running cluster is rarely worth the pain, so most clusters keep the default.
+
+### The shape of a Service name
+
+A Service called `web` in the namespace `default` gets the name `web.default.svc.cluster.local`. Read it from right to left: the cluster domain, then `svc` (meaning "this is a Service"), then the namespace, then the Service.
+
+<Diagram caption="A Service name is built from the Service, its namespace, a fixed svc label and the cluster domain">
+	<NameAnatomy />
+</Diagram>
+
+### The record types
+
+| Object | Name | Record | Answer |
+|---|---|---|---|
+| **ClusterIP Service** | `web.default.svc.cluster.local` | A / AAAA | The ClusterIP (an AAAA too on a dual-stack Service) |
+| **Headless Service** (`clusterIP: None`) | `web.default.svc.cluster.local` | A / AAAA | One record per **ready** endpoint: the Pod IPs themselves |
+| **Named port** on either kind | `_http._tcp.web.default.svc.cluster.local` | SRV | Port number plus a target name: the Service name, or one per-Pod name per endpoint for a headless Service |
+| **Pod with hostname and subdomain** | `web-0.web.default.svc.cluster.local` | A / AAAA | That Pod's IP, if `web` is a headless Service in the same namespace |
+| **ExternalName Service** | `db.default.svc.cluster.local` | CNAME | The name in `spec.externalName`, such as `db.example.com` |
+| **Reverse lookup** | `40.112.96.10.in-addr.arpa` | PTR | The Service or Pod name for an IP |
+
+A few details in that table matter in practice.
+
+**A ClusterIP Service returns one address, always.** The answer does not change as Pods come and go; kube-proxy handles that behind the virtual IP (Chapter 17). So the name is safe to cache, and DNS plays no part in load balancing.
+
+**A headless Service returns the Pods.** The answer changes every time a Pod becomes ready or unready, and the client chooses among the addresses itself, so long caching hurts here (sec 7).
+
+**SRV records exist only for named ports.** A port with `name: http` and `protocol: TCP` produces `_http._tcp.<service>`; an unnamed port produces none. Few HTTP clients read SRV records, but some databases, brokers and meshes do.
+
+**Per-Pod names need two fields**: `spec.hostname`, and `spec.subdomain` naming a headless Service in the same namespace. The StatefulSet controller sets both (Chapter 13).
+
+**ExternalName is only an alias.** The client follows the CNAME and connects to `db.example.com` directly, but still sends the name it was given in TLS and HTTP, which will not match the remote server's certificate.
+
+#### Why DNS answers only for ready endpoints
+
+A name that resolves to a Pod which cannot serve is worse than a name that resolves to fewer Pods. The DNS server reads readiness from the Service's EndpointSlices, so your readiness probe (Chapter 24) decides what DNS returns. The exception is `publishNotReadyAddresses: true`, from Chapter 13.
+
+### Records you will see but should not build on
+
+Most CoreDNS installations also answer names like `10-244-1-5.default.pod.cluster.local`: a Pod's IP with dashes, in its namespace. The specification keeps these for compatibility. With the usual setting the server builds the answer from the name itself without checking that such a Pod exists, so a successful answer proves nothing. Use Services, or hostname and subdomain, instead.
+
+<Takeaway>
+
+Every Service gets `<service>.<namespace>.svc.<cluster domain>`. A ClusterIP Service resolves to its one virtual IP; a headless Service resolves to its ready Pod IPs; named ports get SRV records; StatefulSet Pods get per-Pod names through hostname and subdomain; ExternalName returns a CNAME. The cluster domain is `cluster.local` by default.
+
+</Takeaway>
+
+## CoreDNS: The Server Behind kube-dns
+
+**CoreDNS** is the DNS server that implements the specification in almost every cluster, from kind to EKS. It is a single Go binary built from **plugins**, each of which handles one job, and it is configured by a file called the **Corefile**. It replaced an older server, called kube-dns, as the default several years ago.
+
+### It is just a Deployment
+
+CoreDNS runs as an ordinary workload in `kube-system`: a Deployment called `coredns`, usually with two replicas, and a ConfigMap called `coredns` that holds the Corefile. In front of it sits a ClusterIP Service which, for historical reasons, is still named **`kube-dns`** and selects Pods with the label `k8s-app=kube-dns`. Tools and docs that predate CoreDNS keep working because the name never changed.
+
+```bash
+kubectl -n kube-system get deployment coredns
+# NAME      READY   UP-TO-DATE   AVAILABLE   AGE
+# coredns   2/2     2            2           12m
+
+kubectl -n kube-system get service kube-dns
+# NAME       TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)                  AGE
+# kube-dns   ClusterIP   10.96.0.10   <none>        53/UDP,53/TCP,9153/TCP   12m
+
+kubectl -n kube-system get configmap coredns
+# NAME      DATA   AGE
+# coredns   1      12m
+```
+
+The Service listens on port 53 for both **UDP and TCP**: most queries use UDP, but answers too large for one UDP packet are retried over TCP, and some clients use TCP from the start. Port 9153 serves Prometheus metrics (sec 9).
+
+### Why the DNS Service has a fixed address
+
+Other Services get whatever ClusterIP the API server picks. The DNS Service cannot, because its address must be written into every Pod before that Pod can resolve anything. The kubelet is given it through the `clusterDNS` field of its configuration file, and the installer creates `kube-dns` with exactly that `clusterIP`. kubeadm and kind use the tenth address of the Service range, hence `10.96.0.10`.
+
+### What happens to one query
+
+<Diagram caption="A query goes to the kube-dns ClusterIP, is translated to a CoreDNS Pod, and is answered from CoreDNS's copy of the API or forwarded upstream">
+	<LookupPath />
+</Diagram>
+
+The resolver reads `/etc/resolv.conf` and sends a UDP packet to `10.96.0.10`. That is a ClusterIP, so the node's kube-proxy rules translate it to one CoreDNS Pod (Chapter 17). CoreDNS then looks at the name:
+
+- **A name in the cluster domain** is answered by the `kubernetes` plugin from memory. CoreDNS never reads etcd and never calls the API server per query.
+- **Any other name**, such as `api.github.com`, is passed to the `forward` plugin, which sends it to the resolvers in the CoreDNS Pod's own `/etc/resolv.conf`. CoreDNS Pods use `dnsPolicy: Default` (sec 5), so that file is the node's.
+
+### The kubernetes plugin: a watch, not a zone file
+
+A traditional DNS server reads names from a **zone file** that a human edits, which cannot keep up with a cluster. Instead, the `kubernetes` plugin uses the same client-go informers as the controllers in Chapter 09: it lists and then **watches** Services, EndpointSlices and Namespaces through the API server, and keeps an in-memory index of them.
+
+Create a Service and the watch event reaches every CoreDNS replica within moments; the next query succeeds. A Pod behind a headless Service becomes ready, the EndpointSlice changes, and the next answer includes its IP. Nothing restarts, reloads or touches disk.
+
+#### Why running DNS as a Pod is a deliberate design, not a detail
+
+DNS could have been built into the API server or the kubelet. As an ordinary Deployment it is scheduled, scaled, upgraded and monitored like your own workloads, and any server that implements the specification can replace it. The cost is a bootstrap dependency: it needs the Pod network, which is why Chapter 16's cluster with no CNI plugin left CoreDNS in `Pending`.
+
+<Takeaway>
+
+CoreDNS runs as the `coredns` Deployment in `kube-system`, behind a Service still named `kube-dns` whose fixed ClusterIP the kubelet writes into every Pod. Its `kubernetes` plugin watches Services and EndpointSlices and answers cluster names from memory; everything else is forwarded to the node's upstream resolvers.
+
+</Takeaway>
+
+## The Corefile, Plugin by Plugin
+
+The **Corefile** is CoreDNS's configuration. It is made of **server blocks**: a zone and a port, followed by a list of plugins in braces. A query is handled by the server block whose zone matches the name most specifically. Here is the Corefile kubeadm installs, which is close to what kind and most clusters use (some versions add a few options):
+
+```text
+.:53 {
+    errors
+    health {
+       lameduck 5s
+    }
+    ready
+    kubernetes cluster.local in-addr.arpa ip6.arpa {
+       pods insecure
+       fallthrough in-addr.arpa ip6.arpa
+       ttl 30
+    }
+    prometheus :9153
+    forward . /etc/resolv.conf {
+       max_concurrent 1000
+    }
+    cache 30
+    loop
+    reload
+    loadbalance
+}
+```
+
+`.:53` means "the root zone, port 53": this one block handles every name.
+
+### What each plugin does
+
+| Plugin | What it does | Worth knowing |
+|---|---|---|
+| `errors` | Logs queries that failed inside CoreDNS | Upstream timeouts show up here first |
+| `health` | Serves `:8080/health` for the liveness probe | `lameduck 5s` keeps serving for 5 s after shutdown starts, so in-flight clients are not cut off |
+| `ready` | Serves `:8181/ready` for the readiness probe | Reports ready only once plugins such as `kubernetes` have synced with the API |
+| `kubernetes` | Answers the cluster zone and reverse zones from its watch | `ttl 30` sets the TTL on its answers; `fallthrough` passes reverse lookups it cannot answer to the next plugin |
+| `prometheus` | Exposes metrics on `:9153` | The source of every DNS dashboard (sec 9) |
+| `forward` | Sends other names to upstream resolvers | `/etc/resolv.conf` here means the CoreDNS Pod's file, which is the node's |
+| `cache` | Caches answers, positive and negative | `cache 30` caps cached TTLs at 30 seconds |
+| `loop` | Sends a test query at start-up and stops CoreDNS if it comes back to itself | Turns a silent forwarding loop into a loud crash (sec 9) |
+| `reload` | Watches the Corefile and applies changes without a restart | Changes take effect a minute or two after you edit the ConfigMap |
+| `loadbalance` | Shuffles the order of A and AAAA records in each answer | Spreads clients across a headless Service's Pods |
+| `log` | Logs every query (not in the default) | Add it while debugging, remove it afterwards (sec 9) |
+
+### The order you write is not the order they run
+
+The order of plugins in the Corefile does not matter. CoreDNS has a fixed **plugin chain** decided when the binary is compiled, and every query passes through the enabled plugins in that order: `prometheus` and `errors` early, `cache` before `kubernetes`, `forward` near the end. Moving `cache` to the top of the block changes nothing.
+
+<Diagram caption="Enabled plugins run in the order compiled into CoreDNS; health, ready, reload and loop work on the side">
+	<PluginChain />
+</Diagram>
+
+Each plugin either answers or calls the next one. A cached name is answered by `cache` and never reaches `kubernetes`. An uncached cluster name is answered by `kubernetes`. `api.github.com` passes `kubernetes`, which ignores names outside its zones, and goes upstream through `forward`. On the way back, `cache` stores the answer and `loadbalance` shuffles it.
+
+### Custom forwarding and stub domains
+
+The most common change to the Corefile is sending some names somewhere other than the node's resolvers. A **stub domain** is a zone whose queries go to specific servers, such as a company's internal DNS. You add one by adding a server block for that zone:
+
+```text
+corp.example.com:53 {
+    errors
+    cache 30
+    forward . 10.0.0.53 10.0.0.54
+}
+```
+
+Any name ending in `corp.example.com` now matches this block more specifically than `.`, so it goes to `10.0.0.53` or `10.0.0.54` and never touches the main block. To change where everything else goes, change the `forward` line in the main block, for example `forward . 10.0.0.2` to use a fixed resolver instead of the node's file.
+
+To make either change, edit the ConfigMap and let `reload` apply it:
+
+```bash
+kubectl -n kube-system edit configmap coredns
+# ...edit the Corefile key, save, quit...
+
+# A minute or two later the change is live. Confirm each replica picked it up:
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=20 | grep -i reload
+# [INFO] Reloading
+# [INFO] plugin/reload: Running configuration SHA512 = ...
+# [INFO] Reloading complete
+```
+
+The delay comes from the kubelet updating the mounted ConfigMap (Chapter 22) and from `reload` checking the file on a timer.
+
+<Callout title="A typo in the Corefile is a delayed outage" kind="warn">
+
+If the new Corefile does not parse, `reload` logs an error and keeps serving the old configuration, so nothing seems wrong. The broken file waits for the next time a CoreDNS Pod restarts, on a node drain or an upgrade, and that Pod then fails to start. After every edit, check the logs for "Reloading complete", and keep the ConfigMap in version control. On managed clusters the provider may also own this ConfigMap and overwrite hand edits; on EKS, use the add-on's configuration instead (sec 8).
+
+</Callout>
+
+<Takeaway>
+
+The Corefile is a set of server blocks, each a zone and a list of plugins. Plugins run in a compiled order, not the written order: `cache`, then `kubernetes` for cluster names, then `forward` for everything else. Stub domains are extra server blocks with their own `forward`. You change the Corefile by editing the `coredns` ConfigMap and letting `reload` pick it up.
+
+</Takeaway>
+
+## How a Pod Is Pointed at DNS
+
+A container's resolver does not know it is in Kubernetes. It reads `/etc/resolv.conf`, like any Linux program. The **kubelet writes that file** for every Pod when it sets up the Pod sandbox, from its own settings and the Pod's DNS fields. (Chapter 16 noted that CNI plugins can suggest DNS settings too; on Kubernetes the kubelet's file is the one Pods get.)
+
+### The file the kubelet writes
+
+For a Pod in the namespace `shop`, with the default settings, the file looks like this:
+
+```text
+search shop.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+```
+
+| Line | Where it comes from | What it does |
+|---|---|---|
+| `nameserver 10.96.0.10` | The kubelet's `clusterDNS` | Every query goes to the `kube-dns` Service |
+| `search shop.svc.cluster.local ...` | The Pod's namespace and the kubelet's `clusterDomain` | Short names are tried with these suffixes (sec 6) |
+| Further `search` entries | The node's own resolver file | On cloud nodes, often a domain such as `ec2.internal` |
+| `options ndots:5` | Set by the kubelet | Names with fewer than five dots go through the search list first (sec 6) |
+
+The search list makes short names work. From `shop`, `web` becomes `web.shop.svc.cluster.local`, and `web.billing` becomes `web.billing.svc.cluster.local` through the second entry.
+
+### dnsPolicy: which file a Pod gets
+
+The Pod field `spec.dnsPolicy` chooses how the kubelet builds the file.
+
+| `dnsPolicy` | What the Pod gets | Use it for |
+|---|---|---|
+| `ClusterFirst` (the default) | Cluster DNS, the cluster search list and `ndots:5`, as above | Almost every Pod |
+| `Default` | The node's resolver settings, copied from the file named by the kubelet's `resolvConf` | Pods that must not depend on cluster DNS, such as CoreDNS itself |
+| `ClusterFirstWithHostNet` | The same as `ClusterFirst`, for a Pod with `hostNetwork: true` | Host-network Pods, often DaemonSets, that still need Service names |
+| `None` | Nothing from the kubelet; everything comes from `dnsConfig` | Full control, for unusual cases |
+
+Two traps hide here. **`Default` is not the default**; `ClusterFirst` is. And a Pod with `hostNetwork: true` and `ClusterFirst` quietly gets the **node's** settings, so Service names do not resolve; it needs `ClusterFirstWithHostNet`.
+
+### dnsConfig: adjusting the file
+
+`spec.dnsConfig` adds to whatever the policy produced, or supplies everything when the policy is `None`. It has three fields: `nameservers` (at most three in the final file), `searches` and `options`.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tuned
+spec:
+  dnsPolicy: ClusterFirst
+  dnsConfig:
+    searches:
+    - corp.example.com          # appended to the cluster search list
+    options:
+    - name: ndots
+      value: "2"                 # replaces the kubelet's ndots:5
+    - name: single-request-reopen   # an option with no value (sec 7)
+  containers:
+  - name: app
+    image: nginx:1.27
+```
+
+The file keeps the cluster nameserver and search list, appends `corp.example.com`, and merges the options, the Pod's `ndots` winning. `value` is a string, so `"2"` needs its quotes.
+
+<Callout title="Rule of thumb: dnsConfig is per Pod">
+
+These settings live in the Pod spec, so they belong in the workload's template. Kubernetes has no namespace-wide or cluster-wide `ndots` switch; for a change everywhere, use a shared chart or a mutating admission webhook or policy.
+
+</Callout>
+
+<Takeaway>
+
+The kubelet writes each Pod's `/etc/resolv.conf`: the `kube-dns` ClusterIP as nameserver, a search list starting with the Pod's own namespace, the node's search domains, and `ndots:5`. `dnsPolicy` picks the source (`ClusterFirst` by default; `ClusterFirstWithHostNet` for host-network Pods), and `dnsConfig` adds nameservers, search domains and options per Pod.
+
+</Takeaway>
+
+## Search Domains and ndots
+
+The search list is a convenience with a hidden cost. To see the cost, you need the exact rule a resolver follows. **`ndots`** is a threshold: if the name you ask for contains **fewer dots than `ndots`**, the resolver treats it as possibly relative and tries it with each search domain **before** trying it as written. If it has at least that many dots, it tries the name as written first, and the search list only if that fails. A name that **ends in a dot** is absolute and never uses the search list at all.
+
+<p class="analogy">Think of the phone system on a large university campus, which treats any short number as an internal extension. Dial a short number and it rings the extension at once. Dial a real outside number that happens to be short, and the system first tries it as an extension in your department, then in your faculty, then on the whole campus, and only after three wrong numbers does it dial out.</p>
+
+### The worked example
+
+A Pod in `default` calls `getaddrinfo("api.example.com")`. The name has two dots, and two is fewer than five. With glibc, the C library in most images based on Debian, Ubuntu or Red Hat, this is what happens:
+
+<Steps>
+
+1. **Search domain 1.** The resolver asks for `api.example.com.default.svc.cluster.local.`, an A query and an AAAA query sent together. CoreDNS answers both with **NXDOMAIN**, "no such name".
+2. **Search domain 2.** It asks for `api.example.com.svc.cluster.local.`, A and AAAA. Two more NXDOMAINs.
+3. **Search domain 3.** It asks for `api.example.com.cluster.local.`, A and AAAA. Two more NXDOMAINs.
+4. **Node search domains.** If the node added any, such as `ec2.internal`, each one costs another A and AAAA pair, usually forwarded upstream and answered NXDOMAIN from outside the cluster.
+5. **The name as written.** Finally it asks for `api.example.com.`, A and AAAA. CoreDNS forwards these upstream, gets answers, caches them, and the lookup succeeds.
+
+</Steps>
+
+<Diagram caption="With ndots:5 a two-dot name goes through the whole search list, A and AAAA each time, before it is tried as written">
+	<NdotsFanout />
+</Diagram>
+
+That is eight queries, six of them wasted, for one lookup on a cluster with no extra node search domains. On a node with one more, it is ten. The application sees only the total time.
+
+### Why ndots is 5
+
+List the names the search list must support: `web` (no dots), `web.billing` (one), `web.billing.svc` (two), `_http._tcp.web.billing` (three), `_http._tcp.web.billing.svc` (four). With `ndots:5`, all of them try the search suffixes first and resolve on the first or second query. Kubernetes chose to make cluster names fast and external names slow.
+
+### The same lookup, three ways
+
+Here is what CoreDNS receives for three ways of writing names, from a Pod in `default`, showing A queries only (glibc sends a matching AAAA for each).
+
+<CodeTabs labels={['Short name', 'Full name', 'Trailing dot']}>
+
+```text
+# getaddrinfo("web")          0 dots < 5: search list first
+web.default.svc.cluster.local.                          NOERROR  <- found on query 1
+
+# getaddrinfo("web.billing")  1 dot < 5: search list first
+web.billing.default.svc.cluster.local.                  NXDOMAIN
+web.billing.svc.cluster.local.                          NOERROR  <- found on query 2
+```
+
+```text
+# getaddrinfo("web.default.svc.cluster.local")
+# 4 dots, still fewer than 5: the search list is tried FIRST
+web.default.svc.cluster.local.default.svc.cluster.local.  NXDOMAIN
+web.default.svc.cluster.local.svc.cluster.local.          NXDOMAIN
+web.default.svc.cluster.local.cluster.local.              NXDOMAIN
+web.default.svc.cluster.local.                            NOERROR  <- query 4
+
+# getaddrinfo("api.example.com")  2 dots
+api.example.com.default.svc.cluster.local.  NXDOMAIN
+api.example.com.svc.cluster.local.          NXDOMAIN
+api.example.com.cluster.local.              NXDOMAIN
+api.example.com.                            NOERROR  <- query 4
+```
+
+```text
+# getaddrinfo("web.default.svc.cluster.local.")  absolute: no search list
+web.default.svc.cluster.local.              NOERROR  <- query 1
+
+# getaddrinfo("api.example.com.")
+api.example.com.                            NOERROR  <- query 1
+```
+
+</CodeTabs>
+
+The middle tab is the surprise. Writing the "full" name of a Service without the final dot does not skip the search list, because `cluster.local` Service names have only four dots. It is the worst of both worlds: long to type, and three wasted queries per lookup.
+
+### Fixes
+
+There are four ways to cut the wasted queries, each with a cost.
+
+- **Use short names for Services.** `web` resolves on the first query, `web.billing` on the second. It costs nothing but discipline.
+- **Add a trailing dot to external names.** `api.example.com.` costs one query per record type. But some HTTP clients send the dot in the `Host` header, and some servers and certificate checks reject it, so test first.
+- **Lower `ndots` with `dnsConfig`.** With `ndots: "2"`, `api.example.com` is tried as written first. `web` and `web.billing` still use the search list, but cluster names with two or more dots, such as `web.billing.svc`, now go upstream first and fail before the search list is tried. 1 or 2 is common for Pods that mostly call external APIs.
+- **Let CoreDNS walk the list.** The `autopath` plugin works out the Pod's namespace from its source IP, tries the suffixes on the server, and returns the final answer at once. It needs `pods verified`, which makes CoreDNS watch every Pod and use more memory: a cluster-wide trade-off.
+
+CoreDNS caches the NXDOMAINs too, so the fan-out costs round trips and CoreDNS work more than upstream traffic. With thousands of Pods making external calls, wasted queries can be most of CoreDNS's load, and each is a packet that can be lost (sec 7).
+
+<Takeaway>
+
+A name with fewer dots than `ndots` is tried with every search domain before it is tried as written. With `ndots:5` and A plus AAAA queries, one lookup of an external name costs eight or more queries, and even `svc.cluster.local` names without a final dot waste three. Use short names inside the cluster, and trailing dots or a lower `ndots` for external names, and measure before and after.
+
+</Takeaway>
+
+## Why DNS Is Often the Cause of Latency
+
+"It is always DNS" is a joke among operators because DNS sits in front of almost every connection and fails in ways that look like something else: a slow API call, a timeout in a client library, a request that takes exactly five seconds. The common causes fall into a few groups.
+
+| Cause | Symptom | Fix |
+|---|---|---|
+| **Search-list fan-out** (sec 6) | High CoreDNS query rate, mostly NXDOMAIN; slow first requests | Short names, trailing dots, lower `ndots` |
+| **conntrack race on UDP** | Lookups that take 5 s, or 10 s, now and then | NodeLocal DNSCache; `single-request-reopen` on glibc |
+| **CoreDNS overloaded** | Latency rising with load; CPU throttling; `SERVFAIL` | More replicas, autoscaling, fewer queries |
+| **Too few or badly placed replicas** | All DNS fails when one node goes down | Two or more replicas on different nodes |
+| **Caching in the wrong place** | Stale addresses after a change, or no caching at all | Know which layer caches what, and for how long |
+| **musl resolver behaviour** | Lookups that behave differently in Alpine images | Test on the real image; prefer glibc-based images for DNS-heavy apps |
+| **Upstream resolver limits** | External names fail under load, cluster names fine | NodeLocal DNSCache; check the provider's limits (sec 8) |
+
+### The conntrack race and the five-second timeout
+
+This is the most famous Kubernetes DNS bug, and it is not in Kubernetes. First, **glibc sends the A and AAAA queries at the same moment from the same UDP socket**, so both packets have the same source address, source port, destination address and destination port. Second, the destination is a ClusterIP, so on the node both packets go through **conntrack** and the DNAT rules from Chapter 17. Third, conntrack creates its entry for a new UDP flow when the first packet is processed, and if two packets of the same new flow are processed at the same instant on different CPUs, both try to insert the same entry. One insert wins. The other **fails, and its packet is dropped**.
+
+<Diagram caption="Two UDP packets with the same addresses and ports race to create one conntrack entry; the loser is dropped and the resolver waits out its timeout">
+	<ConntrackRace />
+</Diagram>
+
+The resolver waits for the missing answer until its timeout, **5 seconds** by default (the `timeout` option in `resolv.conf`), then retries. Rare per lookup, but a busy cluster makes millions of lookups, so it shows up as a tail at exactly 5 s. Linux kernel fixes made around 2019 resolve most of these clashes, so modern kernels hit it far less often, but not never. The mitigations:
+
+- **`single-request-reopen`** (glibc): if one of the two answers does not arrive, glibc opens a new socket, with a new source port, for the retry. Set it with `dnsConfig.options`.
+- **`single-request`** (glibc): send A and AAAA one after the other instead of together. Slower in the normal case, but the packets never race.
+- **`use-vc`** (glibc): use TCP for all queries. TCP's handshake creates the conntrack entry before any query is sent, so there is no race, at the cost of a handshake per lookup.
+- **NodeLocal DNSCache** (sec 8): Pod-to-cache traffic skips conntrack entirely, and the cache talks to CoreDNS over TCP. This removes the cause rather than the symptom, for every image.
+
+<Callout title="These options do nothing on Alpine" kind="warn">
+
+`single-request`, `single-request-reopen` and `use-vc` are glibc options. musl, the C library in Alpine images, ignores them. If your images are Alpine-based, NodeLocal DNSCache is the mitigation that works.
+
+</Callout>
+
+### CoreDNS overload and scaling
+
+CoreDNS load grows with the number of Pods, how often they look names up, and the search-list multiplier. When CoreDNS runs out of CPU, queries queue, latency climbs, and `forward` times out on upstream calls, which clients see as `SERVFAIL`. A tight CPU limit makes it worse, because the container is throttled (Chapter 01, sec 5) exactly when it is busiest.
+
+The usual answers are:
+
+- **More replicas, spread out.** At least two, on different nodes, with an anti-affinity rule or topology spread constraint, and a PodDisruptionBudget so a drain cannot remove them all at once.
+- **Scale with the cluster.** The **cluster-proportional-autoscaler** is a small controller that sets the replica count of a target Deployment from the number of nodes and cores in the cluster. It reads a ConfigMap such as this one, which asks for one replica per 16 nodes or per 256 cores, whichever gives more, and never fewer than two:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dns-autoscaler
+  namespace: kube-system
+data:
+  linear: '{"coresPerReplica":256,"nodesPerReplica":16,"min":2,"preventSinglePointFailure":true}'
+```
+
+- **Or scale with load.** A HorizontalPodAutoscaler (Chapter 25) on CPU works too, since CoreDNS's CPU use tracks its query rate closely.
+- **Send fewer queries.** Fixing `ndots` for the noisiest workloads often removes more load than any amount of scaling.
+
+### Caches, TTLs and negative caching
+
+DNS answers carry a **TTL**, the number of seconds a cache may keep them. In a cluster, an answer can be cached in up to four places, and each behaves differently:
+
+1. **The application or its runtime.** The JVM's cache, for example, is controlled by `networkaddress.cache.ttl`. An application that resolves a name once at start-up is a cache with an infinite TTL.
+2. **The C library.** glibc and musl do **not** cache. Every `getaddrinfo` call goes to the network unless the image runs a daemon such as `nscd`, which container images rarely do.
+3. **NodeLocal DNSCache**, if installed (sec 8).
+4. **CoreDNS's `cache` plugin.** With `cache 30`, answers are kept for at most 30 seconds, and the `kubernetes` plugin's own answers carry `ttl 30` in the default Corefile.
+
+**Negative caching** means caching "no such name". An NXDOMAIN is cached for a time set by the zone's SOA record, capped by the cache's settings. That keeps the fan-out away from upstream servers, and explains a failure from Chapter 13: a lookup made just before a StatefulSet Pod is ready gets NXDOMAIN, and caches may keep returning it for a while after.
+
+The 30-second defaults are a compromise: ClusterIP answers rarely change, headless answers change with every Pod. A longer cache means staler Pod IPs; a shorter one means more CoreDNS work.
+
+### musl and Alpine
+
+Chapter 03 noted that Alpine's musl resolver differs from glibc. In a cluster, three differences matter. musl **queries all configured nameservers at once** and takes the first answer, where glibc tries them in order, which matters if you add `dnsConfig.nameservers`. It **ignores the glibc-only options** above. And musl before 1.2.4 **did not fall back to TCP** for answers too large for UDP, so a headless Service with many Pods could resolve to a cut-down list or fail.
+
+<Takeaway>
+
+DNS causes latency through query fan-out, a conntrack race that drops one of two parallel UDP queries and costs a 5-second timeout, overloaded or badly spread CoreDNS replicas, caches at layers you did not know about, and musl's different resolver. The search list multiplies every one of these. Scale CoreDNS with the cluster, cut needless queries, and fix the conntrack race at its source.
+
+</Takeaway>
 
 ## NodeLocal DNSCache
 
-_To be written._
+**NodeLocal DNSCache** is a DNS cache that runs on every node as a DaemonSet (Chapter 14) and answers the Pods on that node. It is a small build of CoreDNS called `node-cache`, usually deployed as `node-local-dns` in `kube-system`. It attacks three problems from sec 7: the conntrack race, the round trip to a CoreDNS Pod on another node, and the load on the central replicas.
+
+### How it works
+
+The cache Pod uses the host network and creates a dummy network interface on the node holding a **link-local address**, commonly `169.254.20.10`. Link-local addresses (the `169.254.0.0/16` range) only mean something on one machine or one link, so the same address can exist on every node without conflict. Each Pod sends its queries to its own node's copy.
+
+<Diagram caption="Pods query a cache on their own node at a link-local address; misses go to CoreDNS over TCP or straight upstream">
+	<NodeLocalCache />
+</Diagram>
+
+Three details make it fast and reliable:
+
+- **No conntrack for DNS.** The cache installs `NOTRACK` rules for traffic to and from its address, so Pod-to-cache queries create no conntrack entries and need no DNAT. With no conntrack entry to race for, the 5-second race cannot happen on that hop.
+- **TCP to CoreDNS.** On a cache miss for a cluster name, the cache asks CoreDNS over **TCP**, through a second Service, usually named `kube-dns-upstream`, that selects the same CoreDNS Pods. Connections are reused, so there is no UDP race on this hop either.
+- **External names skip CoreDNS.** Misses for names outside the cluster zones go straight to the upstream resolvers in the node's `resolv.conf`, which takes that load off CoreDNS entirely.
+
+### How Pods start using it
+
+There are two set-ups, depending on the kube-proxy mode (Chapter 17):
+
+- **iptables mode.** The cache listens on **both** `169.254.20.10` and the `kube-dns` ClusterIP, and its `NOTRACK` rules catch traffic to the ClusterIP before kube-proxy's rules can translate it. Pods keep `nameserver 10.96.0.10` in their `resolv.conf` and are served by the local cache without any change.
+- **IPVS mode.** The cache cannot take over the ClusterIP, so the kubelet's `clusterDNS` must be changed to `169.254.20.10`. New Pods get the link-local address as their nameserver; running Pods keep their old file until they are recreated.
+
+<Callout title="A DaemonSet in the DNS path" kind="warn">
+
+If the cache Pod on a node is down, the Pods on that node can lose DNS, because their queries go to an address nobody is answering. Treat `node-local-dns` as critical: give it a high priority class and enough memory for its cache, and roll updates out slowly. A cache that shuts down cleanly removes its rules so traffic falls back to the ClusterIP; one that crashes may leave them behind.
+
+</Callout>
+
+### DNS on EKS
+
+Two EKS details connect to this chapter.
+
+**CoreDNS is an EKS add-on** (Chapter 39). With the managed add-on, change settings through its configuration values, not by editing the Deployment or ConfigMap, or an add-on update may undo your edits.
+
+**The VPC resolver has a per-interface packet limit.** Upstream queries go to the Amazon-provided DNS resolver, at the VPC range's base address plus two and at `169.254.169.253`. AWS limits the packets per second each network interface may send to it; the documented figure is 1024. Without NodeLocal DNSCache, every external query leaves through the few nodes running CoreDNS, multiplied by the fan-out, and the excess is dropped. More spread-out replicas, fewer wasted queries and NodeLocal DNSCache, which sends external queries from every node, all help. Chapter 43 covers the node-level metrics that show these drops.
+
+<Takeaway>
+
+NodeLocal DNSCache runs a CoreDNS-based cache on every node at a link-local address such as `169.254.20.10`. Pod-to-cache traffic skips conntrack, misses reach CoreDNS over TCP, and most queries never leave the node, which removes the 5-second race and much of CoreDNS's load. On EKS it also spreads upstream queries across nodes, under the VPC resolver's per-interface limit.
+
+</Takeaway>
+
+## Debugging DNS
+
+Applications rarely say "DNS failed". They say "connection timed out" or "unknown host". Debug from the Pod outwards, one layer at a time.
+
+### A Pod with the right tools
+
+Most application images lack `dig` and `nslookup`. Run a debug Pod in the same namespace, so it gets the same search list, from an image such as `nicolaka/netshoot` or `registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3`:
+
+```bash
+kubectl run dnsutils --image=nicolaka/netshoot --restart=Never -- sleep infinity
+kubectl exec -it dnsutils -- bash
+```
+
+To debug a particular Pod with its own DNS settings, attach an ephemeral container to it instead (Chapter 27): `kubectl debug -it <pod> --image=nicolaka/netshoot`.
+
+<Callout title="dig ignores the search list unless you ask">
+
+`dig web` sends exactly the name `web.` and gets NXDOMAIN, which looks like a broken cluster but is not. `dig` only applies the `resolv.conf` search list with `+search`. `nslookup` and `host` use the search list by default. Real applications use the C library, which always applies the search list and `ndots`.
+
+</Callout>
+
+### The layers, in order
+
+<Steps>
+
+1. **Read the Pod's resolver config.** `cat /etc/resolv.conf`. Is the nameserver the `kube-dns` ClusterIP (or `169.254.20.10`)? Is the search list right for the namespace? Is it a host-network Pod with the wrong `dnsPolicy`?
+2. **Resolve a name that must exist.** `nslookup kubernetes.default`. The `kubernetes` Service exists in every cluster. If this fails, the problem is DNS itself, not your Service.
+3. **Resolve your name both ways.** `dig +search web` and `dig web.default.svc.cluster.local.`. If the full name works and the short one does not, look at the search list. If neither works, check that the Service exists in the namespace you think it does.
+4. **Ask CoreDNS directly.** `dig @10.96.0.10 web.default.svc.cluster.local`, then the same against a CoreDNS Pod IP from `kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide`. If the Pod IP works and the ClusterIP does not, the problem is in Service routing (Chapter 17) or a network policy, not in CoreDNS.
+5. **Try an external name.** `dig example.com`. If cluster names work and external names fail, look at `forward` and the upstream resolvers.
+6. **Read CoreDNS's logs and metrics.** Errors, reload messages, loop detection and upstream timeouts all appear in `kubectl -n kube-system logs -l k8s-app=kube-dns`.
+
+</Steps>
+
+### Seeing every query
+
+The default Corefile logs only errors. To see every query, add `log` to the main server block, on its own line next to `errors`, and wait for the reload. Each query then produces a line like this:
+
+```text
+[INFO] 10.244.1.4:52731 - 3317 "A IN example.com.default.svc.cluster.local. udp 66 false 1232" NXDOMAIN qr,aa,rd 159 0.000172s
+```
+
+That is the client, the query ID, the query (type, class, name, protocol, size, DNSSEC flag, buffer size), then the response code, flags, size and time taken. Remove `log` when you are done: it writes one line per query.
+
+### Metrics
+
+CoreDNS's `prometheus` plugin exposes metrics on port 9153. The most useful are:
+
+| Metric | What it tells you |
+|---|---|
+| `coredns_dns_requests_total` | Query rate, by record type and more |
+| `coredns_dns_responses_total` | Answers by response code; a high NXDOMAIN share usually means search-list fan-out |
+| `coredns_dns_request_duration_seconds` | Latency histogram; a rising tail means overload or slow upstreams |
+| `coredns_cache_hits_total`, `coredns_cache_misses_total` | How much the cache is helping |
+| `coredns_panics_total` | Should always be zero |
+
+```bash
+kubectl -n kube-system port-forward deploy/coredns 9153:9153 &
+curl -s localhost:9153/metrics | grep -E '^coredns_dns_responses_total'
+```
+
+### Common failures
+
+| Symptom | Likely cause | Check |
+|---|---|---|
+| Every lookup fails or times out | CoreDNS Pods not running or not ready | `kubectl -n kube-system get pods -l k8s-app=kube-dns`; on a new cluster, a missing CNI plugin (Chapter 16) |
+| CoreDNS in `CrashLoopBackOff`, log says a loop was detected | The node's `resolv.conf` points at a local stub resolver such as `127.0.0.53`, so CoreDNS forwards to itself | Point the kubelet's `resolvConf` at the real file, often `/run/systemd/resolve/resolv.conf`, or give `forward` an explicit upstream |
+| Lookups time out in one namespace only | A NetworkPolicy blocks egress to port 53 | Allow egress to the CoreDNS Pods on **UDP and TCP** 53 (Chapter 20) |
+| Cluster names work, external names fail | Upstream resolvers unreachable, slow or rate-limiting | `forward` errors in CoreDNS logs; `dig @<upstream>` from a node |
+| Occasional 5-second delays | conntrack race on UDP | NodeLocal DNSCache; `single-request-reopen` on glibc images |
+| Short names fail from one Pod | Host-network Pod with `dnsPolicy: ClusterFirst`, or a hand-written `dnsPolicy: None` | The Pod's `/etc/resolv.conf` |
+| A Service name fails, `kubernetes.default` works | Wrong namespace, a typo, or a headless Service with no ready Pods | `kubectl get svc,endpointslices -n <ns>` |
+
+<Callout title="Default-deny breaks DNS first" kind="warn">
+
+When you add a default-deny egress NetworkPolicy (Chapter 20), DNS is usually the first thing to break, and the error is a timeout, not a refusal. Every namespace with a default-deny egress policy needs a rule allowing traffic to the CoreDNS Pods in `kube-system` on port 53 over **both** UDP and TCP. Allowing only UDP works until the first answer too large for one packet. With NodeLocal DNSCache, Pods talk to a node-local address instead, so check how your network plugin's policies treat it.
+
+</Callout>
+
+<Takeaway>
+
+Debug DNS from the Pod outwards: read `resolv.conf`, resolve `kubernetes.default`, compare short and full names, query the ClusterIP and then a CoreDNS Pod directly, then try an external name. Turn on the `log` plugin to see each query, and watch the response-code and latency metrics. Most outages are CoreDNS not running, a forwarding loop, a NetworkPolicy blocking port 53, or an upstream resolver.
+
+</Takeaway>
+
+## Hands-On: Cluster DNS in kind
+
+These exercises run on a single-node kind cluster. kind installs CoreDNS with the kubeadm Corefile from sec 4, and its `kube-dns` Service is `10.96.0.10`.
+
+```bash
+kind create cluster --name dns
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+# NAME                       READY   STATUS    RESTARTS   AGE
+# coredns-...                1/1     Running   0          40s
+# coredns-...                1/1     Running   0          40s
+```
+
+### 1. Something to resolve
+
+Create a Deployment with three Pods, an ordinary Service with a named port, and a headless Service over the same Pods.
+
+```bash
+kubectl create deployment web --image=nginx:1.27 --replicas=3
+
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+  - name: http
+    port: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-headless
+spec:
+  clusterIP: None
+  selector:
+    app: web
+  ports:
+  - name: http
+    port: 80
+EOF
+
+kubectl get svc web web-headless
+# NAME           TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)   AGE
+# web            ClusterIP   10.96.112.40   <none>        80/TCP    5s
+# web-headless   ClusterIP   None           <none>        80/TCP    5s
+```
+
+Your ClusterIP will differ. `kubectl create deployment` labels the Pods `app=web`, which both selectors match.
+
+### 2. A debug Pod and its resolv.conf
+
+```bash
+kubectl run dnsutils --image=nicolaka/netshoot --restart=Never -- sleep infinity
+kubectl wait --for=condition=Ready pod/dnsutils
+kubectl exec dnsutils -- cat /etc/resolv.conf
+# search default.svc.cluster.local svc.cluster.local cluster.local
+# nameserver 10.96.0.10
+# options ndots:5
+```
+
+You may see extra search domains after `cluster.local`, copied from the kind node, which copied them from your machine.
+
+### 3. Short name, full name, SRV and headless
+
+```bash
+# Short name, with the search list (dig needs +search for that):
+kubectl exec dnsutils -- dig +search +short web
+# 10.96.112.40
+
+# Full name, absolute:
+kubectl exec dnsutils -- dig +short web.default.svc.cluster.local.
+# 10.96.112.40
+
+# The SRV record for the named port:
+kubectl exec dnsutils -- dig +short SRV _http._tcp.web.default.svc.cluster.local.
+# 0 100 80 web.default.svc.cluster.local.
+
+# The headless Service: one A record per ready Pod.
+kubectl exec dnsutils -- dig +short web-headless.default.svc.cluster.local.
+# 10.244.0.7
+# 10.244.0.5
+# 10.244.0.6
+
+# SRV on the headless Service: one target per Pod.
+kubectl exec dnsutils -- dig +short SRV _http._tcp.web-headless.default.svc.cluster.local.
+```
+
+The ClusterIP Service gives one address and one SRV target. The headless Service gives the Pod IPs, and one SRV target per Pod, named from the Pod's IP with dashes because these Pods have no hostname and subdomain. Repeat the headless query and the order changes: that is `loadbalance`. Run `kubectl scale deployment web --replicas=1` and query again; within about half a minute, once the cached answer expires, one address is left.
+
+### 4. Watch the search list with CoreDNS logging
+
+Add the `log` plugin to the Corefile:
+
+```bash
+kubectl -n kube-system edit configmap coredns
+# Under the Corefile key, add a line with just "log" below "errors":
+#     .:53 {
+#         errors
+#         log
+#         health {
+#         ...
+
+# Wait until the replicas have reloaded (up to a couple of minutes):
+kubectl -n kube-system logs -l k8s-app=kube-dns --tail=5 | grep "Reloading complete"
+```
+
+Now follow the logs in a second terminal, and make one request from the debug Pod with a client that uses the C library's resolver:
+
+```bash
+# Terminal 2:
+kubectl -n kube-system logs -l k8s-app=kube-dns -f --prefix | grep example.com
+
+# Terminal 1:
+kubectl exec dnsutils -- curl -s -o /dev/null -w '%{http_code}\n' http://example.com
+```
+
+The log shows the fan-out from sec 6, spread across both CoreDNS replicas, with an A and an AAAA query for each name (fields shortened here):
+
+```text
+"A IN example.com.default.svc.cluster.local. udp ..."    NXDOMAIN
+"AAAA IN example.com.default.svc.cluster.local. udp ..." NXDOMAIN
+"A IN example.com.svc.cluster.local. udp ..."            NXDOMAIN
+"AAAA IN example.com.svc.cluster.local. udp ..."         NXDOMAIN
+"A IN example.com.cluster.local. udp ..."                NXDOMAIN
+"AAAA IN example.com.cluster.local. udp ..."             NXDOMAIN
+"A IN example.com. udp ..."                              NOERROR
+"AAAA IN example.com. udp ..."                           NOERROR
+```
+
+Extra search domains add more pairs. netshoot is built on Alpine, so this is musl's resolver; a glibc image asks for the same names. Now add a trailing dot:
+
+```bash
+kubectl exec dnsutils -- curl -s -o /dev/null -w '%{http_code}\n' http://example.com./
+```
+
+The log shows two queries, A and AAAA for `example.com.`, and nothing else. (Whether the HTTP request itself succeeds depends on how the remote server treats a trailing dot in the `Host` header, which is the trap from sec 6.)
+
+### 5. Lower ndots for one Pod
+
+```bash
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dnsutils-ndots
+spec:
+  dnsConfig:
+    options:
+    - name: ndots
+      value: "1"
+  containers:
+  - name: shell
+    image: nicolaka/netshoot
+    command: ["sleep", "infinity"]
+EOF
+kubectl wait --for=condition=Ready pod/dnsutils-ndots
+kubectl exec dnsutils-ndots -- cat /etc/resolv.conf
+# search default.svc.cluster.local svc.cluster.local cluster.local
+# nameserver 10.96.0.10
+# options ndots:1
+
+kubectl exec dnsutils-ndots -- curl -s -o /dev/null -w '%{http_code}\n' http://example.com
+```
+
+The log now shows only `example.com.`, A and AAAA, because one dot meets the threshold of one. Short names still work, since `web` has no dots:
+
+```bash
+kubectl exec dnsutils-ndots -- curl -s -o /dev/null -w '%{http_code}\n' http://web
+# 200
+```
+
+But `web.default` (one dot) is now tried as written first, comes back NXDOMAIN from upstream, and only then goes through the search list. Try `curl http://web.default` from this Pod and watch the log: that extra query is the price of `ndots:1`.
+
+### 6. Clean up
+
+Remove the `log` line from the ConfigMap the same way you added it, or simply delete the cluster:
+
+```bash
+kind delete cluster --name dns
+```
+
+<Takeaway>
+
+Cluster DNS turns `<service>.<namespace>.svc.cluster.local` into a ClusterIP or a list of Pod IPs, using CoreDNS, which watches the API and forwards everything else upstream. The kubelet points every Pod at it through `/etc/resolv.conf`, and the search list with `ndots:5` makes short names easy and external names expensive. When DNS is slow, count the queries, look for the 5-second conntrack race, check CoreDNS's capacity, and consider NodeLocal DNSCache.
+
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| A Pod's resolver settings | `kubectl exec <pod> -- cat /etc/resolv.conf` |
+| Whether cluster DNS works at all | `kubectl exec <pod> -- nslookup kubernetes.default` |
+| A short name, with the search list | `dig +search <name>` (plain `dig` ignores the search list) |
+| A name with no search list | `dig <svc>.<ns>.svc.cluster.local.` (note the final dot) |
+| A Service's SRV record | `dig SRV _<port>._tcp.<svc>.<ns>.svc.cluster.local.` |
+| What CoreDNS itself answers | `dig @10.96.0.10 <name>` or `dig @<coredns-pod-ip> <name>` |
+| CoreDNS Pods and where they run | `kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide` |
+| The DNS Service's ClusterIP | `kubectl -n kube-system get svc kube-dns` |
+| The current Corefile | `kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}'` |
+| CoreDNS errors, reloads and loops | `kubectl -n kube-system logs -l k8s-app=kube-dns --prefix` |
+| Every query CoreDNS sees | Add `log` to the Corefile, then follow the logs above |
+| CoreDNS metrics | `kubectl -n kube-system port-forward deploy/coredns 9153:9153`, then `curl localhost:9153/metrics` |
+| Whether NodeLocal DNSCache is installed | `kubectl -n kube-system get ds node-local-dns` |
+| A debug shell with dig next to a Pod | `kubectl debug -it <pod> --image=nicolaka/netshoot` |
+
+### Check yourself
+
+1. A Pod in namespace `shop` looks up `orders.billing`. List the queries its resolver sends, in order, until one succeeds, and say which search domain produced the answer.
+2. What does DNS return for a ClusterIP Service, and what for a headless Service over the same Pods? Which answer changes when a Pod becomes unready, and why does that matter for caching?
+3. Why is `web.default.svc.cluster.local` (without a final dot) slower to resolve than `web`, even though it is the "full" name?
+4. An application sometimes takes exactly five seconds to connect to a Service and is otherwise fast. Explain the mechanism you suspect, and give one fix that also works for Alpine-based images.
+5. CoreDNS is in `CrashLoopBackOff` and its log mentions a loop. What has gone wrong, and where do you fix it?
+6. You add a default-deny egress NetworkPolicy to a namespace and every outgoing call starts timing out, including calls to Services in the same namespace. Why, and what rule do you add?
