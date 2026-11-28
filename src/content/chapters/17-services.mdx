@@ -1,28 +1,928 @@
 ---
 title: "Services and kube-proxy"
-summary: "A stable address in front of Pods that come and go."
+summary: "A first-principles walkthrough of how Kubernetes gives a changing set of Pods one stable address: the Service object and its virtual ClusterIP, the EndpointSlices that list the ready Pods behind it, and kube-proxy, which turns both into iptables, nftables or IPVS rules on every node. It traces one packet through DNAT and conntrack, then covers NodePort and LoadBalancer Services, traffic policies, and headless and dual-stack Services. Written so that when a Service does not answer, you know whether to look at labels, readiness, ports or the node's rules."
 chapter: 17
 duration: "3-4 hours"
 part: networking
-status: outline
 ---
 
-## ClusterIP, NodePort and LoadBalancer
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import StableAddress from '../../components/diagrams/ch17/StableAddress.astro';
+import EndpointSliceFlow from '../../components/diagrams/ch17/EndpointSliceFlow.astro';
+import KubeProxyNodes from '../../components/diagrams/ch17/KubeProxyNodes.astro';
+import ChainWalk from '../../components/diagrams/ch17/ChainWalk.astro';
+import TypeStack from '../../components/diagrams/ch17/TypeStack.astro';
+import TrafficPolicy from '../../components/diagrams/ch17/TrafficPolicy.astro';
 
-_To be written._
+## The Moving-Target Problem
 
-## EndpointSlices
+Chapter 15 ended with a promise and a warning. The promise: every Pod has its own IP, reachable from every other Pod. The warning: that IP belongs to the Pod's sandbox, so it changes every time a Pod is replaced. This chapter answers the question that leaves open: **how do you give a moving set of Pods one stable address, and what actually happens to a packet sent to it?**
 
-_To be written._
+### Why Pod IPs cannot be the address
 
-## kube-proxy modes: iptables, IPVS, nftables
+Take a Deployment called `web` with three replicas (Chapter 12). Over one ordinary day its Pods change many times:
 
-_To be written._
+- **A rollout** replaces all three Pods with new ones, with new names and new IPs.
+- **A node drain** for an upgrade evicts one Pod, and its replacement lands on another node with an address from that node's block (Chapter 15, sec 5).
+- **The autoscaler** (Chapter 25) adds two Pods at noon and removes them at night.
+- **A sick Pod** that fails its readiness probe should stop receiving traffic, even though it still has an IP.
 
-## Session affinity and traffic policies
+A client that wants to call `web` needs one thing that stays the same through all of this, and it needs that thing to spread requests across the Pods that are ready right now.
 
-_To be written._
+### Two fixes that fall short
 
-## Headless Services
+**A list of Pod IPs in the client.** Each client could watch the API server for the current Pods and balance across them itself, as some service meshes and gRPC clients do. As a default it fails: every client in every language needs a Kubernetes-aware load balancer, a popular Service gets thousands of watchers, and a client that misses an update keeps sending to a dead address.
 
-_To be written._
+**DNS round-robin.** Publish one name with an A record per Pod and let clients pick. DNS was not designed for targets that change by the minute. Programs cache answers, often beyond the TTL, many resolve once at start-up, many always take the first address, and DNS knows nothing about readiness. DNS still has a role here (Chapter 18 gives every Service a name), but the name resolves to an address that does not change, not to the moving Pod IPs. Headless Services, in sec 9, are the deliberate exception.
+
+<p class="analogy">Think of a company's support phone number. It is printed on every invoice and never changes. Agents start and end shifts, call in sick and move desks, and the phone system rings whichever agent is logged in and free. Callers never learn an agent's extension, and they do not need to.</p>
+
+### The shape of the fix
+
+Kubernetes splits the job into three parts, and the rest of this chapter takes them in order:
+
+| Part | What it is | Covered in |
+|---|---|---|
+| **A stable virtual address** | The Service object and its ClusterIP | sec 2 |
+| **The current list of backends** | EndpointSlices, kept up to date by a controller | sec 3 |
+| **Translation on every node** | kube-proxy, writing kernel rules that rewrite the virtual address to a Pod IP | secs 4 to 6 |
+
+<Diagram caption="Clients dial one address; the set of Pods behind it changes freely">
+	<StableAddress />
+</Diagram>
+
+<Takeaway>
+Pod IPs change on every replacement, and neither client-side lists nor DNS round-robin keep up reliably. Kubernetes answers with a fixed virtual address, a live list of ready Pods behind it, and rules on every node that translate one into the other.
+</Takeaway>
+
+## The Service Object
+
+A **Service** is an API object that names a set of Pods with a **label selector** and gives that set a stable **virtual IP**, the **ClusterIP**, plus one or more ports. Connections to the ClusterIP on a Service port are forwarded to one of the selected Pods, on that Pod's **target port**.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout
+spec:
+  selector:
+    app: checkout          # every ready Pod with this label is a backend
+  ports:
+  - name: http
+    protocol: TCP          # TCP (the default), UDP or SCTP
+    port: 80               # the port clients dial on the ClusterIP
+    targetPort: http       # the containerPort named "http" in each Pod
+  - name: metrics
+    port: 9090
+    targetPort: 9090       # a target port can also be a plain number
+```
+
+The Pods behind it declare the named port in their template:
+
+```yaml
+    containers:
+    - name: app
+      image: example/checkout:2.4
+      ports:
+      - name: http
+        containerPort: 8080
+```
+
+### Selector, ports and names
+
+- **`selector`** is a plain map of labels, with equality matching only (Chapter 12, sec 2). The Service never stores a list of Pods. The set is recomputed as Pods come and go.
+- **`port`** is what clients use. **`targetPort`** is where the Pod listens. They are often different: clients dial `checkout:80` while the container listens on 8080 as an unprivileged user.
+- **A named `targetPort`** is resolved separately for each Pod. If version 2 of an app moves from 8080 to 8443, Pods of both versions can sit behind the same Service during the rollout, because each Pod says which number `http` means for it.
+- **A Service with more than one port** must name every port. If `targetPort` is left out, it defaults to the value of `port`.
+
+### The ClusterIP: an address no interface owns
+
+When you create the Service, the API server assigns it an address such as `10.96.142.17`. Look for that address on any node or any Pod and you will not find it: no interface has it, nothing answers ARP for it, no process listens on it. It exists only as a **match condition in rules** that kube-proxy writes on every node (sec 4). A packet addressed to `10.96.142.17:80` is caught by those rules on the node it leaves from and rewritten to a Pod IP before it is routed anywhere.
+
+This explains a classic surprise:
+
+```bash
+kubectl exec client -- ping -c 2 -W 2 10.96.142.17
+# PING 10.96.142.17 (10.96.142.17): 56 data bytes
+# --- 10.96.142.17 ping statistics ---
+# 2 packets transmitted, 0 packets received, 100% packet loss
+```
+
+In iptables mode, kube-proxy writes rules that match a destination IP **and** a protocol **and** a port, such as "TCP to `10.96.142.17` port 80". An ICMP echo has no port and matches none of them, so it follows the node's default route towards an address nobody owns, and nobody replies. The Service is fine; `ping` is the wrong test. Use `curl` or `wget` on the Service port. (IPVS mode differs, as sec 5 shows.)
+
+#### Why a virtual IP is a deliberate design, not a detail
+
+Because no machine owns the ClusterIP, there is no box to fail, no box to scale, and no extra hop through a proxy. The translation happens in the sending node's kernel, on the path the packet was taking anyway. The cost is that the address only means something where the rules exist: inside the cluster. Sec 7 covers the ways in from outside.
+
+### The Service CIDR and how addresses are allocated
+
+ClusterIPs come from the **Service CIDR**, set on the API server with `--service-cluster-ip-range`. kubeadm uses `10.96.0.0/12` by default and kind uses `10.96.0.0/16`. Like the Pod range (Chapter 15, sec 5), it must not overlap the node network, the Pod range or anything else your Pods need to reach.
+
+- **The API server allocates the address** at creation and records it in `spec.clusterIP` (and `spec.clusterIPs` for dual-stack). It never changes for the life of the Service; recreate the Service and you get a new one.
+- **You may ask for a specific address** in `spec.clusterIP`, if it is in the range and free. Automatic addresses come from the upper part of the range first, which keeps the lower part free for fixed ones.
+- **Two addresses are taken by convention.** The first belongs to the `kubernetes` Service in `default`, which points at the API server. Cluster DNS usually gets the tenth, `10.96.0.10` in kind and kubeadm clusters, which every Pod's `/etc/resolv.conf` names (Chapter 18).
+- **Current versions show the range as API objects:** a `ServiceCIDR` for the range and an `IPAddress` for each allocated address, which also lets an administrator add a second range. Try `kubectl get servicecidrs` and `kubectl get ipaddresses`.
+
+```bash
+kubectl get svc kubernetes
+# NAME         TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE
+# kubernetes   ClusterIP   10.96.0.1    <none>        443/TCP   3d
+```
+
+<Callout title="Size the Service range once" kind="warn">
+A <code>/16</code> gives about 65,000 Services and a <code>/24</code> only 254. Changing <code>--service-cluster-ip-range</code> on a running cluster is disruptive, because existing ClusterIPs are baked into clients and DNS. Pick a range with room to grow, one that collides with nothing in your company's network, before the first cluster goes live.
+</Callout>
+
+<Takeaway>
+A Service is a selector, a set of ports and a ClusterIP. The ClusterIP is allocated from the Service CIDR by the API server and owned by no interface: it is only a match condition in node rules, which is why it answers TCP on its ports and ignores ping.
+</Takeaway>
+
+## EndpointSlices: The List Behind the Address
+
+The Service says which Pods it wants. Something has to turn that into a concrete list of addresses. An **EndpointSlice** is an API object that lists network endpoints (an IP address plus conditions) and the ports they serve, for one Service. The **EndpointSlice controller**, a loop inside kube-controller-manager (Chapter 09), watches Services and Pods and keeps each Service's slices matching reality.
+
+<Diagram caption="The controller turns a selector into a list, and each entry carries its own readiness">
+	<EndpointSliceFlow />
+</Diagram>
+
+### What the controller writes
+
+```yaml
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: web-8kz2p
+  labels:
+    kubernetes.io/service-name: web                                  # which Service this belongs to
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+addressType: IPv4
+ports:
+- name: http
+  port: 8080                # the resolved target port, as a number
+  protocol: TCP
+endpoints:
+- addresses: ["10.244.1.5"]
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: node-1
+  zone: eu-west-1a
+  targetRef:
+    kind: Pod
+    name: web-7c9d8b6f5d-2xk4q
+    namespace: default
+```
+
+Each field has a consumer:
+
+| Field | What it says | Who uses it |
+|---|---|---|
+| `addresses` | The Pod's IP | kube-proxy, as a DNAT target |
+| `ports` | Port numbers after named ports are resolved | kube-proxy |
+| `conditions.ready` | Send new traffic here | kube-proxy, DNS for headless Services |
+| `conditions.serving` | The Pod passes its readiness probe, even if it is shutting down | kube-proxy, as a fallback (below) |
+| `conditions.terminating` | The Pod is being deleted | kube-proxy, load balancer controllers |
+| `nodeName` | Which node the Pod runs on | `externalTrafficPolicy: Local`, `internalTrafficPolicy: Local` (sec 8) |
+| `zone` | The node's `topology.kubernetes.io/zone` label | Topology-aware routing (sec 8) |
+| `targetRef` | The Pod object behind the address | People and tools debugging |
+
+### Readiness gates membership
+
+A Pod appears in the slice as soon as it has an IP, but `ready` is true only when all of its containers pass their **readiness probes** (Chapter 24). kube-proxy sends new connections only to ready endpoints. This is how a Pod that is still warming its caches, or one that has lost its database connection, stays out of rotation without being restarted.
+
+The three conditions combine like this:
+
+| Pod state | ready | serving | terminating |
+|---|---|---|---|
+| Running, probe passing | true | true | false |
+| Running, probe failing | false | false | false |
+| Being deleted, probe still passing | false | true | true |
+| Being deleted, probe failing | false | false | true |
+
+When a Pod is deleted, its endpoint flips to `ready: false` at once, while the Pod gets `SIGTERM` and finishes its open requests. The two happen in parallel, and every node's kube-proxy needs a moment to notice, so a Pod can still receive a few new connections early in shutdown; Chapter 24 adds a short `preStop` delay for this. The `serving` condition covers one more case: if every endpoint of a Service is terminating, kube-proxy uses those still serving rather than drop the traffic.
+
+### Why slices, not one list
+
+Before EndpointSlices, one **Endpoints** object per Service held every address. Change one Pod in a 5,000-Pod Service, and the whole object was rewritten in etcd and sent to every kube-proxy on every node; a rolling update in a large cluster could push gigabytes through the API server. The object was also capped at 1,000 addresses and truncated beyond that.
+
+EndpointSlices split the list into chunks. By default the controller puts at most **100 endpoints in each slice** (an administrator can change this with kube-controller-manager's `--max-endpoints-per-slice`). Changing one Pod now rewrites one slice of up to 100 entries, not the whole list. Slices also carry conditions, zones and an address type per slice, which the old object could not express. EndpointSlices became stable in 1.21, kube-proxy reads them instead of Endpoints, and the old Endpoints API is deprecated as of 1.33. You may still see Endpoints objects, mirrored for older tools, but build nothing new on them.
+
+### Services without selectors
+
+Leave out the `selector` and the controller writes nothing. You supply the endpoints yourself. This is how you give something outside the cluster a Service address, for example a database on a fixed IP during a migration:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-db
+spec:
+  ports:
+  - name: pg
+    port: 5432
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: legacy-db-1
+  labels:
+    kubernetes.io/service-name: legacy-db                      # links the slice to the Service
+    endpointslice.kubernetes.io/managed-by: platform-team      # anything except the controller's own value
+addressType: IPv4
+ports:
+- name: pg                  # must match the Service port's name
+  port: 5432
+  protocol: TCP
+endpoints:
+- addresses: ["10.20.30.40"]
+```
+
+Pods now connect to `legacy-db:5432`, and when the database moves into the cluster you add a selector and delete the manual slice. Clients change nothing. Two rules apply: the addresses may not be loopback, link-local, or another Service's ClusterIP, and since nothing probes them, nothing removes a dead address for you.
+
+### ExternalName: a name, not an address
+
+A Service of **`type: ExternalName`** has no selector, no ClusterIP and no endpoints. It is only a DNS alias:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: payments-api
+spec:
+  type: ExternalName
+  externalName: api.payments.example.com
+```
+
+Cluster DNS answers `payments-api` with a CNAME to `api.payments.example.com`, and the client connects there directly. kube-proxy is not involved at all, so there is no port mapping and no load balancing. Watch for TLS and HTTP: the client still sends `payments-api` as the hostname, which the remote server's certificate and virtual host settings usually do not expect.
+
+<Takeaway>
+The EndpointSlice controller turns a Service's selector into slices of up to 100 endpoints by default, each with an address, ready, serving and terminating conditions, a node and a zone. Readiness probes decide who gets new traffic. You can write slices yourself for a Service without a selector, and ExternalName skips endpoints entirely to return a DNS alias.
+</Takeaway>
+
+## kube-proxy: A Load Balancer on Every Node
+
+**kube-proxy** is a node agent that watches Services and EndpointSlices through the API server and programs the node's kernel so that traffic to a Service address is translated to a backend Pod. It runs as a **DaemonSet** in `kube-system` (Chapter 14), one Pod per node including the control plane, with `hostNetwork: true` and the privileges to change the node's packet-filtering rules.
+
+<Diagram caption="Every node gets its own copy of the rules, and every node balances its own Pods' connections">
+	<KubeProxyNodes />
+</Diagram>
+
+### What kube-proxy does, and does not do
+
+Despite its name, kube-proxy is **not a proxy**: no packet passes through the process. Early versions copied bytes in a slow user-space proxy, a mode removed in Kubernetes 1.26. Today kube-proxy is a **controller for kernel rules**:
+
+1. It watches Services and EndpointSlices, and filters the endpoints down to those it should use: ready ones (or serving ones as a fallback), within the traffic policies of sec 8.
+2. It computes the rules the node needs: for every Service port, match the ClusterIP and port, choose an endpoint, rewrite the destination.
+3. It writes those rules into the kernel, using iptables, nftables or IPVS (sec 5), and keeps them in step as things change.
+
+The kernel then does the work, packet by packet. If kube-proxy crashes, the existing rules stay in place and traffic keeps flowing; only updates stop.
+
+### The load balancing happens on the sending node
+
+Every node holds rules for **every Service**. When Pod A on node-1 connects to a ClusterIP, node-1's kernel picks the backend, even if the chosen Pod runs on node-3. There is no central load balancer to overload or fail. Each node balances the connections its own Pods start.
+
+Three consequences follow:
+
+- **Every node must agree.** A node whose kube-proxy is stuck keeps sending to Pods that no longer exist. "Works from some Pods and not others" often means one node's kube-proxy is unhealthy.
+- **Balancing is per connection, not per request.** A client that keeps one HTTP/2 or gRPC connection open sends every request to the same Pod (Chapter 12, sec 7 saw this with canaries).
+- **Rule count grows with the cluster.** 5,000 Services with 50,000 endpoints means rules for all of them on every node. Sec 5 shows how each mode copes.
+
+### Checking what kube-proxy is doing
+
+```bash
+# One kube-proxy Pod per node.
+kubectl -n kube-system get pods -l k8s-app=kube-proxy -o wide
+
+# Which mode it runs in: the metrics port answers on the node itself.
+curl -s http://localhost:10249/proxyMode      # run on a node
+# iptables
+
+# Its configuration, on kubeadm-style clusters.
+kubectl -n kube-system get configmap kube-proxy -o yaml | grep -E 'mode|clusterCIDR'
+```
+
+<Takeaway>
+kube-proxy is a DaemonSet that watches Services and EndpointSlices and writes kernel rules on its node; the kernel, not kube-proxy, moves the packets. Each node holds rules for every Service and balances the connections its own Pods start, one choice per connection.
+</Takeaway>
+
+## Inside the Data Plane: iptables, IPVS and nftables
+
+kube-proxy can express the same Service rules through three different kernel interfaces, called **modes**. Each one keeps the same promise: a connection to `ClusterIP:port` ends up at one ready endpoint. They differ in how the kernel finds the right rule and how much work an update costs.
+
+### iptables mode
+
+iptables mode is the default on Linux. kube-proxy writes chains into the **nat table**. Every packet that enters the node from a Pod (the `PREROUTING` chain) or is sent by the node itself (`OUTPUT`) jumps into one chain, `KUBE-SERVICES`, which holds one rule per Service port:
+
+| Chain | One per | What it does |
+|---|---|---|
+| `KUBE-SERVICES` | Node | One rule per Service port: "destination `10.96.142.17` TCP 80, jump to `KUBE-SVC-...`". Ends with a jump to `KUBE-NODEPORTS` for traffic to the node's own addresses |
+| `KUBE-SVC-<hash>` | Service port | Chooses one endpoint at random, then jumps to its `KUBE-SEP` chain |
+| `KUBE-SEP-<hash>` | Endpoint | DNATs the packet to that Pod's IP and port |
+| `KUBE-NODEPORTS`, `KUBE-EXT-<hash>` | Node, Service port | Handle NodePort and load balancer traffic (sec 7) |
+| `KUBE-MARK-MASQ`, `KUBE-POSTROUTING` | Node | Mark packets that need source NAT, then masquerade them on the way out |
+
+The random choice is the clever part. iptables has no "pick one of N" rule, so kube-proxy builds one from the `statistic` match. With three endpoints, the first rule matches with probability 1/3. If it does not match, the second rule matches with probability 1/2 of what is left. The third rule has no condition and catches everything else. Each endpoint ends up with a third of new connections.
+
+<Diagram caption="One new connection, walked through the chains; conntrack remembers the result">
+	<ChainWalk />
+</Diagram>
+
+### IPVS mode
+
+**IPVS** (IP Virtual Server) is a load balancer built into the Linux kernel. In IPVS mode, kube-proxy creates one IPVS virtual server per Service port and adds each endpoint as a real server. Lookups use hash tables, so finding a Service costs the same whether there are ten or ten thousand. IPVS also offers real **schedulers**, chosen with kube-proxy's `--ipvs-scheduler` flag: `rr` (round-robin, the default), `lc` (least connections), `sh` (source hashing) and others.
+
+To make the kernel accept traffic for the virtual servers, kube-proxy creates a dummy interface called `kube-ipvs0` and **assigns every ClusterIP to it**. So in IPVS mode the node does own the address, and `ping 10.96.142.17` gets a reply, from the node, not from any Pod. IPVS mode still needs some iptables rules, using `ipset`, for masquerading and NodePorts.
+
+IPVS was long the standard answer to "iptables does not scale", but it has been the least maintained mode, with behaviours that differ subtly from the others, and the project deprecated it in 1.35. New clusters that need more than iptables should look at nftables.
+
+### nftables mode
+
+**nftables** is the successor to iptables inside the Linux kernel. kube-proxy's nftables mode, stable since Kubernetes 1.33, writes its rules into tables of its own, `ip kube-proxy` and `ip6 kube-proxy`, instead of sharing chains with other software. The key difference from iptables mode is the **verdict map**: one hash lookup on "destination IP, protocol, port" jumps straight to the right Service chain, instead of testing rules one by one. Endpoint choice uses `numgen random mod N` with a map of N entries, which reads more plainly than the probability ladder. Updates are smaller too, because kube-proxy can change single map elements.
+
+iptables remains the default, mainly for compatibility with tools that add their own iptables rules and expect kube-proxy's to be there. You opt in with `mode: nftables` in the kube-proxy configuration; it needs a fairly recent kernel, so check the documentation for your version first.
+
+### The rules, side by side
+
+This is what each mode writes for a Service `default/web` with port name `http`, ClusterIP `10.96.142.17`, port 80, and three endpoints on port 80. Output is trimmed to the lines for this Service; hashes will differ on your cluster.
+
+<CodeTabs labels={['iptables mode', 'nftables mode', 'IPVS mode']}>
+
+```bash
+$ sudo iptables-save -t nat | grep 'default/web'
+-A KUBE-SERVICES -d 10.96.142.17/32 -p tcp -m comment --comment "default/web:http cluster IP" -m tcp --dport 80 -j KUBE-SVC-Q2LGN6WV4VKHB7XS
+# Traffic from outside the Pod range (for example the node itself) gets marked for masquerade.
+-A KUBE-SVC-Q2LGN6WV4VKHB7XS ! -s 10.244.0.0/16 -d 10.96.142.17/32 -p tcp -m comment --comment "default/web:http cluster IP" -m tcp --dport 80 -j KUBE-MARK-MASQ
+# The probability ladder: 1/3, then 1/2 of the rest, then everything else.
+-A KUBE-SVC-Q2LGN6WV4VKHB7XS -m comment --comment "default/web:http -> 10.244.1.2:80" -m statistic --mode random --probability 0.33333333349 -j KUBE-SEP-7XEZ3MBN6WDKHOQA
+-A KUBE-SVC-Q2LGN6WV4VKHB7XS -m comment --comment "default/web:http -> 10.244.1.3:80" -m statistic --mode random --probability 0.50000000000 -j KUBE-SEP-JRCY5TXO3RFJS4AF
+-A KUBE-SVC-Q2LGN6WV4VKHB7XS -m comment --comment "default/web:http -> 10.244.2.3:80" -j KUBE-SEP-ZM2Q6HPV4B7DNOLE
+# One chain per endpoint. The first rule handles a Pod calling its own Service (hairpin).
+-A KUBE-SEP-ZM2Q6HPV4B7DNOLE -s 10.244.2.3/32 -m comment --comment "default/web:http" -j KUBE-MARK-MASQ
+-A KUBE-SEP-ZM2Q6HPV4B7DNOLE -p tcp -m comment --comment "default/web:http" -m tcp -j DNAT --to-destination 10.244.2.3:80
+```
+
+```bash
+$ sudo nft list table ip kube-proxy
+table ip kube-proxy {
+	map service-ips {
+		type ipv4_addr . inet_proto . inet_service : verdict
+		elements = { 10.96.0.1 . tcp . 443 : goto service-2QRHZV4L-default/kubernetes/tcp/https,
+			     10.96.142.17 . tcp . 80 : goto service-HVFWP5L3-default/web/tcp/http }
+	}
+	chain services {
+		ip daddr . meta l4proto . th dport vmap @service-ips
+		...
+	}
+	chain service-HVFWP5L3-default/web/tcp/http {
+		ip daddr 10.96.142.17 tcp dport 80 ip saddr != 10.244.0.0/16 jump mark-for-masquerade
+		numgen random mod 3 vmap { 0 : goto endpoint-5OJB2KTY-default/web/tcp/http__10.244.1.2/80, 1 : goto endpoint-WCQJ6XNL-default/web/tcp/http__10.244.1.3/80, 2 : goto endpoint-L7DVRBZM-default/web/tcp/http__10.244.2.3/80 }
+	}
+	chain endpoint-L7DVRBZM-default/web/tcp/http__10.244.2.3/80 {
+		ip saddr 10.244.2.3 jump mark-for-masquerade
+		meta l4proto tcp dnat to 10.244.2.3:80
+	}
+	...
+}
+```
+
+```bash
+$ sudo ipvsadm -Ln -t 10.96.142.17:80
+Prot LocalAddress:Port Scheduler Flags
+  -> RemoteAddress:Port           Forward Weight ActiveConn InActConn
+TCP  10.96.142.17:80 rr
+  -> 10.244.1.2:80                Masq    1      0          0
+  -> 10.244.1.3:80                Masq    1      0          0
+  -> 10.244.2.3:80                Masq    1      0          0
+
+# In this mode the ClusterIP is a real address on a dummy interface.
+$ ip -4 addr show kube-ipvs0 | grep 10.96.142.17
+    inet 10.96.142.17/32 scope global kube-ipvs0
+```
+
+</CodeTabs>
+
+The numbers in the iptables output look odd because iptables stores a probability as a fraction of a 32-bit integer and prints it back with rounding. `0.33333333349` is one third.
+
+### The three compared
+
+| | iptables | IPVS | nftables |
+|---|---|---|---|
+| **Kernel interface** | netfilter nat table, linear chains | Kernel load balancer, hash tables | nftables, hash-based verdict maps |
+| **Finding a Service** | Tests `KUBE-SERVICES` rules in order | One hash lookup | One hash lookup |
+| **Choosing an endpoint** | `statistic` probability ladder | Scheduler: `rr`, `lc`, `sh` and others | `numgen random` with a map |
+| **Cost of an update** | Rewrites chains; grows with cluster size | Small changes per Service | Small changes per element |
+| **Owns the ClusterIP?** | No; ping fails | Yes, on `kube-ipvs0`; ping answers | No |
+| **Status** | Default on Linux | Deprecated in 1.35 | Stable since 1.33, opt-in |
+
+iptables mode is fine for hundreds or a few thousand Services. Its weak spot is less per-packet speed, since only a connection's first packet walks the chains (below), than the time it takes to rewrite rules in a very large cluster.
+
+### conntrack: the first packet decides
+
+Every mode depends on the kernel's **connection tracking** system, **conntrack**. When the first packet of a new connection is DNATed, conntrack stores an entry with two tuples: the original direction (client to ClusterIP) and the expected reply direction (Pod to client). Every later packet of that connection, in either direction, is matched against the conntrack table first, gets the same rewrite, and never touches the Service rules again.
+
+That gives you three behaviours that otherwise look like bugs:
+
+- **A connection stays on its Pod.** Scaling or switching a selector (Chapter 12's blue/green) affects new connections only.
+- **Replies are rewritten back automatically.** conntrack on the client's node changes the reply's source from the Pod IP back to the ClusterIP (sec 6).
+- **The table is finite.** Its maximum is `net.netfilter.nf_conntrack_max`, which kube-proxy raises at start-up based on CPU cores (its `conntrack.maxPerCore` and `conntrack.min` settings). When it is full, the kernel drops new connections and logs `nf_conntrack: table full, dropping packet`. Nodes with many short connections, such as proxies and DNS servers, hit this first.
+
+```bash
+# On a node: how full is the table?
+sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max
+# net.netfilter.nf_conntrack_count = 3412
+# net.netfilter.nf_conntrack_max = 131072
+```
+
+UDP has no connection close, so its entries simply time out. When an endpoint of a UDP Service is removed, kube-proxy deletes the conntrack entries that point at it; otherwise clients such as DNS resolvers would keep sending to a Pod that no longer exists.
+
+### Without kube-proxy: eBPF replacement
+
+Chapter 16, sec 8 showed how eBPF data planes replace linear rule lists with hash maps. Cilium, and Calico in eBPF mode, use that to **replace kube-proxy entirely**. You install the cluster without the kube-proxy DaemonSet, and the CNI agent on each node watches the same Services and EndpointSlices and writes eBPF maps instead of iptables rules.
+
+What changes:
+
+- **Where the translation happens.** Cilium can rewrite the destination when the application calls `connect()`, so the packet is born addressed to the Pod IP and needs no per-packet DNAT. Outside traffic is translated by programs on the node's interfaces.
+- **What you inspect.** `iptables-save` no longer shows Services; use the agent's tools, such as `kubectl -n kube-system exec ds/cilium -- cilium-dbg bpf lb list`.
+- **What stays the same.** The Service API, EndpointSlices, readiness and traffic policies all behave as described here.
+
+<Takeaway>
+iptables mode walks chains and picks endpoints with a probability ladder; IPVS uses the kernel's load balancer and owns ClusterIPs on a dummy interface, but is now deprecated; nftables uses hash maps and is the modern opt-in mode. In all of them conntrack makes the first packet's choice stick for the whole connection, and the conntrack table has a limit you can hit. eBPF plugins can replace kube-proxy and keep the same API.
+</Takeaway>
+
+## Tracing a Packet to a ClusterIP
+
+We now have all the pieces. Here is one TCP connection from start to finish, in iptables mode, using the addresses from sec 5. Pod A, `10.244.1.2`, runs on node-1. It connects to `web` at `10.96.142.17:80`. The rules choose the backend `10.244.2.3`, which runs on node-2.
+
+<Steps>
+
+1. **The client opens a connection.** Pod A's program calls `connect()` to `10.96.142.17:80`. Its kernel builds a SYN from `10.244.1.2:48122` to `10.96.142.17:80` and, following its default route, sends it out of `eth0`, through the veth pair, into node-1's root network namespace (Chapter 15, sec 3). Nothing in the Pod knows the destination is virtual.
+2. **node-1 sees a new connection.** The packet enters node-1's `PREROUTING` chain. conntrack finds no entry for this tuple, so this is a new connection and the nat rules apply.
+3. **The rules choose a backend.** `KUBE-SERVICES` matches destination `10.96.142.17` TCP port 80 and jumps to `KUBE-SVC-Q2LGN6WV4VKHB7XS`. The source is inside the Pod range, so no masquerade mark is set. The probability ladder lands, this time, in `KUBE-SEP-ZM2Q6HPV4B7DNOLE`.
+4. **DNAT rewrites the destination.** The packet now reads `10.244.1.2:48122` to `10.244.2.3:80`. conntrack records the original tuple and the reply it expects: from `10.244.2.3:80` to `10.244.1.2:48122`.
+5. **The Pod network carries it.** Routing happens after DNAT, so node-1 routes a packet for a Pod IP, exactly as in Chapter 15: through the route for node-2's block, an overlay tunnel or the cloud network, depending on the plugin. Nothing Service-related happens on the way or on node-2.
+6. **The Pod answers.** Pod B receives a SYN from `10.244.1.2`, the real client address, and replies with a SYN-ACK from `10.244.2.3:80` to `10.244.1.2:48122`. The reply travels back to node-1 like any Pod-to-Pod packet.
+7. **conntrack reverses the rewrite.** On node-1 the reply matches the expected tuple. conntrack rewrites its source from `10.244.2.3:80` back to `10.96.142.17:80` and delivers it to Pod A. Pod A's socket sees an answer from the address it dialled, so the connection completes.
+8. **The rest of the connection follows the entry.** Every later packet in both directions matches the conntrack entry and gets the same rewrite, without walking the chains, until the connection closes and the entry expires.
+
+</Steps>
+
+#### Why the reply has to come back through node-1
+
+The un-DNAT in step 7 can only happen on node-1, which holds the conntrack entry. Here that works by itself, because the reply is addressed to Pod A on node-1. Now suppose an outside client arrives through a NodePort on node-3, and the chosen Pod is on node-2. The Pod would reply straight to the client, skipping node-3, and the client would drop a packet from a Pod IP it never contacted. That is what `KUBE-MARK-MASQ` is for: when the source is outside the Pod range, node-3 also **masquerades** the packet to its own IP, so the reply returns to node-3, which reverses both rewrites. The price is that the Pod no longer sees the client's address (sec 8).
+
+<Takeaway>
+A Service connection is translated once, on the sending node: DNAT picks a Pod, the ordinary Pod network carries the packet, and conntrack rewrites the reply's source back to the ClusterIP. When the client is not a Pod, the node also masquerades the source so the reply comes back through it.
+</Takeaway>
+
+## Service Types: Ways In from Outside
+
+The ClusterIP only exists inside the cluster's rules. The **`type`** field of a Service decides what extra ways in it gets. Each type includes the ones before it.
+
+<Diagram caption="A LoadBalancer Service is also a NodePort Service, which is also a ClusterIP Service">
+	<TypeStack />
+</Diagram>
+
+### ClusterIP
+
+The default type, and everything in secs 2 to 6. It is reachable from Pods and nodes in the cluster, and from nothing else. Most Services in a cluster should be this type: databases, internal APIs, caches.
+
+### NodePort
+
+A **NodePort** Service gets a ClusterIP and, in addition, a port from the **node port range**, by default **30000-32767** (set with the API server's `--service-node-port-range`). kube-proxy on **every node** accepts traffic for that port on the node's addresses and sends it to the Service's endpoints, whether or not the node runs one of the Pods.
+
+```yaml
+spec:
+  type: NodePort
+  selector:
+    app: web
+  ports:
+  - port: 80
+    targetPort: http
+    nodePort: 30080     # optional; leave it out to get one allocated
+```
+
+The port is unique across the whole cluster, because every node opens it. In iptables mode the traffic goes through `KUBE-NODEPORTS`, which matches the port and jumps to a `KUBE-EXT-<hash>` chain that marks the packet for masquerading and then joins the same `KUBE-SVC` chain the ClusterIP uses.
+
+NodePort alone is a building block more than a front door: clients must know a node's IP, the ports are awkward, and a node that goes away takes its address with it. It suits quick tests, on-premises clusters with their own load balancer in front, and the hidden layer under the next type.
+
+### LoadBalancer
+
+A **LoadBalancer** Service gets a ClusterIP, a NodePort, and an **external load balancer** in front of the nodes. A controller, not Kubernetes core, creates it: the service controller in the **cloud-controller-manager**, or an add-on such as the AWS Load Balancer Controller (Chapter 35). It provisions a load balancer through the provider's API, points it at the NodePort, and writes the address back into the Service:
+
+```bash
+kubectl get svc web
+# NAME   TYPE           CLUSTER-IP     EXTERNAL-IP                          PORT(S)        AGE
+# web    LoadBalancer   10.96.142.17   a1b2c3.elb.eu-west-1.amazonaws.com   80:31380/TCP   2m
+```
+
+Without such a controller, as in a plain kind cluster, `EXTERNAL-IP` stays `<pending>` forever. On bare metal, MetalLB fills the same role.
+
+Two fields adjust this:
+
+- **`allocateLoadBalancerNodePorts: false`** skips the NodePort. It is only useful when the load balancer sends traffic straight to Pod IPs rather than to nodes, as the AWS Load Balancer Controller does in IP target mode (Chapter 35).
+- **`loadBalancerClass`** names which controller should handle this Service, for example `service.k8s.aws/nlb`. The default cloud controller ignores Services whose class it does not own, which lets two implementations live in one cluster. Once set, it cannot be changed.
+
+A LoadBalancer Service gives you one load balancer per Service, at layer 4. For HTTP routing by host and path, with one load balancer for many Services, see Ingress and the Gateway API in Chapter 19.
+
+### ExternalName, in this list
+
+ExternalName (sec 3) is a type but not a layer in the stack: no ClusterIP, no ports, no kube-proxy rules, only a CNAME.
+
+| Type | Gets | Reachable from | Implemented by |
+|---|---|---|---|
+| **ClusterIP** | A virtual IP | Inside the cluster | kube-proxy on every node |
+| **NodePort** | ClusterIP + a port on every node | Anything that can reach a node IP | kube-proxy on every node |
+| **LoadBalancer** | NodePort + an external load balancer | Outside, at the load balancer's address | A cloud or add-on controller, plus kube-proxy |
+| **ExternalName** | A DNS CNAME | Wherever the target is reachable | Cluster DNS only |
+
+<Takeaway>
+Service types stack. ClusterIP is inside-only, NodePort adds a port from 30000-32767 on every node, and LoadBalancer adds an external load balancer that a controller provisions and points at those ports, or directly at Pods. ExternalName is only a DNS alias.
+</Takeaway>
+
+## Traffic Policies, Affinity and Topology
+
+By default, any node sends a Service connection to any ready endpoint in the cluster, chosen at random. A handful of fields change **which endpoints a node may choose** and **how it chooses**. Each one trades even load for something else: the client's address, fewer hops, or staying in a zone.
+
+### externalTrafficPolicy: Cluster or Local
+
+**`externalTrafficPolicy`** applies to traffic arriving from outside through a NodePort or a load balancer.
+
+- **`Cluster`** (the default): the receiving node may send the traffic to an endpoint on any node. Every node can take traffic. But as sec 6 showed, if the endpoint is on another node, the receiving node must masquerade the packet so the reply comes back through it. The Pod sees the node's IP, not the client's, and the packet takes an extra hop.
+- **`Local`**: the receiving node only uses endpoints **on itself**. There is no second hop, so there is no need to masquerade, and the Pod sees the real client IP. A node with no local endpoint drops the traffic.
+
+<Diagram caption="Cluster spreads evenly but hides the client; Local keeps the client address but depends on where Pods run">
+	<TrafficPolicy />
+</Diagram>
+
+Dropping is only acceptable if the load balancer knows not to send. For a LoadBalancer Service with `Local`, the API server allocates a **`healthCheckNodePort`**, where kube-proxy answers HTTP health checks: success when the node has a ready local endpoint, 503 when it has none. The load balancer stops sending to nodes that fail.
+
+The remaining cost is **uneven load**. The load balancer spreads traffic per node, so a node with one Pod gets the same share as a node with three, and that one Pod works three times as hard. Spread Pods evenly with topology spread constraints (Chapter 10).
+
+### internalTrafficPolicy
+
+**`internalTrafficPolicy: Local`** applies the same "this node only" rule to traffic from inside the cluster, to the ClusterIP. Its main use is a DaemonSet-backed Service, such as a node-local log or metrics agent, where every Pod should talk to the agent on its own node. If the node has no local endpoint, the traffic is dropped, not sent elsewhere. The default is `Cluster`.
+
+### sessionAffinity: ClientIP
+
+**`sessionAffinity: ClientIP`** sends all connections from one client IP to the same endpoint for a while. kube-proxy remembers the choice (in iptables mode, with the `recent` match) for `sessionAffinityConfig.clientIP.timeoutSeconds`, which defaults to 10,800 seconds, three hours.
+
+```yaml
+spec:
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 600
+```
+
+It is a blunt tool. It keys on the source IP the node sees, so with `externalTrafficPolicy: Cluster` many outside clients can arrive with the same masqueraded address and all stick to one Pod. Prefer applications that keep session state outside the Pod.
+
+### Topology-aware routing
+
+Across three zones, a random choice sends about two thirds of traffic to another zone, adding latency and, on most clouds, a per-gigabyte charge. **Topology-aware routing** lets nodes prefer endpoints in their own zone.
+
+The current way is the **`trafficDistribution`** field, stable since 1.33:
+
+```yaml
+spec:
+  trafficDistribution: PreferClose
+```
+
+With `PreferClose`, the EndpointSlice controller writes a **hint** on each endpoint naming its zone, and kube-proxy on a node uses only endpoints in the node's own zone, as long as there is at least one. If a zone has no ready endpoints, nodes there fall back to all endpoints. Newer releases add values with more explicit names, `PreferSameZone` and `PreferSameNode`.
+
+The older mechanism, **topology-aware hints**, is switched on with the annotation `service.kubernetes.io/topology-mode: Auto`. Its controller writes hints only when it judges each zone to have enough endpoints for its share, which makes it hard to predict. Prefer `trafficDistribution`.
+
+Both assume a zone's endpoints can handle that zone's traffic. If most clients sit in one zone and Pods are spread evenly, that zone's Pods are overloaded.
+
+| Setting | Values | What it changes | Cost |
+|---|---|---|---|
+| `externalTrafficPolicy` | `Cluster` (default), `Local` | Outside traffic: any node's Pods, or only local Pods | `Cluster` hides the client IP and adds a hop; `Local` loads Pods unevenly |
+| `internalTrafficPolicy` | `Cluster` (default), `Local` | In-cluster traffic: any Pod, or only this node's | Dropped traffic on nodes without a local Pod |
+| `sessionAffinity` | `None` (default), `ClientIP` | The same client IP goes to the same Pod | Uneven load; confused by masquerading |
+| `trafficDistribution` | `PreferClose` | Prefer endpoints in the same zone | A busy zone can overload its local Pods |
+
+<Takeaway>
+Traffic policies narrow which endpoints a node may pick. `externalTrafficPolicy: Local` keeps the client's IP and saves a hop, with a health check node port so load balancers skip empty nodes, at the price of uneven load. `internalTrafficPolicy: Local` keeps traffic on the node, `sessionAffinity: ClientIP` pins clients, and `trafficDistribution: PreferClose` keeps traffic in its zone when it can.
+</Takeaway>
+
+## Headless and Dual-Stack Services
+
+### Headless Services, recapped
+
+Chapter 13 used a **headless Service**, `clusterIP: None`, to give StatefulSet Pods their own DNS names. In this chapter's terms: no ClusterIP, so kube-proxy writes **no rules**. The EndpointSlice controller still maintains slices, because cluster DNS needs the list: it answers the Service name with the ready Pods' IPs, and the client chooses.
+
+That suits peers that must reach one particular Pod (Chapter 13) and clients that balance for themselves, such as gRPC clients spreading requests over many connections. Chapter 18 covers the records.
+
+### Dual-stack Services
+
+On a dual-stack cluster (Chapter 15, sec 5), a Service can have an IPv4 ClusterIP, an IPv6 ClusterIP, or both. **`ipFamilyPolicy`** decides:
+
+| `ipFamilyPolicy` | Result |
+|---|---|
+| `SingleStack` (default) | One ClusterIP, from the first family in the cluster's Service range |
+| `PreferDualStack` | Both families if the cluster supports them, otherwise one |
+| `RequireDualStack` | Both families, or the Service is rejected |
+
+`ipFamilies` sets which family comes first, and the addresses appear in `spec.clusterIPs`. The controller writes separate EndpointSlices for each address family, which is what the `addressType` field is for, and kube-proxy programs IPv4 and IPv6 rules independently.
+
+<Takeaway>
+A headless Service skips the virtual IP and kube-proxy entirely; DNS returns the ready Pod IPs, and clients choose. On dual-stack clusters, `ipFamilyPolicy` decides whether a Service gets an IPv4 address, an IPv6 address or both, with separate EndpointSlices per family.
+</Takeaway>
+
+## Hands-On with kind
+
+You need `kind`, `kubectl` and Docker. This lab creates a three-node cluster, puts a Service in front of a Deployment, and then looks at every layer: the EndpointSlice, the node's rules, conntrack, a NodePort, and readiness.
+
+kind runs kube-proxy in iptables mode by default. To see nftables mode instead, use the second config. The later steps show both.
+
+<CodeTabs labels={['iptables mode', 'nftables mode']}>
+
+```bash
+cat > kind-svc.yaml <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+EOF
+kind create cluster --name ch17 --config kind-svc.yaml
+```
+
+```bash
+cat > kind-svc.yaml <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  kubeProxyMode: "nftables"
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+EOF
+kind create cluster --name ch17 --config kind-svc.yaml
+```
+
+</CodeTabs>
+
+Check which mode you got. kube-proxy answers on its metrics port on each node:
+
+```bash
+docker exec ch17-worker curl -s localhost:10249/proxyMode
+# iptables
+```
+
+### 1. A Deployment and a Service
+
+The Pods run nginx. An init container writes the Pod's name into `index.html`, so every response tells you which Pod answered. The container port is named `http`, and the Service targets it by name. Save this as `web.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      initContainers:
+      - name: write-name
+        image: busybox:1.36
+        command: ["sh", "-c", "hostname > /html/index.html"]
+        volumeMounts:
+        - name: html
+          mountPath: /html
+      containers:
+      - name: nginx
+        image: nginx:1.27
+        ports:
+        - name: http
+          containerPort: 80
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 2
+        volumeMounts:
+        - name: html
+          mountPath: /usr/share/nginx/html
+      volumes:
+      - name: html
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl rollout status deployment/web
+kubectl get svc web
+# NAME   TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)   AGE
+# web    ClusterIP   10.96.142.17   <none>        80/TCP    15s
+SVC_IP=$(kubectl get svc web -o jsonpath='{.spec.clusterIP}')
+```
+
+Your ClusterIP will differ; it comes from kind's `10.96.0.0/16`.
+
+### 2. Read the EndpointSlice
+
+```bash
+kubectl get endpointslices -l kubernetes.io/service-name=web
+# NAME        ADDRESSTYPE   PORTS   ENDPOINTS                          AGE
+# web-8kz2p   IPv4          80      10.244.1.2,10.244.2.2,10.244.1.3   30s
+
+kubectl get endpointslices -l kubernetes.io/service-name=web -o yaml
+```
+
+In the YAML, find each endpoint's address, conditions, `nodeName` and `targetRef`. The `ports` entry says `port: 80`: the controller resolved the name `http`. There is no `zone`, because kind nodes have no zone label.
+
+### 3. Scale and watch the list change
+
+In a second terminal, watch the slice:
+
+```bash
+kubectl get endpointslices -l kubernetes.io/service-name=web -w
+```
+
+In the first, scale up and then down:
+
+```bash
+kubectl scale deployment web --replicas=5
+kubectl scale deployment web --replicas=3
+```
+
+The watch prints a new line each time the controller rewrites the slice; while five addresses are listed, the column ends with `+ 2 more...`. The Service object did not change at all, only its slice. Stop the watch with Ctrl-C.
+
+### 4. Call the ClusterIP from a Pod
+
+```bash
+kubectl run client --image=busybox:1.36 --restart=Never -- sleep 3600
+kubectl wait --for=condition=Ready pod/client
+
+for i in 1 2 3 4 5 6; do kubectl exec client -- wget -qO- http://$SVC_IP; done
+# web-6d9f7c8b5d-x7k2p
+# web-6d9f7c8b5d-4hq9m
+# web-6d9f7c8b5d-x7k2p
+# web-6d9f7c8b5d-r2lvt
+# ...
+
+# The name works too, through cluster DNS (Chapter 18).
+kubectl exec client -- wget -qO- http://web
+
+# ping finds nothing to answer it (sec 2).
+kubectl exec client -- ping -c 2 -W 2 $SVC_IP
+# 2 packets transmitted, 0 packets received, 100% packet loss
+```
+
+Each `wget` is a new connection, so each one is balanced separately. Your names and order will differ.
+
+### 5. Read the rules kube-proxy wrote
+
+Every node has the same rules for a ClusterIP, so any node will do. kind's node image includes iptables, and the kube-proxy Pod, which runs in the node's network namespace, carries `nft`.
+
+<CodeTabs labels={['iptables mode', 'nftables mode']}>
+
+```bash
+docker exec ch17-worker iptables-save -t nat | grep 'default/web'
+# -A KUBE-SERVICES -d 10.96.142.17/32 -p tcp -m comment --comment "default/web:http cluster IP" -m tcp --dport 80 -j KUBE-SVC-Q2LGN6WV4VKHB7XS
+# -A KUBE-SVC-Q2LGN6WV4VKHB7XS ! -s 10.244.0.0/16 -d 10.96.142.17/32 ... -j KUBE-MARK-MASQ
+# -A KUBE-SVC-Q2LGN6WV4VKHB7XS ... -m statistic --mode random --probability 0.33333333349 -j KUBE-SEP-7XEZ3MBN6WDKHOQA
+# -A KUBE-SVC-Q2LGN6WV4VKHB7XS ... -m statistic --mode random --probability 0.50000000000 -j KUBE-SEP-JRCY5TXO3RFJS4AF
+# -A KUBE-SVC-Q2LGN6WV4VKHB7XS ... -j KUBE-SEP-ZM2Q6HPV4B7DNOLE
+# -A KUBE-SEP-7XEZ3MBN6WDKHOQA -p tcp ... -j DNAT --to-destination 10.244.1.2:80
+# ...
+```
+
+```bash
+kubectl -n kube-system exec ds/kube-proxy -- nft list table ip kube-proxy | grep -E 'default/web|numgen'
+# 10.96.142.17 . tcp . 80 : goto service-HVFWP5L3-default/web/tcp/http
+# chain service-HVFWP5L3-default/web/tcp/http {
+#   numgen random mod 3 vmap { 0 : goto endpoint-5OJB2KTY-default/web/tcp/http__10.244.1.2/80, ... }
+# chain endpoint-5OJB2KTY-default/web/tcp/http__10.244.1.2/80 {
+# ...
+```
+
+</CodeTabs>
+
+Output is trimmed. Scale to 5 replicas and run the command again: the iptables ladder becomes `0.20000000019`, `0.25000000000`, `0.33333333349`, `0.50000000000`, and the nftables map becomes `mod 5`. Scale back to 3 afterwards.
+
+To see conntrack at work, find the node that runs `client`, call the Service once more, and list the entries for the ClusterIP from a node debug Pod (Chapter 15, sec 10). The netshoot image includes the `conntrack` tool:
+
+```bash
+NODE=$(kubectl get pod client -o jsonpath='{.spec.nodeName}')
+kubectl exec client -- wget -qO- http://$SVC_IP
+kubectl debug node/$NODE -it --profile=netadmin --image=nicolaka/netshoot -- conntrack -L -d $SVC_IP
+# tcp      6 117 TIME_WAIT src=10.244.2.4 dst=10.96.142.17 sport=50412 dport=80 src=10.244.1.3 dst=10.244.2.4 sport=80 dport=50412 [ASSURED] mark=0 use=1
+```
+
+The first tuple is the original direction, client to ClusterIP; the second is the expected reply, from the chosen Pod back to the client, which is how the reply is un-DNATed. Delete the `node-debugger-` Pod afterwards.
+
+### 6. A NodePort
+
+```bash
+kubectl expose deployment web --name=web-np --type=NodePort --port=80 --target-port=http
+kubectl get svc web-np
+# NAME     TYPE       CLUSTER-IP     EXTERNAL-IP   PORT(S)        AGE
+# web-np   NodePort   10.96.88.203   <none>        80:31380/TCP   5s
+
+NODE_PORT=$(kubectl get svc web-np -o jsonpath='{.spec.ports[0].nodePort}')
+NODE_IP=$(kubectl get node ch17-worker2 -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+
+# Call one node's IP from another node. Any node works, even one without a web Pod.
+docker exec ch17-control-plane curl -s http://$NODE_IP:$NODE_PORT
+# web-6d9f7c8b5d-4hq9m
+```
+
+Calling from inside a kind node works on every platform, because the nodes share the `kind` Docker network. In iptables mode, `iptables-save` on a node now also shows a `KUBE-NODEPORTS` rule for your port and a `KUBE-EXT` chain.
+
+### 7. Make a Pod unready
+
+Pick one Pod and delete its `index.html`. nginx then answers `/` with 403 Forbidden, and the readiness probe fails.
+
+```bash
+POD=$(kubectl get pods -l app=web -o jsonpath='{.items[0].metadata.name}')
+kubectl exec $POD -- rm /usr/share/nginx/html/index.html
+sleep 10
+kubectl get pods -l app=web
+# NAME                   READY   STATUS    RESTARTS   AGE
+# web-6d9f7c8b5d-4hq9m   0/1     Running   0          6m
+# web-6d9f7c8b5d-r2lvt   1/1     Running   0          6m
+# web-6d9f7c8b5d-x7k2p   1/1     Running   0          6m
+
+kubectl get endpointslices -l kubernetes.io/service-name=web \
+  -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"\t"}{.conditions.ready}{"\n"}{end}'
+# web-6d9f7c8b5d-4hq9m   false
+# web-6d9f7c8b5d-r2lvt   true
+# web-6d9f7c8b5d-x7k2p   true
+```
+
+The Pod is still running and still listed, but `ready` is false. Rerun the `wget` loop from step 4: its name no longer appears, and in iptables mode the ladder is one `0.50000000000` rule plus the catch-all. Nothing restarted the container; a failing readiness probe only removes a Pod from traffic (Chapter 24).
+
+Put the file back, and the Pod returns within a few seconds:
+
+```bash
+kubectl exec $POD -- sh -c 'hostname > /usr/share/nginx/html/index.html'
+kubectl get pods -l app=web      # back to 1/1
+```
+
+### 8. Clean up
+
+```bash
+kind delete cluster --name ch17
+```
+
+### From addresses to names
+
+Step 4 also reached the Service by the short name `web`. Chapter 18 explains how that name became an address: CoreDNS, its records for each Service, and the search path in every Pod's `/etc/resolv.conf`.
+
+<Takeaway>
+A Service gives a changing set of Pods one stable virtual address. The API server allocates the ClusterIP, the EndpointSlice controller lists the ready Pods behind it, and kube-proxy on every node turns both into kernel rules that DNAT each new connection to one Pod, with conntrack carrying the rest of the connection and reversing the reply. NodePort and LoadBalancer add ways in from outside, traffic policies trade even load for client IPs, locality or stickiness, and headless Services hand the Pod list to DNS instead.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| Symptom or question | Likely cause | Check with |
+|---|---|---|
+| Service has no endpoints | Selector does not match the Pod labels, or no Pod is ready | `kubectl get endpointslices -l kubernetes.io/service-name=<svc>`, then compare `kubectl get svc <svc> -o jsonpath='{.spec.selector}'` with `kubectl get pods --show-labels` |
+| Endpoints listed, all `ready: false` | Readiness probes failing | `kubectl describe pod <pod>` (the Events and `Readiness` lines) |
+| `Connection refused` at once | No ready endpoints (kube-proxy installs a reject rule), or nothing listens on `targetPort` in the Pod | The EndpointSlice; `kubectl get svc <svc> -o yaml` for `targetPort`; compare with the port the app logs at start-up |
+| Connection times out | Wrong Service port, a NetworkPolicy dropping it, or a Pod network problem | `kubectl get svc <svc>` for ports; `kubectl get networkpolicy -A`; try the Pod IP directly |
+| Works on the Pod IP, not the ClusterIP | kube-proxy not running or not syncing on the client's node | `kubectl -n kube-system get pods -l k8s-app=kube-proxy -o wide`, then `kubectl -n kube-system logs <kube-proxy-pod>` |
+| `ping` to the ClusterIP fails | Expected in iptables and nftables modes | Test with `curl` or `wget` on the Service port |
+| Which kube-proxy mode a node uses | kube-proxy configuration | `curl -s localhost:10249/proxyMode` on the node |
+| The rules for one Service | Need to see the data plane | `sudo iptables-save -t nat \| grep '<ns>/<svc>'` or `sudo nft list table ip kube-proxy` |
+| Old Pods still get traffic after a selector switch | Long-lived connections stay on their Pod (conntrack) | `conntrack -L -d <cluster-ip>` on the client's node |
+| New connections dropped on a busy node | conntrack table full | `dmesg \| grep conntrack`; `sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max` |
+| App sees node IPs, not client IPs | `externalTrafficPolicy: Cluster` masquerades | `kubectl get svc <svc> -o jsonpath='{.spec.externalTrafficPolicy}'` |
+| NodePort answers on some nodes only | `externalTrafficPolicy: Local` and no Pod on the others | `kubectl get pods -o wide` against the nodes you tried |
+| `EXTERNAL-IP` stuck at `<pending>` | No controller provisions load balancers here, or it failed | `kubectl describe svc <svc>` (Events); the cloud or load balancer controller's logs |
+| One Pod gets far more traffic | Few long-lived connections, `sessionAffinity`, or `Local` with uneven Pods per node | Per-Pod metrics (Chapter 27); `kubectl get svc <svc> -o yaml` |
+
+### Check yourself
+
+1. A ClusterIP answers HTTP on port 80 but not `ping`. Explain why, in iptables mode, by describing what the rules match and where the ICMP packet goes. What changes in IPVS mode?
+2. A Service has `targetPort: http`. Two Pods behind it declare `http` as 8080 and 8443. Does this work, and why would you ever want it?
+3. A Pod fails its readiness probe. Walk through what changes in its EndpointSlice entry, in kube-proxy's rules and in traffic, and what does not change.
+4. In iptables mode, a Service with four endpoints has a `KUBE-SVC` chain. Write the four rules' probabilities, and explain why each endpoint still gets a quarter of new connections.
+5. Pod A on node-1 connects to a ClusterIP, and node-1's rules choose a Pod on node-2. Which node performs the DNAT, which node holds the conntrack entry, and why is no source NAT needed? When would it be needed?
+6. You switch a LoadBalancer Service to `externalTrafficPolicy: Local` to see client IPs. What stops the load balancer from sending traffic to nodes with no Pods, and what new problem should you watch for?

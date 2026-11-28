@@ -1,0 +1,70 @@
+<svg viewBox="0 0 720 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The Service web has the selector app=web. The EndpointSlice controller, part of kube-controller-manager, watches the Service and the Pods that match its selector and writes an EndpointSlice. The slice lists one entry per Pod with its address, node and conditions. web-a at 10.244.1.5 is running and ready: ready true, serving true. web-b at 10.244.2.7 is running but its readiness probe fails: ready false, serving false. web-c at 10.244.1.9 is shutting down but still answering: ready false, serving true, terminating true. kube-proxy sends new connections only to ready endpoints">
+	<defs>
+		<linearGradient id="ch17-es-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch17-es-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">SELECTOR IN, ENDPOINT LIST OUT</text>
+
+	<!-- Service -->
+	<rect x="20" y="40" width="210" height="84" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="34" y="64" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Service web</text>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="34" y="86">selector: app=web</text>
+		<text x="34" y="106">10.96.142.17:80</text>
+	</g>
+
+	<!-- Controller -->
+	<rect x="20" y="166" width="210" height="62" rx="10" fill="var(--dg-surface)" stroke="var(--dg-ink-2)" />
+	<text x="34" y="190" font-size="12.5" font-weight="700" fill="var(--dg-ink)">EndpointSlice controller</text>
+	<text x="34" y="210" class="mono" font-size="10.5" fill="var(--dg-ink-2)">in kube-controller-manager</text>
+	<line x1="125" y1="124" x2="125" y2="162" stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch17-es-arrow)" />
+	<text x="133" y="148" class="mono" font-size="10.5" fill="var(--dg-ink-2)">watches</text>
+	<polyline points="230,197 246,197 246,62 256,62" fill="none" stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch17-es-arrow)" />
+
+	<!-- Slice -->
+	<rect x="262" y="40" width="252" height="262" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<rect x="262" y="40" width="252" height="40" rx="10" fill="url(#ch17-es-grad)" />
+	<rect x="262" y="66" width="252" height="14" fill="url(#ch17-es-grad)" />
+	<text x="276" y="65" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">EndpointSlice web-8kz2p</text>
+
+	<rect x="274" y="92" width="228" height="62" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ok)" stroke-width="1.4" />
+	<rect x="274" y="164" width="228" height="62" rx="8" fill="var(--dg-bg)" stroke="var(--dg-warn)" stroke-width="1.4" />
+	<rect x="274" y="236" width="228" height="62" rx="8" fill="var(--dg-bg)" stroke="var(--dg-info)" stroke-width="1.4" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="286" y="111" font-weight="700">10.244.1.5</text>
+		<text x="286" y="128" fill="var(--dg-ok)">ready:true serving:true</text>
+		<text x="286" y="145" fill="var(--dg-ink-2)">terminating:false</text>
+		<text x="286" y="183" font-weight="700">10.244.2.7</text>
+		<text x="286" y="200" fill="var(--dg-warn)">ready:false serving:false</text>
+		<text x="286" y="217" fill="var(--dg-ink-2)">terminating:false</text>
+		<text x="286" y="255" font-weight="700">10.244.1.9</text>
+		<text x="286" y="272" fill="var(--dg-info)">ready:false serving:true</text>
+		<text x="286" y="289" fill="var(--dg-info)">terminating:true</text>
+	</g>
+
+	<!-- Pods -->
+	<g stroke="var(--dg-line)" stroke-width="1.4">
+		<line x1="502" y1="123" x2="548" y2="123" />
+		<line x1="502" y1="195" x2="548" y2="195" />
+		<line x1="502" y1="267" x2="548" y2="267" />
+	</g>
+	<rect x="548" y="92" width="152" height="62" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="548" y="164" width="152" height="62" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="548" y="236" width="152" height="62" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="562" y="116">Pod web-a</text>
+		<text x="562" y="188">Pod web-b</text>
+		<text x="562" y="260">Pod web-c</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="562" y="138">Running, 1/1</text>
+		<text x="562" y="210">probe failing</text>
+		<text x="562" y="282">shutting down</text>
+	</g>
+
+	<text x="20" y="262" class="mono" font-size="10.5" fill="var(--dg-ink-2)">kube-proxy reads the</text>
+	<text x="20" y="278" class="mono" font-size="10.5" fill="var(--dg-ink-2)">slice and sends new</text>
+	<text x="20" y="294" class="mono" font-size="10.5" fill="var(--dg-ink-2)">connections only to</text>
+	<text x="20" y="310" class="mono" font-size="10.5" fill="var(--dg-ok)" font-weight="700">ready endpoints</text>
+	<text x="262" y="332" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Each entry also carries nodeName, zone and a targetRef to its Pod.</text>
+</svg>

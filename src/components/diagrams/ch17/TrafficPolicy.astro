@@ -1,0 +1,71 @@
+<svg viewBox="0 0 720 325" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two panels compare externalTrafficPolicy. Left, Cluster: the load balancer sends traffic to any node. node-1 has no local Pod, so it forwards the packet to the Pod on node-2 and source-NATs it to its own address, so the Pod sees 192.168.1.11 instead of the client. Any node can take traffic, but there is an extra hop and the client IP is lost. Right, Local: node-1 has no local Pod, so its health check node port answers 503 and the load balancer stops sending to it. Traffic goes only to node-2, with no extra hop and no source NAT, so the Pod sees the client address 198.51.100.7. The client IP is kept, but load is split per node, not per Pod">
+	<defs>
+		<linearGradient id="ch17-tp-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch17-tp-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+		<marker id="ch17-tp-arrow-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-warn)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">EXTERNAL TRAFFIC: CLUSTER VERSUS LOCAL</text>
+
+	<!-- Panels -->
+	<rect x="20" y="32" width="330" height="280" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="370" y="32" width="330" height="280" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<g class="mono" font-size="11" font-weight="700">
+		<text x="36" y="54" fill="var(--dg-ink-2)">externalTrafficPolicy: Cluster</text>
+		<text x="386" y="54" fill="var(--dg-accent)">externalTrafficPolicy: Local</text>
+	</g>
+
+	<!-- LBs -->
+	<rect x="40" y="66" width="290" height="34" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<rect x="390" y="66" width="290" height="34" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<g text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="185" y="88">load balancer</text>
+		<text x="535" y="88">load balancer</text>
+	</g>
+
+	<!-- Nodes -->
+	<rect x="40" y="136" width="135" height="100" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="195" y="136" width="135" height="100" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="390" y="136" width="135" height="100" rx="8" fill="var(--dg-bg)" stroke="var(--dg-warn)" stroke-dasharray="5 4" />
+	<rect x="545" y="136" width="135" height="100" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<g class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">
+		<text x="50" y="154">node-1</text>
+		<text x="205" y="154">node-2</text>
+		<text x="400" y="154">node-1</text>
+		<text x="555" y="154">node-2</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="50" y="178">no local Pod</text>
+		<text x="400" y="178">no local Pod</text>
+		<text x="400" y="198" fill="var(--dg-warn)">health check 503</text>
+	</g>
+
+	<!-- Pods -->
+	<rect x="207" y="166" width="111" height="54" rx="8" fill="url(#ch17-tp-grad)" />
+	<rect x="557" y="166" width="111" height="54" rx="8" fill="url(#ch17-tp-grad)" />
+	<g text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="262" y="188" font-size="12.5" font-weight="700">Pod</text>
+		<text x="262" y="207" class="mono" font-size="10.5">10.244.2.7</text>
+		<text x="612" y="188" font-size="12.5" font-weight="700">Pod</text>
+		<text x="612" y="207" class="mono" font-size="10.5">10.244.2.7</text>
+	</g>
+
+	<!-- Arrows: Cluster -->
+	<g stroke="var(--dg-accent)" stroke-width="1.6" fill="none">
+		<line x1="150" y1="100" x2="150" y2="136" />
+		<line x1="262" y1="100" x2="262" y2="162" marker-end="url(#ch17-tp-arrow)" />
+		<line x1="612" y1="100" x2="612" y2="162" marker-end="url(#ch17-tp-arrow)" />
+	</g>
+	<polyline points="150,136 150,226 190,226 190,196 203,196" fill="none" stroke="var(--dg-warn)" stroke-width="1.6" marker-end="url(#ch17-tp-arrow-warn)" />
+	<text x="50" y="222" class="mono" font-size="10.5" fill="var(--dg-warn)">SNAT, hop</text>
+	<line x1="457" y1="100" x2="457" y2="136" stroke="var(--dg-warn)" stroke-width="1.4" stroke-dasharray="3 3" />
+
+	<!-- Notes -->
+	<g class="mono" font-size="10.5">
+		<text x="40" y="262" fill="var(--dg-ink-2)">Pod sees src 192.168.1.11 (node-1)</text>
+		<text x="40" y="282" fill="var(--dg-ok)">+ any node can take traffic</text>
+		<text x="40" y="300" fill="var(--dg-warn)">- extra hop, client IP lost</text>
+		<text x="390" y="262" fill="var(--dg-ink-2)">Pod sees src 198.51.100.7 (client)</text>
+		<text x="390" y="282" fill="var(--dg-ok)">+ client IP kept, no extra hop</text>
+		<text x="390" y="300" fill="var(--dg-warn)">- load split per node, not per Pod</text>
+	</g>
+</svg>
