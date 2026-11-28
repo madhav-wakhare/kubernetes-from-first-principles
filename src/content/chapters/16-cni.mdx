@@ -1,24 +1,865 @@
 ---
 title: "CNI Plugins"
-summary: "The small spec that lets you swap the whole network layer."
+summary: "A first-principles walkthrough of the Container Network Interface, the small contract between a container runtime and the program that wires up each Pod's network: what a plugin is, who runs it and with what input, how a Pod gets its IP from RunPodSandbox to status.podIP, how addresses are handed out, and how Flannel, Calico, Cilium and the cloud plugins differ, down to eBPF data planes. Written so that a NotReady node or a Pod stuck in ContainerCreating stops being a mystery and becomes a file, a binary or an agent you can check."
 chapter: 16
 duration: "2-3 hours"
 part: networking
-status: outline
 ---
 
-## What the kubelet asks a CNI plugin to do
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import CniContract from '../../components/diagrams/ch16/CniContract.astro';
+import PodStartPath from '../../components/diagrams/ch16/PodStartPath.astro';
+import PluginChain from '../../components/diagrams/ch16/PluginChain.astro';
+import IpamModels from '../../components/diagrams/ch16/IpamModels.astro';
+import IptablesVsEbpf from '../../components/diagrams/ch16/IptablesVsEbpf.astro';
+import CniDaemonSet from '../../components/diagrams/ch16/CniDaemonSet.astro';
 
-_To be written._
+## The Problem CNI Solves
 
-## IPAM: who hands out Pod IPs
+Chapter 15 described what a Pod network must do and the Linux pieces that do it: a network namespace per Pod, a veth pair, an address from the node's block, and routes or a tunnel to the other nodes. It left one question open. **Who** creates those pieces, at the moment a Pod starts, and how does that code fit into Kubernetes?
 
-_To be written._
+There are many valid network designs: a bridge with VXLAN, per-Pod routes announced over BGP, addresses taken from a cloud VPC, eBPF programs on every interface. There are also several runtimes: containerd and CRI-O on Kubernetes nodes, Podman and nerdctl outside it. If every runtime had to contain code for every design, adding either one would mean changing all the others.
 
-## Flannel, Calico, Cilium compared
+The **Container Network Interface (CNI)** removes that coupling. It is a small specification, a CNCF project, that defines one contract between two parties:
 
-_To be written._
+- the **runtime**, which knows when a network namespace has been created or is about to be destroyed, and
+- the **plugin**, which knows how to connect that namespace to a network.
 
-## eBPF data planes
+Any runtime that speaks CNI can use any plugin that speaks CNI.
 
-_To be written._
+<p class="analogy">CNI works like a wall socket standard. The power company does not care whether you plug in a kettle or a laptop, and the kettle does not care whether the power comes from wind or gas. Both sides agree on the shape of the plug and the voltage, and anything built to that standard works with everything else built to it.</p>
+
+### What the contract has to cover
+
+Strip the job down and the runtime needs only a handful of things from a network:
+
+| The runtime needs to say | The plugin needs to answer |
+|---|---|
+| "Here is a new network namespace; connect it" | Which interfaces it created and which IP addresses, routes and DNS settings it set |
+| "This namespace is going away; clean up" | Nothing, except success or failure |
+| "Is this namespace still wired the way you left it?" | Yes, or an error |
+| "Which versions of the contract do you speak?" | A list of versions |
+
+That is the whole interface. How the plugin chooses an address, whether it builds a bridge or a route, and what it talks to are the plugin's private business.
+
+#### Why a narrow contract is a deliberate design, not a detail
+
+Kubernetes adopted CNI because it was the **smallest** option. A small contract is easy to implement correctly everywhere and hard to outgrow. The cost is that CNI only covers attaching and detaching a Pod. Everything between those moments, such as routes to other nodes, NetworkPolicy and encryption, lives in the plugin's own agent (sec 9).
+
+<Takeaway>
+CNI is a small contract between a container runtime and a network plugin. It covers attaching a network namespace to a network, detaching it, checking it, and agreeing on a version. Because both sides depend only on the contract, you can change the network without changing Kubernetes or the runtime.
+</Takeaway>
+
+## The CNI Specification
+
+A **CNI plugin** is an **executable file**: not a library or a gRPC service, but a program on the node's disk that the runtime runs once per operation and that exits when it is done. That choice explains most of how CNI behaves.
+
+<Diagram caption="The runtime passes the operation in environment variables and the network config on stdin; the plugin answers with JSON on stdout">
+	<CniContract />
+</Diagram>
+
+### The input: environment variables
+
+The runtime tells the plugin **what to do and to which container** through environment variables:
+
+| Variable | What it holds | Example |
+|---|---|---|
+| `CNI_COMMAND` | The operation: `ADD`, `DEL`, `CHECK` or `VERSION` (spec 1.1.0 adds `GC` and `STATUS`) | `ADD` |
+| `CNI_CONTAINERID` | A unique ID for the container; on Kubernetes, the Pod sandbox ID | `7d1c0f3a92b4e...` |
+| `CNI_NETNS` | The path to the network namespace to configure | `/var/run/netns/cni-1a2b...` |
+| `CNI_IFNAME` | The interface name to create inside that namespace | `eth0` |
+| `CNI_ARGS` | Extra `KEY=value` pairs separated by semicolons; containerd and CRI-O pass the Pod's name and namespace here, as `K8S_POD_NAME` and `K8S_POD_NAMESPACE` | `IgnoreUnknown=1;K8S_POD_NAMESPACE=default;...` |
+| `CNI_PATH` | A list of directories to search for other plugins, such as an IPAM plugin | `/opt/cni/bin` |
+
+### The input: the network config on stdin
+
+The runtime writes a JSON **network configuration** to the plugin's standard input. Three fields are common to every plugin: `cniVersion` (which version of the spec this config is written for), `name` (the network's name) and `type` (the plugin's file name, which the runtime looks for in `CNI_PATH`). Every other field belongs to the plugin. A config for the reference `bridge` plugin looks like this:
+
+```json
+{
+  "cniVersion": "1.0.0",
+  "name": "demo",
+  "type": "bridge",
+  "bridge": "demo0",
+  "isGateway": true,
+  "ipam": {
+    "type": "host-local",
+    "ranges": [[{ "subnet": "10.99.0.0/24" }]],
+    "routes": [{ "dst": "0.0.0.0/0" }]
+  }
+}
+```
+
+The `ipam` block is a config for **another** plugin. The bridge plugin does not choose addresses itself: it runs the plugin named in `ipam.type`, found through `CNI_PATH`, and uses the address it returns (sec 6).
+
+### The output: a result on stdout
+
+On a successful `ADD`, the plugin prints a JSON **result** and exits with status 0. The result lists:
+
+- **`interfaces`**: every interface the plugin created or touched, with its MAC address, and a `sandbox` field (the namespace path) for those inside the container.
+- **`ips`**: each address assigned, with its gateway and an index into `interfaces` that says which interface carries it.
+- **`routes`**: routes the plugin set inside the namespace.
+- **`dns`**: nameservers and search domains the plugin suggests. On Kubernetes this is usually empty, because the kubelet writes the Pod's `resolv.conf` itself (Chapter 18).
+
+On failure the plugin prints an error object with a numeric `code`, a `msg` and optional `details`, and exits with a non-zero status. On Kubernetes, that error ends up as the text of a `FailedCreatePodSandBox` event.
+
+### The four main operations
+
+| Operation | When the runtime calls it | What the plugin must do |
+|---|---|---|
+| **ADD** | After creating the network namespace, before starting containers in it | Create the interface, assign addresses, set routes, return the result |
+| **DEL** | When the sandbox is being torn down | Release everything ADD created, including the IP address; succeed even if some of it is already gone |
+| **CHECK** | Whenever the runtime wants to confirm the network is still as ADD left it | Compare the current state with the previous result; return an error if they differ |
+| **VERSION** | At any time | Print the spec versions it supports |
+
+Spec **1.1.0** adds **GC**, which tells a plugin which attachments are still valid so it can clean up the rest, and **STATUS**, which lets a plugin report whether it is ready for ADD. Runtime support for both is newer, so do not assume your runtime calls them.
+
+### Versions
+
+The `cniVersion` field is how both sides agree on the shape of the config and the result. Versions you will see in real files include `0.3.1`, `0.4.0` (which added CHECK), `1.0.0` and `1.1.0`. A plugin binary usually supports several at once. Old versions in config files are common and harmless, because every runtime understands them.
+
+<Callout title="Rule of thumb: the plugin is stateless, the node is not">
+A plugin process remembers nothing between calls. Its state, such as which addresses are taken, lives on disk (host-local writes a file per address) or in a long-running agent (Calico, Cilium). When a plugin misbehaves, look at that state, not only at the binary.
+</Callout>
+
+<Takeaway>
+A CNI plugin is an executable. The runtime runs it with `CNI_*` environment variables and a JSON network config on stdin, and reads a JSON result (interfaces, IPs, routes, DNS) or an error from stdout. ADD, DEL, CHECK and VERSION are the core operations; `cniVersion` keeps both sides on the same format.
+</Takeaway>
+
+## Config Files, Binaries and Plugin Chains
+
+A runtime needs two things on disk to use CNI: the plugin programs and a config that says which of them to run. By convention they live in two directories.
+
+| Path | Holds | Who writes it |
+|---|---|---|
+| `/opt/cni/bin/` | Plugin executables: `bridge`, `host-local`, `portmap`, `calico`, `cilium-cni` and so on | The OS package, the node image, or the network plugin's installer (sec 9) |
+| `/etc/cni/net.d/` | Network config files ending in `.conf`, `.conflist` or `.json` | Usually the network plugin's agent, when it starts on the node |
+
+Both are runtime settings, not part of the spec: containerd and CRI-O each have a CNI section in their config file where they can be changed. The defaults above are what you will find on most nodes.
+
+### Which config wins
+
+containerd and CRI-O read the config directory and, by default, use the **first file in lexical order**. That is why config files have numeric prefixes: `05-cilium.conflist` sorts before `10-calico.conflist`, which sorts before `10-flannel.conflist`. A leftover file from an old plugin can quietly win over the one you meant. Both runtimes also watch the directory, so a config that appears after the runtime started is picked up without a restart.
+
+### The conflist: one network, several plugins
+
+A single plugin rarely does everything a Pod needs. The main plugin creates the interface and address, but Kubernetes also expects `hostPort` to work and may ask for bandwidth limits. Rather than building all of that into every main plugin, CNI lets you **chain** plugins. A **`.conflist`** file describes one network as an ordered list:
+
+```json
+{
+  "cniVersion": "1.0.0",
+  "name": "mynet",
+  "plugins": [
+    {
+      "type": "ptp",
+      "ipam": {
+        "type": "host-local",
+        "ranges": [[{ "subnet": "10.244.1.0/24" }]],
+        "routes": [{ "dst": "0.0.0.0/0" }]
+      }
+    },
+    { "type": "portmap", "capabilities": { "portMappings": true } },
+    { "type": "bandwidth", "capabilities": { "bandwidth": true } }
+  ]
+}
+```
+
+<Diagram caption="A conflist runs its plugins in order on ADD, passing each one the result so far, and in reverse on DEL">
+	<PluginChain />
+</Diagram>
+
+On **ADD**, the runtime runs the plugins in order. For each one it builds a config from that plugin's entry, adds the network's `name` and `cniVersion`, and, from the second plugin on, adds a **`prevResult`** field holding the result returned by the previous plugin. Each plugin can read what came before, add to it, and pass it on. The last plugin's result is the network's result. On **DEL**, the runtime runs the list **in reverse**, so the main plugin, which owns the interface and the address, cleans up last.
+
+### Capabilities and runtime config
+
+How does `portmap` know which ports to open? The Pod spec says `hostPort: 8080`, but the plugin never sees the Pod spec. The answer is **capabilities**. A plugin entry declares the capabilities it supports, such as `"portMappings": true`, and the runtime then adds a `runtimeConfig` block to that plugin's input with the matching data: here, the list of host ports from the Pod's containers. The bandwidth plugin works the same way, fed from the Pod annotations `kubernetes.io/ingress-bandwidth` and `kubernetes.io/egress-bandwidth`. A plugin that does not declare a capability is never sent that data.
+
+### The reference plugins
+
+The CNI project maintains a set of **reference plugins** in the `containernetworking/plugins` repository. Most production plugins reuse some of them, so they are worth recognising:
+
+| Kind | Plugins | What they do |
+|---|---|---|
+| **Main (interface)** | `bridge`, `ptp`, `macvlan`, `ipvlan`, `vlan`, `host-device`, `loopback` | Create an interface in the namespace and connect it to the host in one particular way |
+| **IPAM** | `host-local`, `static`, `dhcp` | Choose an address and return it; never touch interfaces |
+| **Meta (chained)** | `portmap`, `bandwidth`, `tuning`, `firewall`, `sbr` | Add something to an interface another plugin created: host ports, rate limits, sysctls, firewall rules, source-based routing |
+
+`bridge` is the design from Chapter 15, sec 3 with a `cni0`-style bridge; `ptp` is the routed point-to-point design, a veth pair and a host route per Pod, which is what kindnet uses.
+
+<Callout title="Trap: two configs, one winner" kind="warn">
+After replacing a network plugin, delete the old plugin's file from <code>/etc/cni/net.d</code> on every node. If it sorts first, the runtime keeps using the old plugin for new Pods while the new agent runs happily. Look for Pods with addresses from the old range, or <code>FailedCreatePodSandBox</code> errors naming a plugin you thought you had removed.
+</Callout>
+
+<Takeaway>
+Plugin binaries live in `/opt/cni/bin` and network configs in `/etc/cni/net.d`, where the first file in lexical order wins. A `.conflist` chains plugins: a main plugin with its IPAM, then meta plugins such as `portmap` and `bandwidth`, each receiving the previous result as `prevResult`. DEL runs the chain in reverse.
+</Takeaway>
+
+## Run a Plugin by Hand
+
+To see that a plugin is just a program, run one with no runtime and no Kubernetes. You need a Linux machine or VM with root, the reference `bridge` and `host-local` plugins, and the config from sec 2.
+
+### Get the plugins
+
+Distributions often package the reference plugins (as `containernetworking-plugins`), sometimes outside `/opt/cni/bin`. The release tarball puts them in the usual place; take the current version from the project's GitHub releases page.
+
+```bash
+VERSION=v1.x.y    # replace with the current release from github.com/containernetworking/plugins/releases
+ARCH=amd64        # or arm64
+sudo mkdir -p /opt/cni/bin
+curl -sL "https://github.com/containernetworking/plugins/releases/download/${VERSION}/cni-plugins-linux-${ARCH}-${VERSION}.tgz" \
+  | sudo tar -xz -C /opt/cni/bin
+ls /opt/cni/bin
+# bandwidth  bridge  ...  host-local  ...  loopback  ...  portmap  ptp  ...  tuning  ...
+```
+
+### ADD, by hand
+
+Create a namespace to stand in for a Pod sandbox, save the config, and call the plugin exactly as a runtime would:
+
+<CodeTabs labels={['ADD', 'Check the result', 'DEL']}>
+
+```bash
+sudo ip netns add demo
+
+cat > demo.conf <<'EOF'
+{
+  "cniVersion": "1.0.0",
+  "name": "demo",
+  "type": "bridge",
+  "bridge": "demo0",
+  "isGateway": true,
+  "ipam": {
+    "type": "host-local",
+    "ranges": [[{ "subnet": "10.99.0.0/24" }]],
+    "routes": [{ "dst": "0.0.0.0/0" }]
+  }
+}
+EOF
+
+sudo CNI_COMMAND=ADD CNI_CONTAINERID=demo-1 CNI_NETNS=/var/run/netns/demo \
+     CNI_IFNAME=eth0 CNI_PATH=/opt/cni/bin \
+     /opt/cni/bin/bridge < demo.conf
+# Output (trimmed; MAC addresses and the veth name will differ):
+# {
+#     "cniVersion": "1.0.0",
+#     "interfaces": [
+#         { "name": "demo0", "mac": "..." },
+#         { "name": "veth4f2c1a9b", "mac": "..." },
+#         { "name": "eth0", "mac": "...", "sandbox": "/var/run/netns/demo" }
+#     ],
+#     "ips": [
+#         { "interface": 2, "address": "10.99.0.2/24", "gateway": "10.99.0.1" }
+#     ],
+#     "routes": [ { "dst": "0.0.0.0/0" } ],
+#     "dns": {}
+# }
+```
+
+```bash
+# Inside the "Pod": eth0 with the address from the result, and a default route.
+sudo ip netns exec demo ip -brief addr
+# lo               DOWN
+# eth0@if7         UP             10.99.0.2/24 ...
+sudo ip netns exec demo ip route
+# default via 10.99.0.1 dev eth0
+# 10.99.0.0/24 dev eth0 proto kernel scope link src 10.99.0.2
+
+# On the host: the bridge holds the gateway address; the veth is plugged into it.
+ip -brief addr show demo0
+# demo0            UP             10.99.0.1/24 ...
+ip -brief link show master demo0
+# veth4f2c1a9b@if2 UP             ...
+
+# host-local's memory: one file per address in use.
+sudo ls /var/lib/cni/networks/demo/
+# 10.99.0.2  last_reserved_ip.0  lock
+sudo ip netns exec demo ping -c1 10.99.0.1
+# 64 bytes from 10.99.0.1: icmp_seq=1 ttl=64 time=0.05 ms
+```
+
+```bash
+# Same environment, same config, different command. No output on success.
+sudo CNI_COMMAND=DEL CNI_CONTAINERID=demo-1 CNI_NETNS=/var/run/netns/demo \
+     CNI_IFNAME=eth0 CNI_PATH=/opt/cni/bin \
+     /opt/cni/bin/bridge < demo.conf; echo "exit=$?"
+# exit=0
+
+# The address is released and the veth is gone. Run DEL again:
+sudo CNI_COMMAND=DEL CNI_CONTAINERID=demo-1 CNI_NETNS=/var/run/netns/demo \
+     CNI_IFNAME=eth0 CNI_PATH=/opt/cni/bin \
+     /opt/cni/bin/bridge < demo.conf; echo "exit=$?"
+# exit=0     <- nothing left to delete, and still a success
+
+# DEL leaves the shared bridge alone; remove it and the namespace yourself.
+sudo ip link del demo0
+sudo ip netns del demo
+```
+
+</CodeTabs>
+
+Read the ADD output against Chapter 15. The bridge plugin created the bridge `demo0` and, because `isGateway` is true, gave it the gateway address. It created a veth pair, moved one end into the namespace as `eth0` and plugged the other into the bridge. It ran `host-local`, which picked `10.99.0.2` and wrote a file to remember it. Then it set the address and a default route via the gateway inside the namespace. (Index 2 in `ips` points at the third entry in `interfaces`, `eth0`.) Everything you built by hand in Chapter 15, sec 4, one program just did from a JSON file.
+
+Notice `lo` is still DOWN. The bridge plugin only configures the interface it was asked for; runtimes bring up loopback separately (containerd has done it with the reference `loopback` plugin).
+
+You can also ask any plugin what it speaks:
+
+```bash
+echo '{"cniVersion": "1.0.0"}' | CNI_COMMAND=VERSION /opt/cni/bin/bridge
+# {"cniVersion":"1.0.0","supportedVersions":["0.1.0","0.2.0","0.3.0","0.3.1","0.4.0","1.0.0",...]}
+```
+
+The CNI project also ships `cnitool`, which runs a whole configured chain for you, but raw environment variables show exactly what containerd and CRI-O do.
+
+<Takeaway>
+A plugin is a program you can run yourself: set the `CNI_*` variables, pipe in the config, and read the result. The reference bridge plugin with host-local IPAM builds the same bridge, veth pair, address and route as Chapter 15's hand-built network, and DEL undoes it and succeeds even when there is nothing left to undo.
+</Takeaway>
+
+## From kubelet to Pod IP
+
+Now place the plugin inside Kubernetes. To be precise about who does what: **the kubelet never runs a CNI plugin**. It asks the container runtime for a Pod sandbox over the CRI (Chapter 04), and the runtime runs the plugins. In containerd that is the job of its CRI plugin, through a library called go-cni built on the CNI project's libcni; CRI-O does the same with its own library. The kubelet only learns the result.
+
+Before Kubernetes 1.24, the kubelet's built-in Docker support (dockershim) ran CNI plugins itself, configured by flags such as `--network-plugin=cni` and `--cni-conf-dir`. Those flags went away with dockershim; an old guide that tells you to set them describes a kubelet that no longer exists.
+
+<Diagram caption="Who calls whom when a Pod starts: the kubelet talks only to the runtime, and the runtime runs the plugins">
+	<PodStartPath />
+</Diagram>
+
+### The call path, step by step
+
+<Steps>
+
+1. **The kubelet calls `RunPodSandbox`.** It passes the Pod's name, namespace, UID, DNS settings, port mappings and annotations to containerd or CRI-O (Chapter 11, sec 5, step 4).
+2. **The runtime creates the network namespace,** pinned by a bind mount under `/var/run/netns/` with a name like `cni-1a2b3c4d-...`, so it exists before any process runs in it.
+3. **The runtime loads the network config.** It takes the first file in `/etc/cni/net.d` (sec 3) and parses it into a list of plugins.
+4. **The runtime runs each plugin with `CNI_COMMAND=ADD`.** `CNI_CONTAINERID` is the sandbox ID, `CNI_NETNS` is the path from step 2, `CNI_IFNAME` is `eth0`, and `CNI_ARGS` carries the Pod's name and namespace. Host ports and bandwidth annotations go into `runtimeConfig` for plugins that declared those capabilities.
+5. **The main plugin wires the namespace and calls IPAM.** It creates the veth pair (or whatever its design uses), asks its IPAM plugin or its agent for an address, sets the address and routes inside the namespace, and prints its result. Meta plugins then add their part.
+6. **The runtime keeps the result.** It records the Pod's IPs (libcni also caches the result on disk for a later DEL), starts the pause container and returns a sandbox ID.
+7. **The kubelet reads the IP.** It calls `PodSandboxStatus`, which returns the sandbox's IP addresses, and writes them to the Pod's `status.podIP` and `status.podIPs`. Then it goes on to pull images and start containers.
+
+</Steps>
+
+Teardown is the same path backwards. When the Pod is deleted, or its sandbox must be rebuilt, the kubelet calls `StopPodSandbox`. The runtime runs the chain with `CNI_COMMAND=DEL` in reverse order, then removes the namespace.
+
+### Why DEL must be idempotent
+
+DEL is called in messy situations. The node may have rebooted, so the namespace is already gone. ADD may have failed halfway, after creating a veth but before getting an address, and the runtime calls DEL to clean up. The runtime may call DEL again because it cannot tell whether the last attempt worked.
+
+So the spec asks that DEL **succeed whenever the end state is "nothing left"**, even if the plugin finds nothing to delete. A plugin that returns an error on a missing veth or an already-released address would leave the runtime unable to finish removing the sandbox, and the Pod stuck in `Terminating`. Worse, a plugin that fails to release an address on DEL leaks it: host-local's file for that IP stays on disk, and over time the node's block fills with addresses nobody uses.
+
+### What happens when there is no network config
+
+On a fresh kubeadm cluster, or a kind cluster created without its default plugin, `/etc/cni/net.d` is empty. The runtime reports this to the kubelet through the CRI `Status` call, which includes a **NetworkReady** condition. The kubelet then marks the node **NotReady**:
+
+```bash
+kubectl get nodes
+# NAME            STATUS     ROLES           AGE   VERSION
+# bare-worker     NotReady   <none>          60s   ...
+
+kubectl describe node bare-worker | grep -i 'network'
+#   Ready   False ... KubeletNotReady   container runtime network not ready:
+#   NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error:
+#   cni plugin not initialized
+```
+
+The wording varies between runtimes and versions, but **"network plugin is not ready"** and **"cni plugin not initialized"** mean the same thing: no usable network config. The node is tainted `node.kubernetes.io/not-ready`, so ordinary Pods are not scheduled there and CoreDNS sits in `Pending`. Pods with `hostNetwork: true` that tolerate the taint still run, because they need no CNI. That is how a network plugin's own agent gets onto a node with no network yet (sec 9).
+
+### What a failed ADD looks like
+
+If a config exists but ADD fails, the node is Ready but the Pod is stuck in `ContainerCreating`, and the error from the plugin appears in the Pod's events. A classic example from Calico, when its node agent is not running on that node:
+
+```text
+Warning  FailedCreatePodSandBox  kubelet  Failed to create pod sandbox: rpc error: ...
+  failed to setup network for sandbox "9c1e...": plugin type="calico" failed (add):
+  stat /var/lib/calico/nodename: no such file or directory: check that the calico/node
+  container is running and has mounted /var/lib/calico/
+```
+
+The message names the plugin type and the operation. The binary was found and ran, so the config and `/opt/cni/bin` are fine; the problem is the agent the plugin depends on.
+
+<Callout title="Rule of thumb: NotReady node or stuck Pod?" kind="ok">
+A <strong>NotReady node</strong> with a network message means the runtime found no usable config: look in <code>/etc/cni/net.d</code> and at the plugin's DaemonSet. A <strong>Ready node</strong> with Pods stuck in <code>ContainerCreating</code> and <code>FailedCreatePodSandBox</code> means a config exists but ADD fails: read the event, then the plugin agent's logs on that node, then <code>journalctl -u containerd</code> (or <code>crio</code>).
+</Callout>
+
+<Takeaway>
+The kubelet calls `RunPodSandbox`; the runtime creates the namespace and runs the plugins from the first config in `/etc/cni/net.d` with ADD; the kubelet reads the resulting IP through `PodSandboxStatus` into `status.podIP`. DEL runs on teardown and must succeed even when nothing is left. No config means a NotReady node; a failing ADD means a Pod stuck in `ContainerCreating`.
+</Takeaway>
+
+## IPAM: Who Hands Out Pod IPs
+
+**IP address management (IPAM)** is the part of a network plugin that decides which address a new Pod gets and records that it is taken. CNI separates it from interface wiring on purpose: the same `bridge` plugin can get addresses from a local file, a DHCP server or a static list, depending only on `ipam.type`.
+
+### The IPAM plugin interface
+
+An IPAM plugin is called exactly like a main plugin, with the same environment and config, but touches no interfaces. On ADD it returns only `ips` and `routes`; on DEL it releases the address held for that container ID and interface. Plugins with agents keep the split: Calico ships a separate `calico-ipam` binary, and Cilium's plugin asks the local agent for an address.
+
+<Diagram caption="Three models: a fixed block per node, small blocks claimed from a shared pool, or real addresses from the cloud network">
+	<IpamModels />
+</Diagram>
+
+### 1. A fixed range per node: host-local
+
+**host-local** is the simplest IPAM, and the one you ran by hand in sec 4. It is given a range, picks the next free address in it, and stores each allocation as a file named after the address, under `/var/lib/cni/networks/<network-name>/` by default. A lock file keeps two simultaneous ADDs from picking the same address.
+
+host-local knows nothing about other nodes. It is only safe cluster-wide because every node's range is different, which is what `node.spec.podCIDR` (Chapter 15, sec 5) provides: a node agent reads its Node's `spec.podCIDR` and writes it into the config's `ranges`. kindnet works this way. Flannel's daemon writes the node's subnet to `/run/flannel/subnet.env`, and the `flannel` CNI plugin reads it and **delegates** to the reference `bridge` plugin with host-local, so a Flannel Pod is wired by the same code you just ran.
+
+The weakness is rigidity. Every node gets the same size block whether it runs 3 Pods or 100, and the size is set when the cluster is created.
+
+### 2. Cluster-wide pools and blocks: Calico and Cilium
+
+**Calico IPAM** ignores `spec.podCIDR` by default. You define **IP pools** (`IPPool` resources; `192.168.0.0/16` in Calico's default install), and Calico cuts each pool into small **blocks**, `/26` by default for IPv4 (64 addresses). A node that needs an address and has no block with room claims a new block, which gets an **affinity** to that node. A busy node ends up with several blocks and a quiet one with one. Routes are announced per block, not per Pod. Because pools are cluster resources, you can add one later, or assign pools per namespace or node, without rebuilding. `calicoctl ipam show --show-blocks` shows what is in use.
+
+**Cilium** offers several IPAM modes, chosen at install time. The two you will meet first:
+
+| Cilium IPAM mode | Where each node's range comes from | When it fits |
+|---|---|---|
+| **cluster-pool** | The Cilium operator gives each node one or more CIDRs from a cluster pool you configure, and records them in that node's `CiliumNode` object | The default in Cilium's Helm chart; Cilium owns address planning |
+| **kubernetes** | The node's `spec.podCIDR`, set by kube-controller-manager | The cluster already allocates node CIDRs and you want Cilium to follow them |
+
+Cilium also has cloud modes (such as AWS ENI and Azure) and a multi-pool mode. In every mode the CNI binary is thin: it asks the local Cilium agent for an address.
+
+### 3. Addresses from the cloud network
+
+Cloud plugins hand out addresses from the cloud network itself. The **Amazon VPC CNI** keeps secondary IP addresses (or prefixes) attached to each node's elastic network interfaces, and its local daemon, `ipamd`, gives one to each new Pod. The Pod's IP is a real VPC address, but every Pod uses an address from your subnets, and each instance type can hold only so many. Chapter 33 takes this model apart.
+
+### Running out of addresses
+
+IP exhaustion is a real failure, and it looks different in each model:
+
+| Model | What runs out | What you see |
+|---|---|---|
+| **host-local, per-node block** | The node's block, or the cluster range has no block left for a new node | ADD fails with an error like `no IP addresses available in range set`; a new node gets no `podCIDR` |
+| **Pool blocks** | The pool has no free blocks and no free addresses to borrow | ADD fails with an IPAM error in the event; add a pool |
+| **Cloud IPs** | Subnet addresses, or the node's ENI capacity | Pods stuck in `ContainerCreating`; on EKS, Chapter 40 covers this in depth |
+
+Leaked addresses cause the same symptoms with plenty of real capacity. If a node says its block is full while it runs a handful of Pods, compare the allocations IPAM holds with the Pods that exist: a DEL that did not release, or a crash in the middle of many deletions, leaves orphans. Spec 1.1.0's GC operation exists to make this cleanup part of the contract.
+
+<Callout title="Rule of thumb: decide who owns address planning" kind="ok">
+Either kube-controller-manager owns it (<code>--allocate-node-cidrs</code>, one block per node, host-local or Cilium's kubernetes mode) or the plugin does (Calico pools, Cilium cluster-pool, cloud IPAM). Mixing them leaves <code>spec.podCIDR</code> set to one range while Pods get addresses from another, which confuses every tool and person that reads it.
+</Callout>
+
+<Takeaway>
+IPAM picks a Pod's address and remembers it. host-local hands out addresses from a fixed per-node range, usually `node.spec.podCIDR`. Calico and Cilium manage cluster-wide pools and give nodes blocks as they need them. Cloud plugins hand out real VPC addresses. Every model can run out, and a DEL that does not release leaks addresses.
+</Takeaway>
+
+## The Plugin Landscape
+
+Every plugin here implements the contract from sec 2. They differ in everything around it: how packets cross nodes (Chapter 15, sec 6), IPAM (sec 6), NetworkPolicy (Chapter 20), kube-proxy replacement (Chapter 17), observability and encryption.
+
+### Flannel
+
+**Flannel** is the simplest widely used plugin. Its daemon, `flanneld`, takes the node's subnet from `spec.podCIDR` and connects nodes with a **backend**: **VXLAN** (the default), **host-gw** (plain routes, for nodes on one layer 2 segment), or others such as WireGuard. Pods sit on a `cni0` bridge. Flannel does **not** enforce NetworkPolicy: the objects are accepted by the API server and silently ignored. **Canal** pairs Flannel's networking with Calico's policy enforcement for this reason.
+
+### Calico
+
+**Calico** (from Tigera) is built around routing. On each node, the `calico-node` agent programs a route per Pod (no bridge; the routed design from Chapter 15, sec 3) and, in its classic mode, runs a **BGP** daemon that announces the node's blocks to other nodes or to the data centre's routers. Where the network will not carry Pod routes, it can encapsulate with **IP-in-IP** or **VXLAN**, either always or only when crossing subnets. Calico's data plane can be standard Linux **iptables**, an **eBPF** data plane that can also replace kube-proxy, and in recent versions **nftables**. It enforces Kubernetes **NetworkPolicy** and adds its own policy resources, `NetworkPolicy` and `GlobalNetworkPolicy` in its `projectcalico.org/v3` API, with features such as ordered rules, explicit deny and cluster-wide policies. It also supports WireGuard encryption between nodes.
+
+### Cilium
+
+**Cilium** was built on **eBPF** from the start (sec 8). Its agent loads eBPF programs onto network interfaces and keeps eBPF maps current, so forwarding, load balancing and policy happen in those programs rather than in iptables. Between nodes it uses a tunnel (VXLAN by default, or Geneve) or native routing, optionally with BGP. Its notable features:
+
+- **kube-proxy replacement.** Cilium can implement Services itself in eBPF, so kube-proxy is not needed (Chapter 17).
+- **Identity-based policy.** Cilium gives every distinct set of Pod labels a numeric **security identity** and enforces policy by identity rather than by IP address. Besides standard NetworkPolicy it has `CiliumNetworkPolicy` and `CiliumClusterwideNetworkPolicy`, which can also express layer 7 rules, such as allowing only certain HTTP paths (Chapter 20).
+- **Hubble.** An observability layer that records network flows as the eBPF programs see them, with verdicts, so you can ask "which Pods talked to which, and was it allowed or dropped".
+- **Encryption.** Optional transparent encryption between nodes with **WireGuard** or **IPsec**.
+
+### kindnet
+
+**kindnet** is kind's small default plugin. A `kindnetd` DaemonSet writes a conflist with the routed design, host-local IPAM fed from `spec.podCIDR` and `portmap`, and adds a route to every other node's block (Chapter 15, sec 10). It is meant for test clusters. For NetworkPolicy labs, install Calico or Cilium instead (sec 10).
+
+### Cloud plugins
+
+Managed services ship plugins tied into the provider's network. The **Amazon VPC CNI** (DaemonSet `aws-node`) gives Pods VPC addresses, and recent versions can enforce NetworkPolicy with an eBPF-based agent (Chapter 33). **Azure CNI** gives Pods virtual network addresses, with an overlay variant and a Cilium-powered option. **GKE** uses VPC-native Pod ranges, and its **Dataplane V2** is built on Cilium.
+
+### Meta-plugins: Multus
+
+Some workloads, such as telecoms network functions, need several interfaces per Pod. **Multus** is a **meta-plugin**: the runtime calls Multus, which calls the default plugin for `eth0` and further plugins for extra interfaces, described by `NetworkAttachmentDefinition` resources and requested with the Pod annotation `k8s.v1.cni.cncf.io/networks`.
+
+### Side by side
+
+| | Flannel | Calico | Cilium | kindnet | Amazon VPC CNI |
+|---|---|---|---|---|---|
+| **Between nodes** | VXLAN or host-gw | BGP routes, or IP-in-IP / VXLAN | VXLAN / Geneve tunnel, or native routing | Routes (one L2 segment) | VPC routing, Pods have VPC IPs |
+| **Inside a node** | Bridge (`cni0`) | Per-Pod routes | eBPF programs on each veth | Per-Pod routes | Per-Pod routes |
+| **IPAM** | host-local from `podCIDR` | Calico pools and blocks | cluster-pool, kubernetes, cloud modes | host-local from `podCIDR` | VPC secondary IPs or prefixes |
+| **Data plane** | Kernel routing and VXLAN | iptables, eBPF or nftables | eBPF | Kernel routing | Kernel routing |
+| **NetworkPolicy** | No | Yes, plus own CRDs | Yes, plus own CRDs with L7 | Use another plugin for policy | Yes, in recent versions |
+| **Replaces kube-proxy** | No | Yes, in eBPF mode | Yes | No | No |
+| **Encryption** | WireGuard backend | WireGuard | WireGuard or IPsec | No | Not part of the plugin |
+| **Typical home** | Small or simple clusters | On-premises, mixed, large clusters | Clusters that want eBPF, policy and visibility | kind | EKS |
+
+<Callout title="Trap: a NetworkPolicy that does nothing" kind="warn">
+The API server stores NetworkPolicy objects whatever plugin you run. If the plugin does not enforce them, there is no error and no warning: traffic simply keeps flowing. Before you rely on a policy, confirm that your plugin enforces it, and test it with a Pod that should be blocked (Chapter 20).
+</Callout>
+
+<Takeaway>
+All plugins implement the same CNI contract and differ in what surrounds it. Flannel is a simple overlay without policy. Calico routes with BGP or encapsulates, enforces policy with iptables, eBPF or nftables, and adds its own policy resources. Cilium is eBPF throughout, with kube-proxy replacement, identity-based policy, Hubble and optional encryption. kindnet is for kind, cloud plugins tie Pods to the provider's network, and Multus lets one Pod join several networks.
+</Takeaway>
+
+## eBPF Data Planes
+
+Two of the plugins above can run an **eBPF data plane**. This section builds the idea from first principles: what eBPF is, why it beats long rule lists, and what it costs.
+
+### What eBPF is
+
+**eBPF** is a facility in the Linux kernel for running **small programs inside the kernel**, attached to **hooks**: points where the kernel hands an event to any attached program. Before the kernel accepts a program, a **verifier** checks it: every loop must end, every memory access must be in bounds, and only approved kernel helper functions may be called. Programs that pass are compiled to native machine code and run at the hook on every event.
+
+For networking, the important hooks are:
+
+- **tc (traffic control)**, on the ingress and egress path of any interface, including a Pod's host-side veth. A program here sees every packet entering or leaving the Pod and can pass, drop, rewrite or redirect it.
+- **XDP (eXpress Data Path)**, where a packet first reaches a network driver, used for very fast filtering and load balancing on a node's physical interface.
+- **Socket and cgroup hooks**, which run when a process calls `connect()` or `sendmsg()`. A program here can change the destination before a packet exists, which is how Cilium can pick a Service backend at connect time.
+
+Programs keep state in **eBPF maps**: kernel data structures (hash tables, arrays, longest-prefix-match tables and more) that a user-space agent can update at any time. The agent, such as `cilium-agent` or Calico's Felix, watches the API server and writes into maps; the programs read them on every packet.
+
+### Why it can replace long iptables chains
+
+iptables, which kube-proxy uses by default and many plugins use for policy, stores rules as **ordered lists** in chains. A packet is compared with each rule in turn until one matches. With thousands of Services, a packet to the last one is compared with thousands of rules first. Updating is costly too: changing one rule usually means writing out a whole table.
+
+<Diagram caption="iptables compares a packet with rules one by one; an eBPF program does one lookup in a hash map">
+	<IptablesVsEbpf />
+</Diagram>
+
+An eBPF data plane stores the same information as **map entries keyed by what you look up**. The program builds a key from the packet, such as destination IP, port and protocol, and does **one hash lookup**. The cost stays roughly the same whether the map holds ten entries or ten thousand, and changing one Service changes one entry. The same idea applies to policy: Cilium looks up "may identity A talk to identity B on port 443" in a policy map, rather than walking a chain of IP-based rules.
+
+### What it changes for Services and policy
+
+- **Services.** Translating a Service IP to a Pod IP can happen in the program at the veth or at `connect()` time, instead of in kube-proxy's rules, so Cilium, and Calico in eBPF mode, can replace kube-proxy entirely. Chapter 17 explains what is being replaced.
+- **Policy.** Policy decisions become map lookups at the Pod's interface, and the program that drops a packet can report why. Chapter 20 covers NetworkPolicy enforcement.
+
+### The trade-offs
+
+| Trade-off | What it means for you |
+|---|---|
+| **Kernel version** | eBPF features arrived over many kernel releases, and data planes depend on recent ones. Check the plugin's documented minimum kernel for the version you install and the features you want; managed node images usually meet it, old on-premises distributions may not |
+| **New debugging tools** | `iptables -L` no longer shows the decisions. You need `bpftool` (`bpftool prog show`, `bpftool map show`, `bpftool net show`), the plugin's own CLI (for Cilium, `cilium-dbg` inside the agent Pod, such as `cilium-dbg bpf lb list` for the Service map) and flow tools such as Hubble |
+| **Coupling to one agent** | The node's forwarding depends on programs and maps one agent maintains. Upgrading that agent is a data plane change on every node, so it deserves the care of a kernel upgrade |
+| **Interaction with other tools** | Software that expects to see or insert iptables rules may not behave the same when the data plane bypasses them |
+
+<Callout title="Rule of thumb: eBPF is a means, not a requirement">
+A cluster with a few hundred Services and modest policy runs perfectly well on iptables. Choose an eBPF data plane for a concrete reason: large numbers of Services or policies, the need for kube-proxy replacement, or flow visibility you cannot get otherwise. Then make sure your team can operate it.
+</Callout>
+
+<Takeaway>
+eBPF runs small, verified programs at kernel hooks such as tc, XDP and socket calls, with state kept in maps that a node agent updates. Replacing iptables' linear rule walks with hash-map lookups keeps per-packet cost flat as Services and policies grow, and lets plugins replace kube-proxy. The price is kernel version requirements and a new set of debugging tools.
+</Takeaway>
+
+## Running, Choosing and Changing a CNI
+
+### How a CNI plugin runs on a cluster
+
+A real network plugin needs three things on every node: the binary in `/opt/cni/bin`, the config in `/etc/cni/net.d`, and a long-running **agent** that keeps routes, BGP sessions, VXLAN tables or eBPF maps current as Pods and nodes come and go. That is the shape of a **DaemonSet** (Chapter 14): one agent Pod on every node, including nodes that join later.
+
+<Diagram caption="A DaemonSet puts one agent Pod on every node; it installs the binary and config, and programs the kernel">
+	<CniDaemonSet />
+</Diagram>
+
+The pattern is nearly the same for every plugin:
+
+- **An init container installs the files.** It copies the plugin binary into the node's `/opt/cni/bin` and writes the config into `/etc/cni/net.d` through `hostPath` volumes. Some plugins write the config only once the agent is ready, so the node does not turn Ready too early.
+- **The agent runs with host access.** It uses `hostNetwork: true`, because it must run before any Pod network exists, and `NET_ADMIN` or full privilege to change routes and load eBPF programs (Chapter 14, sec 3 covers the cost).
+- **It tolerates everything** (at least the `not-ready` taint, since that is how a node becomes Ready) and usually runs as `system-node-critical`.
+- **It watches the API server** for Nodes, Pods, policies and its own resources, and turns them into kernel state.
+
+Many plugins also run a cluster-wide **controller Deployment** for work that is not per node, such as `cilium-operator` for IPAM and garbage collection, or `calico-kube-controllers`.
+
+### Installing with an operator or a chart
+
+A network plugin is a DaemonSet, a Deployment, RBAC rules, CRDs and a config, all with matching versions, so projects package the install:
+
+- **Calico** recommends the **Tigera operator** (Chapter 29 explains operators). You install the operator, then create an `Installation` resource that describes the cluster you want: IP pools, encapsulation, data plane. The operator creates and upgrades the `calico-node` DaemonSet and everything else in the `calico-system` namespace.
+- **Cilium** is installed with its **Helm chart** (Chapter 30) or with the **`cilium` CLI**, which renders that chart for you and detects details of your environment. Settings such as the IPAM mode or kube-proxy replacement are chart values.
+
+On managed services the provider installs the plugin as a managed add-on. On EKS, the VPC CNI is an add-on whose version you choose (Chapter 39).
+
+### Choosing a plugin
+
+There is no best CNI, only one that fits your constraints. Ask these questions in order:
+
+| Question | Why it matters |
+|---|---|
+| **Cloud or on-premises?** | On a managed cloud service, the provider's default plugin is supported, integrated with its network and usually the right start. On-premises, you choose between overlays and routed designs based on what your network team will allow |
+| **Do you need NetworkPolicy?** | Almost every production cluster eventually does. This rules out Flannel alone and kindnet |
+| **How big will it get?** | Thousands of Services or large policy sets favour an eBPF data plane; very many nodes favour IPAM and routing that scale, such as blocks and BGP route reflectors |
+| **What visibility do you need?** | Flow logs with policy verdicts come built in with Cilium's Hubble; other plugins rely on separate tools |
+| **Must traffic between nodes be encrypted?** | Check for WireGuard or IPsec support, and its cost in CPU and MTU |
+| **What does your team know?** | A plugin you can debug at 3 a.m. beats a more capable one nobody understands. BGP, eBPF and cloud IPAM each need different skills |
+
+### Why changing a CNI on a live cluster is hard
+
+Swapping plugins sounds like changing one file. In practice it is one of the hardest changes you can make to a running cluster:
+
+- **Every Pod's network belongs to the old plugin.** The new plugin cannot adopt interfaces and addresses created by the old one's ADD, so every Pod must be recreated, with a new sandbox and a new IP.
+- **Old and new Pods must reach each other during the move.** A Pod on Flannel's VXLAN overlay and one on Calico's BGP routes have no path between them unless you build one.
+- **Address ranges often change,** breaking firewall rules on the underlay and anything that cached Pod IPs.
+- **Plugin-specific policy resources do not carry over;** only standard NetworkPolicy does.
+
+So migrations usually take one of two forms. The safest is a **new cluster** with the new plugin, and moving workloads across (Chapter 44). The other is **node by node**: drain a node, replace the old plugin's files and agent, and bring it back, while something keeps old and new Pods connected. Cilium publishes such a procedure for migrating from other plugins, but it is a project to plan and rehearse, not an afternoon's change.
+
+<Takeaway>
+A network plugin runs as a DaemonSet that installs the CNI binary and config on every node and runs an agent with host networking and high priority; installs are packaged as operators or Helm charts. Choose a plugin by your environment, policy, scale, visibility, encryption and team skills, and choose carefully, because changing it later means recreating every Pod's network.
+</Takeaway>
+
+## Hands-On: CNI in kind
+
+These exercises need Docker, kind and kubectl, as in Chapter 15. The first part inspects kind's default plugin; the second builds a cluster with no plugin at all and installs Cilium.
+
+### 1. Read kind's CNI files
+
+```bash
+cat > kind-cni.yaml <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+EOF
+kind create cluster --name cni --config kind-cni.yaml
+
+docker exec cni-worker ls /etc/cni/net.d
+# 10-kindnet.conflist
+docker exec cni-worker cat /etc/cni/net.d/10-kindnet.conflist
+docker exec cni-worker ls /opt/cni/bin
+```
+
+The details vary between kind versions, but on many versions the conflist has this shape (trimmed):
+
+```json
+{
+  "cniVersion": "0.3.1",
+  "name": "kindnet",
+  "plugins": [
+    {
+      "type": "ptp",
+      "ipMasq": false,
+      "ipam": {
+        "type": "host-local",
+        "dataDir": "/run/cni-ipam-state",
+        "routes": [{ "dst": "0.0.0.0/0" }],
+        "ranges": [[{ "subnet": "10.244.1.0/24" }]]
+      },
+      "mtu": 1500
+    },
+    { "type": "portmap", "capabilities": { "portMappings": true } }
+  ]
+}
+```
+
+Map it onto this chapter: a conflist (sec 3) whose main plugin is `ptp`, the routed design; host-local IPAM (sec 6) with a `subnet` equal to this node's `spec.podCIDR`, written in by kindnetd, and its files under `dataDir`; `portmap` chained after it so `hostPort` works; and an old but universally understood `cniVersion`. If your kind version writes something different, ask the same questions: which main plugin, which IPAM, which range. Check the range against the node:
+
+```bash
+kubectl get node cni-worker -o jsonpath='{.spec.podCIDR}{"\n"}'
+# 10.244.1.0/24
+```
+
+`ls /opt/cni/bin` shows a short list of binaries that includes every `type` the conflist names, plus `loopback` for the runtime's own use.
+
+### 2. Find a Pod's network namespace
+
+Start a Pod on `cni-worker` (save as `probe.yaml`):
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe
+spec:
+  nodeName: cni-worker
+  containers:
+  - name: web
+    image: nginx:1.27
+```
+
+```bash
+kubectl apply -f probe.yaml
+kubectl get pod probe -o wide
+# NAME    READY   STATUS    RESTARTS   AGE   IP           NODE         ...
+# probe   1/1     Running   0          15s   10.244.1.2   cni-worker   ...
+```
+
+Now look at the sandbox from the node, the way the runtime sees it:
+
+```bash
+docker exec -it cni-worker bash
+
+# Inside the node:
+POD=$(crictl pods --name probe -q)
+crictl inspectp $POD | grep '/var/run/netns'
+#             "path": "/var/run/netns/cni-6b0e2f4c-..."
+crictl inspectp -o go-template --template '{{.status.network.ip}}' $POD
+# 10.244.1.2
+
+ip netns list
+# cni-6b0e2f4c-... (id: 1)
+ip netns exec cni-6b0e2f4c-... ip -brief addr      # use your namespace's full name
+# lo               UNKNOWN        127.0.0.1/8 ::1/128
+# eth0@if5         UP             10.244.1.2/24 ...
+exit
+```
+
+That is sec 5's call path in three facts: the runtime created `cni-6b0e...` under `/var/run/netns` (step 2), the plugin put `eth0` and `10.244.1.2` inside it (step 5), and the sandbox status carries the IP the kubelet copied into `status.podIP` (step 7). Unlike in sec 4, `lo` is up: the runtime handled it. Delete this cluster when you are done: `kind delete cluster --name cni`.
+
+### 3. A cluster with no CNI
+
+kind can skip installing kindnet. Then nothing writes a config to `/etc/cni/net.d`, and you can watch sec 5's "no config" behaviour:
+
+```bash
+cat > kind-bare.yaml <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+EOF
+kind create cluster --name bare --config kind-bare.yaml
+
+kubectl get nodes
+# NAME                 STATUS     ROLES           AGE   VERSION
+# bare-control-plane   NotReady   control-plane   50s   ...
+# bare-worker          NotReady   <none>          30s   ...
+# bare-worker2         NotReady   <none>          30s   ...
+
+kubectl describe node bare-worker | grep -i 'network'
+# ... container runtime network not ready: NetworkReady=false
+#     reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized
+
+kubectl get pods -n kube-system -l k8s-app=kube-dns
+# NAME                       READY   STATUS    RESTARTS   AGE
+# coredns-...                0/1     Pending   0          50s
+# coredns-...                0/1     Pending   0          50s
+
+docker exec bare-worker ls /etc/cni/net.d
+# (no output: the directory is empty)
+```
+
+Every node is NotReady, CoreDNS cannot be scheduled, and the config directory is empty. The control plane's static Pods (Chapter 11) and kube-proxy still run, because they use the host network.
+
+### 4. Install Cilium
+
+Install the `cilium` CLI as the Cilium documentation describes for your OS (with Homebrew, `brew install cilium-cli`). Without `--version`, `cilium install` installs the CLI's default Cilium version; to choose one, take a current version from the Cilium docs and pass `--version`.
+
+```bash
+cilium install
+cilium status --wait
+# ...
+# Cilium:             OK
+# Operator:           OK
+# ...
+```
+
+Now watch the nodes recover and see what was installed:
+
+```bash
+kubectl get nodes
+# NAME                 STATUS   ROLES           AGE   VERSION
+# bare-control-plane   Ready    control-plane   4m    ...
+# bare-worker          Ready    <none>          4m    ...
+# bare-worker2         Ready    <none>          4m    ...
+
+kubectl -n kube-system get ds cilium
+# NAME     DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   ...
+# cilium   3         3         3       3            3           ...
+
+docker exec bare-worker ls /etc/cni/net.d
+# 05-cilium.conflist
+docker exec bare-worker cat /etc/cni/net.d/05-cilium.conflist     # look for "type": "cilium-cni"
+docker exec bare-worker ls /opt/cni/bin | grep cilium
+# cilium-cni
+```
+
+That is sec 9 in action: a DaemonSet Pod per node, an init step that copied `cilium-cni` and a config onto the node, and the runtime noticing the config and reporting the network ready. CoreDNS is now `Running`. Find out which IPAM mode the CLI chose (sec 6):
+
+```bash
+cilium config view | grep -i '^ipam'
+# ipam    ...
+```
+
+If it says `kubernetes`, Pod IPs come from each node's `spec.podCIDR` (kind's `10.244.0.0/16`). If it says `cluster-pool`, they come from Cilium's own pool, and each node's range is in its `CiliumNode` object: `kubectl get ciliumnode bare-worker -o jsonpath='{.spec.ipam.podCIDRs}'`.
+
+### 5. Verify Pods get IPs and talk across nodes
+
+Reuse the two Pods from Chapter 15's hands-on, pinned to the new cluster's workers (save as `pods.yaml`):
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-a
+spec:
+  nodeName: bare-worker
+  containers:
+  - name: shell
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-b
+spec:
+  nodeName: bare-worker2
+  containers:
+  - name: web
+    image: nginx:1.27
+```
+
+```bash
+kubectl apply -f pods.yaml
+kubectl get pods -o wide              # each Pod has an IP from its node's range
+B_IP=$(kubectl get pod pod-b -o jsonpath='{.status.podIP}')
+kubectl exec pod-a -- ping -c 2 $B_IP
+kubectl exec pod-a -- wget -qO- http://$B_IP | grep title
+# <title>Welcome to nginx!</title>
+kubectl logs pod-b | tail -1          # the client address is pod-a's IP: no NAT
+```
+
+Cross-node traffic works with a completely different plugin from Chapter 15's, and nothing in Kubernetes changed. That is the point of CNI.
+
+Optionally, `kubectl -n kube-system exec ds/cilium -- cilium-dbg bpf lb list` prints the eBPF Service map from sec 8 (older releases call the in-Pod tool `cilium`), and `cilium connectivity test` runs a long suite of cross-node checks. When you are done:
+
+```bash
+kind delete cluster --name bare
+```
+
+### From plugins to Services
+
+Every packet in this chapter went to a Pod IP, which changes whenever a Pod is replaced. Chapter 17 puts stable virtual IPs in front of Pods with Services, shows how kube-proxy implements them, and what changes when an eBPF plugin takes its place.
+
+<Takeaway>
+CNI turns "connect this namespace" into a program call: the runtime, not the kubelet, runs the plugins in the first config in `/etc/cni/net.d`, passing the operation in `CNI_*` variables and the config on stdin, and reads back interfaces, IPs and routes. IPAM picks the address from a per-node range, a cluster pool or the cloud network. Real plugins ship as DaemonSets whose agents keep routes, tunnels or eBPF maps current, and they differ in how they cross nodes, enforce policy and replace kube-proxy. Because the contract is small, you can replace the network without changing Kubernetes, though not without recreating every Pod's network.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Which network config the runtime uses | `ls /etc/cni/net.d` on the node; the first file in lexical order wins |
+| Which plugin binaries are installed | `ls /opt/cni/bin` on the node |
+| Why a node is NotReady | `kubectl describe node <node>` (look for `NetworkPluginNotReady` or `cni plugin not initialized`) |
+| Why a Pod is stuck in `ContainerCreating` | `kubectl describe pod <pod>` (look for `FailedCreatePodSandBox` and the plugin `type` it names) |
+| The runtime's CNI errors | `journalctl -u containerd` or `journalctl -u crio` on the node |
+| Whether the CNI agent is running on every node | `kubectl get ds -A` and compare `DESIRED` with `READY` |
+| A Pod's network namespace and IP, from the node | `crictl inspectp <pod-id>` (namespace path), `crictl inspectp -o go-template --template '{{.status.network.ip}}' <pod-id>` |
+| Interfaces inside a Pod's namespace | `ip netns list`, then `ip netns exec <netns> ip addr` on the node |
+| Which addresses host-local has handed out | `ls /var/lib/cni/networks/<network>/` (or the `dataDir` in the config) |
+| Which spec versions a plugin supports | `echo '{"cniVersion":"1.0.0"}' \| CNI_COMMAND=VERSION /opt/cni/bin/<plugin>` |
+| Calico's pools and blocks | `calicoctl ipam show --show-blocks` |
+| Cilium's health and IPAM mode | `cilium status`, `cilium config view \| grep -i ipam` |
+| Cilium's eBPF Service map | `kubectl -n kube-system exec ds/cilium -- cilium-dbg bpf lb list` |
+| eBPF programs and maps on a node | `bpftool prog show`, `bpftool map show`, `bpftool net show` |
+
+### Check yourself
+
+1. A CNI plugin is "an executable". What does the runtime pass it, through which channels, and what does it get back on a successful ADD?
+2. Who runs CNI plugins on a Kubernetes 1.30 node, and what does the kubelet do to learn the Pod's IP?
+3. A conflist contains `ptp`, `portmap` and `bandwidth`. In what order do they run on ADD and on DEL, and how does `portmap` learn which host ports to open?
+4. Why must DEL succeed even when the veth and the address are already gone? Describe what goes wrong over time if it does not release addresses.
+5. A new node is NotReady with `cni plugin not initialized`, while on another node, which is Ready, Pods are stuck in `ContainerCreating` with `FailedCreatePodSandBox`. Where do you look first in each case?
+6. Compare host-local IPAM with Calico's pool blocks. Which one uses `node.spec.podCIDR`, and which one copes better with nodes that run very different numbers of Pods?

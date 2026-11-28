@@ -79,7 +79,7 @@ Host ports have not disappeared. A container can still ask for a `hostPort`, and
 
 ### What the model leaves out
 
-The rules say what must be true. They say nothing about **how**: which interfaces exist on a node, how addresses are chosen, whether packets between nodes are routed or wrapped in tunnels, or how any of it works on a particular cloud. All of that is the job of the **network plugin**, which the kubelet calls through the **Container Network Interface (CNI)** while it creates each Pod's sandbox (Chapter 11, sec 5). Chapter 16 opens up CNI and compares plugins. This chapter shows the Linux mechanisms all plugins use, so you can recognise what yours built.
+The rules say what must be true. They say nothing about **how**: which interfaces exist on a node, how addresses are chosen, whether packets between nodes are routed or wrapped in tunnels, or how any of it works on a particular cloud. All of that is the job of the **network plugin**, which the container runtime runs through the **Container Network Interface (CNI)** when the kubelet asks it to create a Pod's sandbox (Chapter 11, sec 5). Chapter 16 opens up CNI and compares plugins. This chapter shows the Linux mechanisms all plugins use, so you can recognise what yours built.
 
 <Callout title="Rule of thumb: the model is about Pods talking to Pods">
 The "no NAT" rule covers traffic between Pod IPs inside the cluster. Traffic to a Service IP is translated (Chapter 17), and traffic leaving the cluster for the internet is usually masqueraded at the node (sec 9). Neither breaks the model.

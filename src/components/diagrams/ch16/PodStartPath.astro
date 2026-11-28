@@ -1,0 +1,64 @@
+<svg viewBox="0 0 720 430" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Sequence of calls when a Pod starts. The kubelet sends RunPodSandbox to the runtime over the CRI. The runtime creates the Pod's network namespace, then executes the CNI plugin with CNI_COMMAND=ADD. The plugin executes its IPAM plugin, which returns an address such as 10.244.1.5/24. The plugin creates the veth pair, names the Pod end eth0, sets the address and routes inside the namespace, and returns its JSON result to the runtime. The runtime starts the pause container and returns the sandbox ID to the kubelet, which reads the IP with PodSandboxStatus and writes status.podIP">
+	<defs>
+		<linearGradient id="ch16-ps-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch16-ps-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">FROM RUNPODSANDBOX TO A POD IP</text>
+
+	<!-- Lifelines -->
+	<g stroke="var(--dg-line)" stroke-width="1.2" stroke-dasharray="4 3">
+		<line x1="85" y1="84" x2="85" y2="380" />
+		<line x1="225" y1="84" x2="225" y2="380" />
+		<line x1="365" y1="84" x2="365" y2="380" />
+		<line x1="505" y1="84" x2="505" y2="380" />
+		<line x1="645" y1="84" x2="645" y2="380" />
+	</g>
+
+	<!-- Headers -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="25" y="36" width="120" height="48" rx="8" />
+		<rect x="165" y="36" width="120" height="48" rx="8" />
+		<rect x="305" y="36" width="120" height="48" rx="8" />
+		<rect x="585" y="36" width="120" height="48" rx="8" />
+	</g>
+	<rect x="445" y="36" width="120" height="48" rx="8" fill="url(#ch16-ps-grad)" />
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="85" y="57">kubelet</text>
+		<text x="225" y="57">Runtime</text>
+		<text x="365" y="57">Pod netns</text>
+		<text x="505" y="57" fill="var(--dg-on-accent)">CNI plugin</text>
+		<text x="645" y="57">IPAM plugin</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="85" y="74">node agent</text>
+		<text x="225" y="74">containerd/CRI-O</text>
+		<text x="365" y="74">kernel</text>
+		<text x="505" y="74" fill="var(--dg-on-accent)">e.g. bridge</text>
+		<text x="645" y="74">e.g. host-local</text>
+	</g>
+
+	<!-- Messages -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4" fill="none">
+		<line x1="85" y1="112" x2="221" y2="112" marker-end="url(#ch16-ps-arrow)" />
+		<line x1="225" y1="147" x2="361" y2="147" marker-end="url(#ch16-ps-arrow)" />
+		<line x1="225" y1="182" x2="501" y2="182" marker-end="url(#ch16-ps-arrow)" />
+		<line x1="505" y1="217" x2="641" y2="217" marker-end="url(#ch16-ps-arrow)" />
+		<line x1="645" y1="252" x2="509" y2="252" stroke-dasharray="5 3" marker-end="url(#ch16-ps-arrow)" />
+		<line x1="505" y1="287" x2="369" y2="287" marker-end="url(#ch16-ps-arrow)" />
+		<line x1="505" y1="322" x2="229" y2="322" stroke-dasharray="5 3" marker-end="url(#ch16-ps-arrow)" />
+		<line x1="225" y1="357" x2="89" y2="357" stroke-dasharray="5 3" marker-end="url(#ch16-ps-arrow)" />
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="155" y="105">RunPodSandbox</text>
+		<text x="295" y="140">create netns</text>
+		<text x="365" y="175">exec, CNI_COMMAND=ADD</text>
+		<text x="575" y="210">exec, ADD</text>
+		<text x="575" y="245">10.244.1.5/24</text>
+		<text x="435" y="280">veth, IP, routes</text>
+		<text x="365" y="315">result JSON on stdout</text>
+		<text x="155" y="350">sandbox ID</text>
+	</g>
+
+	<text x="20" y="404" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Then: the kubelet calls PodSandboxStatus, writes status.podIP, and starts the containers.</text>
+	<text x="20" y="422" class="mono" font-size="10.5" fill="var(--dg-ink-2)">On teardown the runtime runs the same plugins with CNI_COMMAND=DEL.</text>
+</svg>

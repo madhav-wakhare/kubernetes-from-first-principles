@@ -1,0 +1,88 @@
+<svg viewBox="0 0 720 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Three IPAM models. Per-node range: the cluster range 10.244.0.0/16 is cut into one fixed /24 per node, stored in node.spec.podCIDR, and host-local hands out addresses from it; used by Flannel and kindnet. Pool blocks: a pool such as 192.168.0.0/16 is cut into small blocks that nodes claim as they need them, so a busy node can hold several blocks and a quiet one only one; used by Calico and Cilium's cluster-pool mode. Cloud IPs: the node's network interfaces hold secondary addresses from the VPC subnet, and each Pod gets one of them, so a Pod IP is a VPC IP; used by the Amazon VPC CNI, Chapter 33">
+	<defs>
+		<linearGradient id="ch16-ip-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">THREE WAYS TO HAND OUT POD IPS</text>
+
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="36" width="214" height="270" rx="10" />
+		<rect x="253" y="36" width="214" height="270" rx="10" />
+		<rect x="486" y="36" width="214" height="270" rx="10" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="127" y="60">Per-node range</text>
+		<text x="360" y="60">Pool blocks</text>
+		<text x="593" y="60">Cloud IPs</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="127" y="78">node.spec.podCIDR</text>
+		<text x="360" y="78">plugin's own pools</text>
+		<text x="593" y="78">addresses from the VPC</text>
+	</g>
+
+	<!-- Bars -->
+	<rect x="34" y="92" width="186" height="30" rx="8" fill="url(#ch16-ip-grad)" />
+	<rect x="267" y="92" width="186" height="30" rx="8" fill="url(#ch16-ip-grad)" />
+	<rect x="500" y="92" width="186" height="30" rx="8" fill="url(#ch16-ip-grad)" />
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="127" y="111">cluster 10.244.0.0/16</text>
+		<text x="360" y="111">pool 192.168.0.0/16</text>
+		<text x="593" y="111">subnet 10.0.32.0/19</text>
+	</g>
+
+	<!-- Panel 1: one block per node -->
+	<g fill="var(--dg-bg)" stroke="var(--dg-accent)">
+		<rect x="34" y="136" width="186" height="28" rx="8" />
+		<rect x="34" y="172" width="186" height="28" rx="8" />
+		<rect x="34" y="208" width="186" height="28" rx="8" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="46" y="154">node-1  10.244.0.0/24</text>
+		<text x="46" y="190">node-2  10.244.1.0/24</text>
+		<text x="46" y="226">node-3  10.244.2.0/24</text>
+	</g>
+
+	<!-- Panel 2: blocks grid -->
+	<g stroke="var(--dg-line)">
+		<rect x="267" y="136" width="40" height="28" rx="6" fill="var(--dg-accent)" />
+		<rect x="316" y="136" width="40" height="28" rx="6" fill="var(--dg-accent)" />
+		<rect x="365" y="136" width="40" height="28" rx="6" fill="var(--dg-accent)" />
+		<rect x="414" y="136" width="40" height="28" rx="6" fill="var(--dg-info)" />
+		<rect x="267" y="172" width="40" height="28" rx="6" fill="var(--dg-ok)" />
+		<rect x="316" y="172" width="40" height="28" rx="6" fill="var(--dg-bg)" />
+		<rect x="365" y="172" width="40" height="28" rx="6" fill="var(--dg-bg)" />
+		<rect x="414" y="172" width="40" height="28" rx="6" fill="var(--dg-bg)" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<rect x="267" y="212" width="10" height="10" rx="2" fill="var(--dg-accent)" />
+		<text x="283" y="221">node-1: 3 blocks</text>
+		<rect x="267" y="228" width="10" height="10" rx="2" fill="var(--dg-info)" />
+		<text x="283" y="237">node-2: 1 block</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<rect x="402" y="212" width="10" height="10" rx="2" fill="var(--dg-ok)" />
+		<text x="418" y="221">node-3</text>
+		<rect x="402" y="228" width="10" height="10" rx="2" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+		<text x="418" y="237">free</text>
+	</g>
+
+	<!-- Panel 3: node with ENIs -->
+	<rect x="500" y="136" width="186" height="100" rx="8" fill="var(--dg-bg)" stroke="var(--dg-accent)" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="512" y="154" font-weight="700">node-1</text>
+		<text x="512" y="174">ENI 1: .33.10 (node)</text>
+		<text x="512" y="190" fill="var(--dg-ink-2)">  + .33.11 .33.12</text>
+		<text x="512" y="210">ENI 2: .40.7</text>
+		<text x="512" y="226" fill="var(--dg-ink-2)">  + .40.8 .40.9</text>
+	</g>
+
+	<!-- Notes -->
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="127" y="262">fixed when the node joins</text>
+		<text x="127" y="280">Flannel, kindnet</text>
+		<text x="360" y="262">claimed as nodes need them</text>
+		<text x="360" y="280">Calico, Cilium cluster-pool</text>
+		<text x="593" y="262">Pod IP = VPC IP</text>
+		<text x="593" y="280">Amazon VPC CNI (Ch 33)</text>
+	</g>
+</svg>
