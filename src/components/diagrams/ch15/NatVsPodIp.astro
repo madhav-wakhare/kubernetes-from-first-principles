@@ -1,0 +1,55 @@
+<svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Left: a Docker host with one address, 192.168.1.10. Two containers, web-1 at 172.17.0.2 and web-2 at 172.17.0.3, both listen on port 8080 but sit behind NAT, so the host maps its port 8080 to web-1 and its port 8081 to web-2. Outside clients must use 192.168.1.10:8081 to reach web-2, while web-2 believes it is 172.17.0.3:8080. Right: Kubernetes nodes where every Pod has its own IP, such as 10.244.1.5, 10.244.1.6 and 10.244.2.7, every Pod listens on 8080, and the address a Pod sees for itself is the one others use">
+	<defs>
+		<linearGradient id="ch15-nat-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">DOCKER: BEHIND HOST NAT</text>
+	<text x="370" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-accent)" letter-spacing="1.2">KUBERNETES: ONE IP PER POD</text>
+
+	<!-- Left frame -->
+	<rect x="20" y="32" width="330" height="210" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="40" y="48" width="290" height="40" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ink-2)" />
+	<text x="56" y="73" class="mono" font-size="12" fill="var(--dg-ink)"><tspan font-weight="700">host eth0</tspan>  192.168.1.10</text>
+	<rect x="40" y="100" width="290" height="46" rx="8" fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-width="1.5" />
+	<text x="185" y="119" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-warn)">NAT + port mapping</text>
+	<text x="185" y="136" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">:8080 → web-1   :8081 → web-2</text>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.2">
+		<line x1="110" y1="146" x2="110" y2="162" />
+		<line x1="260" y1="146" x2="260" y2="162" />
+	</g>
+	<rect x="40" y="162" width="140" height="60" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="190" y="162" width="140" height="60" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g text-anchor="middle">
+		<text x="110" y="186" font-size="12.5" font-weight="700" fill="var(--dg-ink)">web-1</text>
+		<text x="260" y="186" font-size="12.5" font-weight="700" fill="var(--dg-ink)">web-2</text>
+		<text x="110" y="205" class="mono" font-size="10.5" fill="var(--dg-ink-2)">172.17.0.2:8080</text>
+		<text x="260" y="205" class="mono" font-size="10.5" fill="var(--dg-ink-2)">172.17.0.3:8080</text>
+	</g>
+
+	<!-- Right frame -->
+	<rect x="370" y="32" width="330" height="210" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<rect x="385" y="46" width="300" height="88" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<text x="400" y="64" class="mono" font-size="10.5" fill="var(--dg-ink-2)">node-1  192.168.1.11</text>
+	<rect x="400" y="76" width="130" height="46" rx="8" fill="url(#ch15-nat-grad)" />
+	<rect x="545" y="76" width="130" height="46" rx="8" fill="url(#ch15-nat-grad)" />
+	<rect x="385" y="144" width="300" height="88" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<text x="400" y="162" class="mono" font-size="10.5" fill="var(--dg-ink-2)">node-2  192.168.1.12</text>
+	<rect x="400" y="174" width="130" height="46" rx="8" fill="url(#ch15-nat-grad)" />
+	<g text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="465" y="95" font-size="12.5" font-weight="700">Pod a</text>
+		<text x="610" y="95" font-size="12.5" font-weight="700">Pod b</text>
+		<text x="465" y="193" font-size="12.5" font-weight="700">Pod c</text>
+		<text x="465" y="112" class="mono" font-size="10.5">10.244.1.5:8080</text>
+		<text x="610" y="112" class="mono" font-size="10.5">10.244.1.6:8080</text>
+		<text x="465" y="210" class="mono" font-size="10.5">10.244.2.7:8080</text>
+	</g>
+	<text x="610" y="194" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-accent)">no NAT,</text>
+	<text x="610" y="209" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-accent)">no port mapping</text>
+
+	<!-- Footers -->
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="264">clients must dial 192.168.1.10:8081</text>
+		<text x="20" y="282">web-2 believes it is 172.17.0.3:8080</text>
+		<text x="370" y="264">every Pod listens on 8080 with its own IP</text>
+		<text x="370" y="282">the IP a Pod sees is the IP others dial</text>
+	</g>
+</svg>

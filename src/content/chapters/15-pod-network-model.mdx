@@ -1,24 +1,711 @@
 ---
 title: "The Pod Network Model"
-summary: "Every Pod gets an IP, and every Pod can reach every other Pod. How is that possible?"
+summary: "A first-principles walkthrough of how Kubernetes gives every Pod its own IP address and lets every Pod reach every other Pod without NAT, built from the network namespaces and veth pairs of Chapter 02: the rules of the model, the wiring inside one node, per-node Pod CIDRs, routed and overlay networks between nodes, a packet traced hop by hop, and MTU. Written so that when one Pod cannot reach another, you know which interface, route or header to look at."
 chapter: 15
 duration: "2-3 hours"
 part: networking
-status: outline
 ---
 
-## The three networking rules of Kubernetes
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import NatVsPodIp from '../../components/diagrams/ch15/NatVsPodIp.astro';
+import NodeWiring from '../../components/diagrams/ch15/NodeWiring.astro';
+import PodCidrSplit from '../../components/diagrams/ch15/PodCidrSplit.astro';
+import RoutedPath from '../../components/diagrams/ch15/RoutedPath.astro';
+import VxlanPacket from '../../components/diagrams/ch15/VxlanPacket.astro';
+import WhatItLeaves from '../../components/diagrams/ch15/WhatItLeaves.astro';
 
-_To be written._
+## The Problem with Host NAT
 
-## veth pairs, bridges and routes
+Chapter 11 showed each Pod's address living in a network namespace held open by the pause container, and Chapter 02 showed how a network namespace is wired to the host with a veth pair. This chapter answers the question they left open: how can thousands of Pods on hundreds of machines each have their own address, and all reach each other directly? To see why Kubernetes insists on that, start with what came before it.
 
-_To be written._
+**Docker's default networking** puts every container behind its host. Each container gets a private address on the `docker0` bridge, typically from `172.17.0.0/16`. That range exists only inside one machine. Every Docker host uses the same range, so `172.17.0.2` on one host and `172.17.0.2` on another are different containers, and neither is reachable from outside its host. To let traffic in, you **publish a port**: `docker run -p 8081:8080` tells the host to rewrite traffic arriving on its own port 8081 so that it reaches the container's port 8080. Traffic going out is rewritten the other way: the host **masquerades** it, replacing the container's source address with its own. Both rewrites are **network address translation (NAT)**.
 
-## Overlay vs routed networks
+<Diagram caption="Docker hides containers behind the host's address; Kubernetes gives every Pod its own">
+	<NatVsPodIp />
+</Diagram>
 
-_To be written._
+On one machine this works well. Across a fleet, it causes three problems.
 
-## Trace a packet from Pod to Pod across nodes
+### 1. Apps advertise addresses they cannot be reached on
 
-_To be written._
+A container sees its own address, `172.17.0.3`, and its own port, 8080, and software that tells others where to find it reports exactly that. A database replica registering with its primary or a Kafka broker telling clients where to connect hands out an address that means nothing on any other machine. To fix it, each app needs extra configuration that says "you are really `192.168.1.10:8081`", and that value is only known after the port mapping has been chosen.
+
+### 2. Port allocation becomes a scheduling problem
+
+A host has one port 8080. If two copies of the same web service land on one host, only one can have it. The other gets 8081, or a random high port. Now the system that places containers must also hand out ports, track which ones are free on every host, and tell every client which port each copy ended up on. Ports become a scarce resource that applications usually expect to be fixed.
+
+### 3. Every hop rewrites the packet
+
+With NAT on both sides, a request from container A to container B on another host has its source rewritten as it leaves A's host and its destination rewritten as it enters B's. B sees the request coming from A's host, not from A. Logs, access controls and debugging all lose the real sender. NAT is also **stateful**: the kernel keeps a connection-tracking entry for every flow, which uses memory and can fill up under heavy load.
+
+<p class="analogy">Host NAT works like an office building with one street address and a receptionist. Letters for "desk 12" must be addressed to the building with a note, the receptionist forwards them, and a worker who writes their desk number on a reply envelope never gets an answer. Kubernetes gives every desk its own street address.</p>
+
+<Takeaway>
+Hiding containers behind host NAT means each app sees an address nobody else can use, ports must be handed out like a scarce resource, and every hop rewrites who is talking to whom. These are small costs on one machine and large ones across a fleet.
+</Takeaway>
+
+## The Kubernetes Network Model
+
+The **Kubernetes network model** is a short list of requirements that any cluster network must meet. It is a contract, not an implementation: Kubernetes itself does not move a single packet between Pods. Stated precisely:
+
+| Rule | What it says | What it rules out |
+|---|---|---|
+| **1. IP per Pod** | Every Pod gets its own IP address, shared by all its containers | Containers sharing the node's address and fighting over its ports |
+| **2. Pod to Pod without NAT** | A Pod can reach every other Pod in the cluster, on any node, using that Pod's IP, with no address translation in between | Port mapping and masquerading for Pod-to-Pod traffic |
+| **3. Node agents to local Pods** | Agents on a node, such as the kubelet and system daemons, can reach every Pod on that node | A Pod network walled off from its own host |
+| **4. One address, seen the same way** | The IP a Pod sees on its own interface is the IP other Pods see as its source and use to reach it | Hidden translation that gives a Pod one address inside and another outside |
+
+Rule 4 follows from rules 1 and 2, but it is worth stating on its own because it is the one applications depend on. A Pod that reads its own address from `eth0` (or from `status.podIP` through the downward API, as Chapter 11 showed) can hand that address to anyone in the cluster, and it will work.
+
+Rule 3 exists for a practical reason. The kubelet runs liveness and readiness probes (Chapter 24) from the node's own network namespace, so it must be able to open a connection to every Pod it runs. The same goes for node-level monitoring agents.
+
+### Why these rules
+
+The rules make a Pod behave, on the network, like a small **virtual machine or physical host**. That is the point. Decades of software assume that a host has one address of its own, that it can listen on any port it likes, and that the address it sees for a peer is the peer's real address. Under these rules:
+
+- **Apps need no changes.** A database that registers its own address, a cluster that gossips member addresses, a server that logs client IPs: all of it works as it did on VMs.
+- **Ports need no coordination.** Every Pod has its own port space (Chapter 11, sec 2), so every copy of a web service can listen on 8080. The scheduler never has to think about ports.
+- **Addresses mean the same thing everywhere.** A Pod IP in a log line or an access rule identifies one Pod, cluster-wide.
+
+#### Why "no NAT" is a deliberate design, not a detail
+
+Kubernetes could have kept Docker's model and added a smarter port allocator. Google's internal system, Borg, worked roughly that way, with tasks sharing their machine's IP and being handed ports, and the people who designed Kubernetes had seen the cost: every application and every piece of infrastructure had to be taught about dynamic ports. A flat address space moves that complexity out of every application and into one place, the network plugin, where it is solved once.
+
+Host ports have not disappeared. A container can still ask for a `hostPort`, and Services of type NodePort (Chapter 17) open a port on every node. Both are opt-in tools for special cases. The default is a routable address per Pod.
+
+### What the model leaves out
+
+The rules say what must be true. They say nothing about **how**: which interfaces exist on a node, how addresses are chosen, whether packets between nodes are routed or wrapped in tunnels, or how any of it works on a particular cloud. All of that is the job of the **network plugin**, which the kubelet calls through the **Container Network Interface (CNI)** while it creates each Pod's sandbox (Chapter 11, sec 5). Chapter 16 opens up CNI and compares plugins. This chapter shows the Linux mechanisms all plugins use, so you can recognise what yours built.
+
+<Callout title="Rule of thumb: the model is about Pods talking to Pods">
+The "no NAT" rule covers traffic between Pod IPs inside the cluster. Traffic to a Service IP is translated (Chapter 17), and traffic leaving the cluster for the internet is usually masqueraded at the node (sec 9). Neither breaks the model.
+</Callout>
+
+<Takeaway>
+The Kubernetes network model requires an IP per Pod, Pod-to-Pod reachability without NAT, node agents that can reach local Pods, and one address that looks the same from inside and outside. It makes Pods behave like hosts so apps need no changes, and it leaves the "how" to the network plugin.
+</Takeaway>
+
+## Inside One Node
+
+Start with the easiest case: two Pods on the same node. Every piece here appeared in Chapter 02, sec 3. What is new is how they are combined for many Pods at once.
+
+<Diagram caption="One node: each Pod's eth0 is one end of a veth pair whose other end is on the host">
+	<NodeWiring />
+</Diagram>
+
+### The pieces
+
+- **The Pod's network namespace.** Created by the container runtime during `RunPodSandbox` and held by the pause container (Chapter 11, sec 3). It starts with only a loopback interface.
+- **A veth pair per Pod.** The CNI plugin creates the pair, moves one end into the Pod's namespace and names it **`eth0`**, and leaves the other end in the host namespace with a generated name such as `veth1a2b3c4d`. Whatever the Pod sends out of `eth0` comes out of the host end.
+- **The Pod's address and routes.** The plugin gives `eth0` an address from the node's Pod range (sec 5) and adds a **default route** inside the namespace, so that anything not on a directly connected network is sent to a gateway address on the host side.
+- **Something on the host that joins the host ends together.** There are two common designs. A **Linux bridge** (often named `cni0`) is a virtual switch: every host-side veth is plugged into it, the bridge holds the gateway address such as `10.244.1.1`, and Pods on the same node reach each other through it at layer 2, exactly like machines on one switch. The alternative uses **no bridge**: each host-side veth is a point-to-point link, and the host has one route per local Pod, such as `10.244.1.5 dev veth1a2b3c4d`. Every packet between local Pods then passes through the host's routing table.
+- **IP forwarding on the node.** By default Linux drops packets that arrive on one interface but are addressed to someone else. Setting `net.ipv4.ip_forward=1` turns the host into a router, so packets from a Pod can be passed to another interface: another Pod's veth, or the node's `eth0`.
+
+| | Bridge design | Routed (point-to-point) design |
+|---|---|---|
+| **Host side of each veth** | Plugged into a bridge such as `cni0` | A standalone interface |
+| **Pod to Pod on one node** | Switched by the bridge (layer 2) | Routed by the host (layer 3) |
+| **Host routes for local Pods** | One route for the whole Pod block, via the bridge | One `/32` route per Pod |
+| **Gateway address** | On the bridge | On the host side of each veth, or a fixed link-local address |
+| **Seen in** | Flannel, the reference `bridge` plugin | kindnet, Calico |
+
+### The Pod's view
+
+From inside, a Pod sees an ordinary host with one interface:
+
+```bash
+# Inside a Pod on a bridge-based node.
+ip -brief addr
+# lo               UNKNOWN        127.0.0.1/8 ::1/128
+# eth0@if12        UP             10.244.1.5/24
+
+ip route
+# default via 10.244.1.1 dev eth0
+# 10.244.1.0/24 dev eth0 proto kernel scope link src 10.244.1.5
+```
+
+The `@if12` suffix means "the peer of this veth is interface number 12", which lives in another namespace. On the node, `ip -brief link` lists that interface with index 12, and you have found the host end of this Pod's cable.
+
+If the destination is on the Pod's own subnet, the packet goes straight out of `eth0`; otherwise it goes to the gateway. Either way it arrives in the host namespace, where the host's routing table decides what happens next.
+
+<Takeaway>
+On one node, each Pod has its own namespace with an `eth0` that is one end of a veth pair. The host ends are joined either by a bridge or by per-Pod routes, the Pod's default route points at the host, and IP forwarding lets the host pass packets on.
+</Takeaway>
+
+## Build It by Hand
+
+The fastest way to believe the last section is to build it. This needs a Linux machine or VM with root, and nothing from Kubernetes. It extends the one-namespace exercise from Chapter 02 to two "Pods" on a bridge.
+
+<CodeTabs labels={['Plain Linux', 'Clean up']}>
+
+```bash
+# Two network namespaces stand in for two Pods.
+sudo ip netns add pod-a
+sudo ip netns add pod-b
+
+# A bridge with the gateway address, like cni0.
+sudo ip link add cni0 type bridge
+sudo ip addr add 10.244.1.1/24 dev cni0
+sudo ip link set cni0 up
+
+# One veth pair per Pod. The Pod end is created directly inside the
+# namespace and named eth0; the host end is plugged into the bridge.
+sudo ip link add veth-a type veth peer name eth0 netns pod-a
+sudo ip link add veth-b type veth peer name eth0 netns pod-b
+sudo ip link set veth-a master cni0
+sudo ip link set veth-b master cni0
+sudo ip link set veth-a up
+sudo ip link set veth-b up
+
+# Address each Pod, bring its interfaces up, add a default route.
+sudo ip -n pod-a addr add 10.244.1.5/24 dev eth0
+sudo ip -n pod-a link set eth0 up
+sudo ip -n pod-a link set lo up
+sudo ip -n pod-a route add default via 10.244.1.1
+
+sudo ip -n pod-b addr add 10.244.1.6/24 dev eth0
+sudo ip -n pod-b link set eth0 up
+sudo ip -n pod-b link set lo up
+sudo ip -n pod-b route add default via 10.244.1.1
+
+# Pod to Pod through the bridge, and Pod to host through the gateway.
+sudo ip netns exec pod-a ping -c1 10.244.1.6
+# 64 bytes from 10.244.1.6: icmp_seq=1 ttl=64 time=0.062 ms
+sudo ip netns exec pod-a ping -c1 10.244.1.1
+# 64 bytes from 10.244.1.1: icmp_seq=1 ttl=64 time=0.041 ms
+
+# Both host ends are attached to the bridge.
+ip -brief link show master cni0
+# veth-a@if2       UP             ...
+# veth-b@if2       UP             ...
+```
+
+```bash
+# Deleting a namespace destroys its eth0, which destroys the host end too.
+sudo ip netns del pod-a
+sudo ip netns del pod-b
+sudo ip link del cni0
+```
+
+</CodeTabs>
+
+Both host ends show `@if2` because each peer, `eth0`, is interface number 2 inside its own namespace, right after `lo`. Interface indexes are counted per namespace.
+
+Notice what the ping to `10.244.1.6` did not need: no forwarding and no NAT. Both Pods are on one subnet, so the frame went `eth0` → `veth-a` → bridge → `veth-b` → `eth0` in the other namespace. To reach anything off the node, two more things are needed, the same two from Chapter 02's trap:
+
+```bash
+# Let the host route packets between interfaces.
+sudo sysctl -w net.ipv4.ip_forward=1
+
+# Hide Pod addresses behind the host's address when leaving for the outside world.
+sudo iptables -t nat -A POSTROUTING -s 10.244.1.0/24 ! -o cni0 -j MASQUERADE
+```
+
+The masquerade rule is for the internet, not for other Pods. Between Pods on different nodes the model forbids it, and sec 6 shows what replaces it.
+
+<Callout title="Trap: bridged traffic dropped by the firewall" kind="warn">
+If the ping between the two namespaces fails on a machine that also runs Docker, look at the firewall. When the <code>br_netfilter</code> module is loaded and <code>net.bridge.bridge-nf-call-iptables</code> is 1, frames crossing a bridge also pass through iptables' FORWARD chain, and Docker sets that chain's default policy to DROP. Kubernetes nodes usually load <code>br_netfilter</code> on purpose, so that kube-proxy's rules (Chapter 17) also see bridged traffic. Check with <code>sysctl net.bridge.bridge-nf-call-iptables</code> and <code>sudo iptables -S FORWARD</code>.
+</Callout>
+
+<Takeaway>
+Two namespaces, two veth pairs, a bridge with a gateway address and a default route in each namespace make a working single-node Pod network. Forwarding and NAT are only needed to leave the node.
+</Takeaway>
+
+## Pod CIDRs and Address Management
+
+One node can hand out addresses from its own subnet. A cluster has many nodes, and rule 1 needs every Pod address to be unique across all of them. If two nodes both gave out `10.244.1.5`, a packet for that address could not be delivered correctly. The cluster needs a plan for who may use which addresses.
+
+### The cluster range and the per-node block
+
+The common plan has two levels. The cluster has one **Pod CIDR** (a **CIDR** is an address range written as a prefix and a length, such as `10.244.0.0/16`), set on kube-controller-manager with `--cluster-cidr`. When `--allocate-node-cidrs=true` is also set, the **node IPAM controller** in kube-controller-manager carves that range into equal blocks, one per node, sized by `--node-cidr-mask-size` (a `/24` by default for IPv4). When a Node object is created, the controller writes its block to **`spec.podCIDR`** and, as a list, to **`spec.podCIDRs`**. The CNI plugin on that node then hands out Pod addresses only from its node's block.
+
+<Diagram caption="The node IPAM controller gives each node its own slice of the cluster range">
+	<PodCidrSplit />
+</Diagram>
+
+The controller hands out each block once, so no two nodes overlap, and each node then assigns addresses on its own without asking anyone. The block also makes routing simple (sec 6): to reach any Pod on node-2, send the packet to node-2.
+
+A `/24` holds 256 addresses, which comfortably covers the kubelet's default limit of 110 Pods per node, with room for addresses that are briefly unavailable while Pods are replaced. The cost is that the cluster range limits the number of nodes: a `/16` cut into `/24`s gives 256 nodes, and the 257th node gets no block and cannot run Pods.
+
+<Callout title="Not every plugin uses node.spec.podCIDR" kind="warn">
+The per-node block from kube-controller-manager is the simplest scheme, and it is what kind, Flannel and many kubeadm clusters use. Some plugins run their own IP address management instead: Calico, by default, hands out smaller blocks from its own pools as nodes need them, and the Amazon VPC CNI gives Pods addresses from the VPC itself. On those clusters <code>spec.podCIDR</code> may be empty or ignored. Chapter 16 covers plugin IPAM.
+</Callout>
+
+### Dual-stack
+
+A cluster can give Pods both an IPv4 and an IPv6 address. **Dual-stack** networking has been stable since Kubernetes 1.23. You enable it by giving `--cluster-cidr` (and the Service range) one IPv4 and one IPv6 range separated by a comma, for example `10.244.0.0/16,fd00:10:244::/56`. Each node then gets two blocks in `spec.podCIDRs` (the default IPv6 block is a `/64`), and each Pod lists both addresses in `status.podIPs`. The older single field, `status.podIP`, holds the first of them. The network model applies to each address family separately.
+
+### The address planning problem
+
+Pod addresses are private, but "private" does not mean "anything will do". The Pod range must not overlap with any other network that Pods or nodes need to reach: the network the nodes themselves sit on, the Service range (Chapter 17), an office network reached over a VPN, a peered VPC, or a database in another data centre. If a Pod tries to reach `10.244.3.20` on the office network and that address falls inside the cluster's Pod range, the node treats it as a Pod address, and the connection fails in a way that looks like a firewall problem.
+
+Choose and record the range before the cluster exists, because changing it later usually means rebuilding the cluster. On AWS the problem has a different shape, because the Amazon VPC CNI uses addresses from the VPC itself: Chapter 33 explains that model, and Chapter 40 covers running out of VPC addresses in large clusters.
+
+<Takeaway>
+Unique Pod addresses come from a plan: one cluster range, cut by the node IPAM controller into one block per node and stored in `spec.podCIDRs`. Each node assigns from its own block without coordination. Pick a range that overlaps nothing else you need to reach, because changing it later is hard.
+</Takeaway>
+
+## Between Nodes: Three Families
+
+Pod A on node-1, `10.244.1.5`, sends a packet to Pod B on node-2, `10.244.2.7`. The packet leaves A's namespace, arrives on node-1's host side, and node-1 looks up `10.244.2.7` in its routing table. Unless something has put a route there, the only match is the default route, which sends the packet towards the data centre's router or the cloud's gateway. That router has never heard of `10.244.0.0/16` and drops it.
+
+Every cross-node design solves this one problem: **how does a packet addressed to a Pod on another node get to that node?** There are three families of answer.
+
+### 1. Routed (underlay) networks
+
+The direct answer is to teach the network about Pod addresses. Because each node owns one block (sec 5), one route per node is enough: "to reach `10.244.2.0/24`, send to `192.168.1.12`". The packet then crosses the wire with its Pod addresses untouched, as an ordinary IP packet. The physical network that already connects the nodes, the **underlay**, carries Pod traffic directly.
+
+<Diagram caption="Routed: one route per node's block, and the packet keeps its Pod addresses on the wire">
+	<RoutedPath />
+</Diagram>
+
+How do those routes get there? Three common ways:
+
+- **Routes on every node, one layer 2 segment.** If all nodes sit on one Ethernet segment (one switch, one VLAN, one subnet), each node can add a route to every other node's block with that node's address as the next hop: `ip route add 10.244.2.0/24 via 192.168.1.12`. A daemon on each node watches Node objects and keeps these routes up to date. Flannel calls this its **host-gw** backend, and kindnet does the same in kind. It only works when every next hop is directly reachable, because the packet is handed to the next hop by its MAC address.
+- **BGP.** When nodes are spread across routed subnets, a daemon on each node can announce its Pod block to the network's routers with the **Border Gateway Protocol**, the same protocol that carries routes between networks on the internet. The routers learn where every block lives. Calico is the best-known plugin that does this. It needs a network team willing to accept routes from nodes.
+- **Cloud route tables.** Many clouds let you add a route for a Pod block to the VPC's route table, with a node as the target. The **route controller** in the cloud controller manager exists for exactly this. Cloud route tables have size limits, which caps how many nodes can be reached this way.
+
+Routed networks are fast and easy to debug: no extra headers, the full MTU, and real Pod addresses on every link. Their weakness is that something outside the node must learn or carry Pod routes, and many networks will not. Clouds also drop packets whose source address does not belong to the sending machine unless that check is turned off for the node; on AWS it is the instance's **source/destination check**.
+
+### 2. Overlay (encapsulation) networks
+
+The other answer is to stop asking the underlay to understand Pod addresses at all. Node-1 takes the Pod packet and **encapsulates** it: it wraps the whole packet inside a new packet addressed from node-1 to node-2. The underlay sees only node addresses, which it already knows how to deliver. Node-2 unwraps the packet and finds the original inside. The Pod network becomes an **overlay**, a virtual network drawn on top of the real one.
+
+**VXLAN** (Virtual eXtensible LAN) is the most common encapsulation. It wraps a whole Ethernet frame in a UDP packet. The IANA-assigned port for VXLAN is UDP **4789**; Flannel's VXLAN backend uses **8472** by default, the port the Linux kernel used before 4789 was assigned. Each VXLAN network has a 24-bit **VNI** (VXLAN Network Identifier), so several virtual networks can share one underlay.
+
+<Diagram caption="VXLAN wraps the Pod's packet in a UDP packet between the two nodes">
+	<VxlanPacket />
+</Diagram>
+
+On Linux, encapsulation is done by a **VXLAN device**, a virtual interface created with `ip link add ... type vxlan`. Flannel names it `flannel.1`, after its VNI of 1. The node routes each remote Pod block to that device, and the device's forwarding table maps each remote node's device MAC address to that node's real IP. The kernel does the wrapping and unwrapping; the plugin only keeps the tables current.
+
+Overlays work on **any network that connects the nodes by IP**: across subnets, through routers that will never learn a Pod route, on clouds with source checks left on. The costs:
+
+- **MTU.** The extra headers take 50 bytes for VXLAN over IPv4. On a 1500-byte network, Pods get 1450 (sec 8).
+- **CPU.** Every packet is wrapped and unwrapped. Modern network cards can offload much of this work, so the cost is usually small, but it is not zero.
+- **Visibility.** A capture on the physical network shows node addresses on the outside. Firewalls and flow logs on the underlay see node-to-node UDP, not Pod traffic.
+
+Other encapsulations follow the same idea. **IP-in-IP** wraps an IP packet directly in a second IP header (20 bytes of overhead, no Ethernet header inside); Calico can use it. **Geneve** is a newer relative of VXLAN with variable-length options, used by OVN-Kubernetes and available in Cilium.
+
+### 3. Native cloud addresses
+
+The third family removes the gap between Pod addresses and the underlay entirely: give each Pod a **real address from the cloud network**. On AWS, the **Amazon VPC CNI** attaches extra network interfaces and secondary IP addresses to each node and hands those addresses to Pods. A Pod's IP is then a VPC address, the VPC routes it natively, and security groups, flow logs and peered networks see each Pod as an ordinary host. The price is addresses: every Pod uses one from your VPC subnets, and the number of Pods per node is limited by how many interfaces and addresses the instance type supports. Chapter 33 covers this model in depth. Azure and Google Cloud have their own versions.
+
+### The three compared
+
+| | Routed (underlay) | Overlay (VXLAN and similar) | Native cloud IPs |
+|---|---|---|---|
+| **Pod addresses come from** | A private cluster range | A private cluster range | The cloud network (VPC) |
+| **On the wire** | Pod IPs as they are | Node IPs outside, Pod IPs inside | Pod IPs, which are VPC IPs |
+| **Needs from the underlay** | Must route Pod blocks: one L2 segment, BGP, or cloud routes | Only node-to-node IP reachability | A cloud that supports it |
+| **MTU for Pods** | Full link MTU | Link MTU minus the overhead (50 B for VXLAN over IPv4) | Full link MTU |
+| **Extra CPU per packet** | None | Encapsulation and decapsulation | None |
+| **Seen by underlay firewalls and flow logs** | Yes, as Pod IPs | Only as node-to-node UDP | Yes, as VPC IPs |
+| **Main limit** | The network must cooperate | MTU and some overhead | Address use and per-node limits |
+| **Examples** | Flannel host-gw, kindnet, Calico with BGP | Flannel VXLAN, Calico VXLAN or IP-in-IP, Cilium tunnel mode | Amazon VPC CNI (Chapter 33) |
+
+Many plugins support more than one family, and some mix them: Calico, for example, can route directly between nodes in the same subnet and encapsulate only when crossing subnets. Chapter 16 compares the plugins themselves.
+
+<Takeaway>
+To cross nodes, either the network learns a route to every node's Pod block and carries Pod IPs as they are (routed), or each node wraps Pod packets in node-to-node packets (overlay), or Pods get real cloud addresses. Routed is lean but needs a cooperative network; overlays work anywhere at the cost of MTU and some CPU.
+</Takeaway>
+
+## Tracing a Packet Across Nodes
+
+Now follow one packet the whole way, from Pod A (`10.244.1.5` on node-1, `192.168.1.11`) to Pod B (`10.244.2.7` on node-2, `192.168.1.12`). Both nodes use a `cni0` bridge, as in sec 3, and the overlay examples use Flannel's VXLAN layout. Pick the tab for the family you want; the first and last steps are the same in both.
+
+### The routing tables
+
+<CodeTabs labels={['Routed', 'VXLAN overlay']}>
+
+```bash
+# node-1: ip route
+default via 192.168.1.1 dev eth0
+10.244.1.0/24 dev cni0 proto kernel scope link src 10.244.1.1
+10.244.2.0/24 via 192.168.1.12 dev eth0
+10.244.3.0/24 via 192.168.1.13 dev eth0
+192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.11
+```
+
+```bash
+# node-1: ip route
+default via 192.168.1.1 dev eth0
+10.244.1.0/24 dev cni0 proto kernel scope link src 10.244.1.1
+10.244.2.0/24 via 10.244.2.0 dev flannel.1 onlink
+10.244.3.0/24 via 10.244.3.0 dev flannel.1 onlink
+192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.11
+
+# Which node owns the MAC behind 10.244.2.0? The VXLAN forwarding table says:
+bridge fdb show dev flannel.1
+# 5e:21:9a:0c:7f:13 dst 192.168.1.12 self permanent
+```
+
+</CodeTabs>
+
+In the routed table, each remote block points at the remote node's real address. In the overlay table, each remote block points at the VXLAN device, with a next hop inside the Pod range that exists only to give the kernel a neighbour to look up (`onlink` tells the kernel to accept that next hop even though no subnet on the device contains it). Flannel fills in the neighbour entry, which maps that next hop to the remote device's MAC, and the forwarding entry, which maps that MAC to the remote node. Other plugins arrange the same idea differently.
+
+### Hop by hop
+
+<CodeTabs labels={['Routed', 'VXLAN overlay']}>
+
+```text
+1. Pod A: dst 10.244.2.7 is not on 10.244.1.0/24, so send it to the
+   gateway 10.244.1.1 out of eth0.
+2. The frame crosses the veth pair and comes out of the host end,
+   which is plugged into cni0. It is addressed to cni0's MAC, so the
+   bridge hands it up to node-1's IP layer.
+3. node-1 routing: 10.244.2.0/24 via 192.168.1.12 dev eth0.
+   Forwarding is on, so the packet is sent on, TTL minus one.
+4. node-1 eth0: a new Ethernet header, from node-1's MAC to node-2's
+   MAC. The IP header is untouched: 10.244.1.5 -> 10.244.2.7.
+5. The physical network delivers the frame to node-2's eth0.
+6. node-2 routing: 10.244.2.0/24 dev cni0. Forwarded to the bridge.
+7. The bridge looks up Pod B's MAC and sends the frame out of Pod B's
+   host-side veth.
+8. Pod B's eth0 receives it. Source 10.244.1.5: the real sender.
+```
+
+```text
+1. Pod A: dst 10.244.2.7 is not on 10.244.1.0/24, so send it to the
+   gateway 10.244.1.1 out of eth0.
+2. The frame crosses the veth pair, reaches cni0, and is handed up
+   to node-1's IP layer.
+3. node-1 routing: 10.244.2.0/24 via 10.244.2.0 dev flannel.1.
+4. Encapsulation: flannel.1 adds an inner Ethernet header (to
+   node-2's flannel.1 MAC), a VXLAN header (VNI 1), a UDP header and
+   an outer IP header 192.168.1.11 -> 192.168.1.12, using its FDB.
+5. node-1 routing for the outer packet: 192.168.1.0/24 dev eth0.
+   It leaves as ordinary UDP between two nodes.
+6. node-2 eth0 receives UDP on the VXLAN port. The kernel hands it to
+   node-2's flannel.1, which strips the outer headers.
+7. What is left is the original packet 10.244.1.5 -> 10.244.2.7.
+   node-2 routing: 10.244.2.0/24 dev cni0. Forwarded to the bridge.
+8. The bridge sends it out of Pod B's host-side veth, and Pod B's
+   eth0 receives it with source 10.244.1.5.
+```
+
+</CodeTabs>
+
+The same journey as a timeline, for the overlay case, which has every hop of the routed case plus two:
+
+<Steps>
+
+1. **Pod A's routing table** sends the packet to its gateway, out of `eth0`.
+2. **The veth pair** carries the frame into the host namespace.
+3. **The bridge** `cni0` receives it and, since it is addressed to the bridge itself, passes it to node-1's IP stack.
+4. **node-1's routing table** matches `10.244.2.0/24` and picks the VXLAN device `flannel.1`.
+5. **Encapsulation** wraps the packet in VXLAN, UDP and an outer IP header between the two nodes.
+6. **node-1's physical NIC** sends the outer packet onto the network.
+7. **node-2's physical NIC** receives it, and the kernel recognises UDP on the VXLAN port.
+8. **Decapsulation** in node-2's VXLAN device strips the outer headers.
+9. **node-2's routing table** matches its own block, `10.244.2.0/24 dev cni0`.
+10. **The bridge and Pod B's veth** deliver the frame into Pod B's namespace, where `eth0` receives it.
+
+</Steps>
+
+The reply takes the mirror path. Neither Pod's addresses were rewritten at any point, which is rule 2 holding.
+
+### What tcpdump shows on the wire
+
+Capture on node-1's physical interface while Pod A pings Pod B:
+
+<CodeTabs labels={['Routed', 'VXLAN overlay']}>
+
+```bash
+sudo tcpdump -ni eth0 icmp
+# IP 10.244.1.5 > 10.244.2.7: ICMP echo request, id 7, seq 1, length 64
+# IP 10.244.2.7 > 10.244.1.5: ICMP echo reply, id 7, seq 1, length 64
+```
+
+```bash
+# A plugin on the IANA port: tcpdump decodes UDP 4789 as VXLAN by itself.
+sudo tcpdump -ni eth0 udp port 4789
+# IP 192.168.1.11.38241 > 192.168.1.12.4789: VXLAN, flags [I] (0x08), vni 1
+# IP 10.244.1.5 > 10.244.2.7: ICMP echo request, id 7, seq 1, length 64
+
+# Flannel uses 8472, which tcpdump does not treat as VXLAN unless told to:
+sudo tcpdump -ni eth0 -T vxlan udp port 8472
+```
+
+</CodeTabs>
+
+The routed capture has one set of addresses, the Pods'. In the overlay capture each packet prints twice: once for the outer header, node to node over UDP, and once for the inner packet, Pod to Pod. A capture on `cni0` or on a Pod's veth shows only the inner packet in both cases, because encapsulation has not happened yet, or has already been undone.
+
+<Callout title="Rule of thumb: capture on both sides of each boundary">
+When Pod-to-Pod traffic fails, capture on the sending Pod's veth, then on the sending node's physical interface, then on the receiving node's physical interface, then on the receiving Pod's veth. The first place the packet is missing tells you which hop dropped it.
+</Callout>
+
+<Takeaway>
+A cross-node packet goes Pod `eth0`, veth, host routing, then either straight out of the NIC with Pod addresses (routed) or through a VXLAN device that wraps it in a node-to-node UDP packet (overlay), and the same steps in reverse on the far node. At no point are the Pod addresses rewritten.
+</Takeaway>
+
+## MTU: The 50 Bytes That Bite
+
+The **maximum transmission unit (MTU)** is the largest IP packet an interface will send in one piece. Ordinary Ethernet uses 1500 bytes. A VXLAN packet must fit within the underlay's MTU too, but it carries 50 bytes more than the Pod's packet: an outer IPv4 header (20), a UDP header (8), a VXLAN header (8) and the inner Ethernet header (14). The outer Ethernet header does not count, because the MTU measures the IP packet, not the frame. So if Pods were allowed 1500-byte packets, the encapsulated result would be 1550 bytes, too big for the link. The plugin therefore gives the Pod's `eth0` a smaller MTU, **1450** on a 1500-byte network, and sets the VXLAN device to match. Routed setups and native cloud IPs add no headers and can give Pods the full link MTU.
+
+Some underlays are bigger than 1500 (AWS supports 9001-byte jumbo frames inside a VPC); others are smaller, such as a path through a VPN. Either way, an overlay subtracts its overhead from the real path MTU.
+
+### What a mismatch looks like
+
+When the Pod MTU is larger than the path can carry, the failure has a recognisable shape:
+
+- **Small things work.** `ping` at its default size, DNS lookups, TCP handshakes and short HTTP requests all succeed, because their packets are small.
+- **Large things hang.** A request that returns a large body, a TLS handshake with a long certificate chain, an image pull or a query with a big result stalls after the connection opens, then times out.
+- **It depends on size, not on which Pods are involved,** and it often appears only across nodes, because same-node traffic never touches the underlay.
+
+The large packets are being dropped. Normally a router that cannot forward a packet sends back an ICMP "fragmentation needed" message so the sender can shrink its packets, a mechanism called **path MTU discovery**. If those ICMP messages are filtered somewhere, or the drop happens in a layer that does not report it, the sender never learns, and keeps resending packets that will never arrive.
+
+### How to check
+
+```bash
+# The MTU a Pod is using (works in images without iproute2).
+kubectl exec pod-a -- cat /sys/class/net/eth0/mtu
+# 1450
+
+# On the node: the physical interface and the VXLAN device.
+ip link show eth0 | head -1
+# 2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 ...
+ip -d link show flannel.1
+# ... mtu 1450 ... vxlan id 1 ... dstport 8472 ...
+
+# Probe the real path with packets that must not be fragmented.
+# 1422 bytes of ICMP data + 8 ICMP header + 20 IP header = 1450.
+ping -M do -s 1422 -c 3 10.244.2.7     # should succeed
+ping -M do -s 1472 -c 3 10.244.2.7     # 1500 bytes: should fail on a VXLAN Pod network
+```
+
+`-M do` (set the "don't fragment" bit) is an option of the iputils `ping` found on most Linux distributions. BusyBox's `ping` does not have it, so run the probe from the node or from a debug container with full networking tools (sec 10).
+
+<Callout title="Trap: the MTU nobody configured" kind="warn">
+Most plugins detect the node's MTU when they start and subtract their overhead. Problems appear when the detected interface is not the one traffic really leaves through, when the underlay path is smaller than the interface claims, or when two layers of encapsulation are stacked (an overlay inside a VPN, for example). If large transfers hang only across nodes, compare the Pod MTU with the real path MTU before looking at anything else.
+</Callout>
+
+<Takeaway>
+An overlay spends 50 bytes of each packet on VXLAN headers, so Pods get a smaller MTU than the link. If the Pod MTU is larger than the path can carry, small requests work and large ones hang. Check `/sys/class/net/eth0/mtu` in the Pod and probe the path with `ping -M do`.
+</Takeaway>
+
+## What the Pod Network Does Not Give You
+
+The Pod network delivers one thing: a packet sent to a Pod IP arrives at that Pod. Many things people expect from "the network" are left to other parts of Kubernetes on purpose, each with its own chapter.
+
+<Diagram caption="Reachability is the Pod network's only job; everything else is layered on top">
+	<WhatItLeaves />
+</Diagram>
+
+### Stable addresses
+
+A Pod's IP belongs to its sandbox. When a Deployment replaces a Pod, the new one gets a new IP, and even the same Pod can get a new IP if its sandbox is rebuilt (Chapter 11, sec 3). Nothing should store a Pod IP and expect it to stay valid. A **Service** puts one stable virtual IP in front of a changing set of Pods and spreads traffic across them. That virtual IP is translated to a Pod IP on the way, which is NAT, but it translates a Service address, not one Pod's address into another's, so the model still holds. Chapter 17 covers Services and kube-proxy.
+
+### Names
+
+Finding `payments.prod` by name is the job of **cluster DNS**, which maps Service names (and, for some Services, Pod names) to IPs. Chapter 18.
+
+### Traffic from outside
+
+Pod IPs are usually reachable only from inside the cluster network (native cloud IPs are the exception, within the VPC). Getting traffic from a browser on the internet to the right Pod needs a load balancer and HTTP routing: **Ingress** and the **Gateway API**, in Chapter 19.
+
+### Isolation
+
+The model says every Pod *can* reach every other Pod. By default, every Pod also *may*. A compromised Pod in one namespace can open connections to the database Pods in another. **NetworkPolicy** narrows that to the connections you intend. It is enforced by the network plugin, so it only works if your plugin supports it. Chapter 20.
+
+### Egress to the internet
+
+When a Pod connects to something outside the cluster network, such as a public API, the reply must find its way back. The internet has no route to `10.244.1.5`; that address is private, and thousands of other networks use it too. So for traffic leaving the cluster network, the node does exactly what Docker does: it **masquerades** the packet (a form of source NAT, or SNAT), replacing the Pod's address with the node's own, and connection tracking reverses the rewrite on the reply. On a cloud, a NAT gateway may translate it again on the way to the internet.
+
+Which destinations count as "outside" is a configuration choice. The plugin, or a separate agent, installs a rule like the one in sec 4, with exceptions for the Pod range and any other private ranges that should see real Pod addresses. **ip-masq-agent** is a small DaemonSet that exists only to manage that list: you give it the destination ranges that must *not* be masqueraded, and it masquerades traffic to everything else. This is the one place where "no NAT" stops applying, and it is consistent with the model, which only promises untranslated addresses between Pods.
+
+<Callout title="Why a remote firewall sees node IPs">
+If an external database or partner API allows traffic by source address, it sees the node's address (or the NAT gateway's), never the Pod's. Allowing "the Pod" means allowing every node it might run on. On EKS, Chapter 33 shows when the VPC CNI translates and when it does not, and Chapter 41 covers giving Pods their own security groups.
+</Callout>
+
+<Takeaway>
+The Pod network gives reachability between Pod IPs and nothing more. Stable addresses come from Services, names from DNS, outside access from Ingress and the Gateway API, and isolation from NetworkPolicy. Traffic to the internet is masqueraded at the node, which is allowed because "no NAT" only covers Pod-to-Pod traffic.
+</Takeaway>
+
+## Hands-On: Pod Networking in kind
+
+These exercises need a kind cluster with more than one node, so that traffic has to cross between nodes. Each kind node is a Docker container, and the nodes are connected by a Docker network, by default named `kind`.
+
+```bash
+cat > kind-net.yaml <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+EOF
+kind create cluster --name net --config kind-net.yaml
+kubectl get nodes -o wide
+# NAME                STATUS   ROLES           ...   INTERNAL-IP   ...
+# net-control-plane   Ready    control-plane   ...   172.18.0.3    ...
+# net-worker          Ready    <none>          ...   172.18.0.2    ...
+# net-worker2         Ready    <none>          ...   172.18.0.4    ...
+```
+
+Your node addresses will differ. kind's default network plugin is **kindnet**, and its default Pod range is `10.244.0.0/16`.
+
+### 1. Read each node's Pod block
+
+```bash
+kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.podCIDR}{"\n"}{end}'
+# net-control-plane   10.244.0.0/24
+# net-worker          10.244.1.0/24
+# net-worker2         10.244.2.0/24
+```
+
+Which node gets which block depends on the order in which they registered. This is sec 5 in practice: one `/24` per node, from one `/16`.
+
+### 2. Two Pods on two nodes
+
+`nodeName` skips the scheduler and pins each Pod to a node (Chapter 11), which is what an experiment needs. For real workloads, spread Pods with anti-affinity (Chapter 10) instead. Save this as `pods.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-a
+spec:
+  nodeName: net-worker
+  containers:
+  - name: shell
+    image: busybox:1.36
+    command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-b
+spec:
+  nodeName: net-worker2
+  containers:
+  - name: web
+    image: nginx:1.27
+    ports:
+    - containerPort: 80
+```
+
+```bash
+kubectl apply -f pods.yaml
+kubectl get pods -o wide
+# NAME    READY   STATUS    RESTARTS   AGE   IP           NODE          ...
+# pod-a   1/1     Running   0          20s   10.244.1.2   net-worker    ...
+# pod-b   1/1     Running   0          20s   10.244.2.2   net-worker2   ...
+B_IP=$(kubectl get pod pod-b -o jsonpath='{.status.podIP}')
+```
+
+Each Pod's IP sits inside its node's block. Now check rule 4 from inside, and cross the node boundary:
+
+```bash
+# The address on the Pod's own interface is the one Kubernetes reports.
+kubectl exec pod-a -- ip -4 addr show eth0
+# 2: eth0@if5: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 ...
+#     inet 10.244.1.2/24 ... scope global eth0
+
+# Pod to Pod across nodes: ICMP, then HTTP.
+kubectl exec pod-a -- ping -c 2 $B_IP
+# 64 bytes from 10.244.2.2: seq=0 ttl=62 time=0.142 ms
+kubectl exec pod-a -- wget -qO- http://$B_IP | grep title
+# <title>Welcome to nginx!</title>
+
+# nginx logs the real client address: no NAT between Pods.
+kubectl logs pod-b | tail -1
+# 10.244.1.2 - - [28/Nov/2026:10:21:07 +0000] "GET / HTTP/1.1" 200 615 "-" "Wget" "-"
+```
+
+The TTL tells a story: the reply left Pod B with 64, was forwarded by net-worker2 and then net-worker, and arrived with 62. Two routers, no tunnel, no translation.
+
+### 3. Look at the node's wiring
+
+Read the interfaces and routes of the node that runs Pod A. kind's node image includes iproute2.
+
+```bash
+docker exec net-worker ip -brief link | grep veth
+# veth3c9a1e7f@if2   UP             ...
+
+docker exec net-worker ip route
+# default via 172.18.0.1 dev eth0
+# 10.244.0.0/24 via 172.18.0.3 dev eth0
+# 10.244.1.2 dev veth3c9a1e7f scope host
+# 10.244.2.0/24 via 172.18.0.4 dev eth0
+# 172.18.0.0/16 dev eth0 proto kernel scope link src 172.18.0.2
+```
+
+Your interface names and addresses will differ, and the output is trimmed. Read it line by line against this chapter:
+
+- **No `cni0` bridge.** kindnet uses the routed point-to-point design from sec 3: each local Pod gets a `/32` host route to its veth, here `10.244.1.2 dev veth3c9a1e7f`.
+- **One route per other node's block**, with that node's address as the next hop. This is the routed family from sec 6, the same idea as Flannel's host-gw. It works because every kind node sits on the same Docker network, one layer 2 segment.
+- **No VXLAN device.** `docker exec net-worker ip -d link show type vxlan` prints nothing.
+
+The `@if5` on Pod A's `eth0` and the `@if2` on the host's veth name each other's interface index: the two ends of one cable.
+
+### 4. Capture the traffic
+
+kind's node image may not include tcpdump, and you should not need to install tools on a node. Instead, start a **node debug Pod**: `kubectl debug node/...` creates a Pod on that node that shares the node's network namespace, so it sees the node's interfaces. The `netadmin` profile gives it the capabilities that packet capture needs, and the `nicolaka/netshoot` image has tcpdump and the full iputils `ping`.
+
+```bash
+kubectl debug node/net-worker2 -it --profile=netadmin --image=nicolaka/netshoot
+
+# Inside the debug Pod, which shares net-worker2's network namespace:
+tcpdump -ni eth0 icmp
+```
+
+In a second terminal, ping again with `kubectl exec pod-a -- ping -c 2 $B_IP`. The capture shows:
+
+```bash
+# IP 10.244.1.2 > 10.244.2.2: ICMP echo request, id 11, seq 0, length 64
+# IP 10.244.2.2 > 10.244.1.2: ICMP echo reply, id 11, seq 0, length 64
+```
+
+Pod addresses on the node's physical interface, with no outer header: the routed capture from sec 7. While you are in the debug Pod, try the MTU probe from sec 8: `ping -M do -s 1472 -c 2 10.244.1.2` succeeds here, because a routed network leaves Pods the full 1500 bytes. Exit the shell, then delete the debug Pod; `kubectl get pods` lists it with a `node-debugger-` prefix.
+
+### 5. Egress, and clean up
+
+```bash
+# A Pod reaching the internet leaves with the node's address, not its own.
+kubectl exec pod-a -- wget -qO- -T 5 http://example.com | grep -m1 title
+# <title>Example Domain</title>
+
+kind delete cluster --name net
+```
+
+kindnet masquerades traffic from Pods to destinations outside the cluster's ranges, and Docker masquerades it again as it leaves your machine. Neither touched the Pod-to-Pod traffic you captured.
+
+### From one network to many plugins
+
+Everything you saw here was built by kindnet, a deliberately small plugin. Production plugins add their own IPAM, overlays, BGP, eBPF data planes and NetworkPolicy enforcement. Chapter 16 opens up the CNI interface they all implement and compares Flannel, Calico and Cilium.
+
+<Takeaway>
+The Pod network model is a contract: every Pod has its own IP, and every Pod can reach every other Pod at that IP with no translation. Inside a node it is built from network namespaces, veth pairs and either a bridge or per-Pod routes. Across nodes, each node's block of addresses is either routed directly, carried in a VXLAN overlay, or replaced by real cloud addresses. Everything else, from stable names to isolation, is layered on top.
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| A Pod's IP and node | `kubectl get pod <pod> -o wide` |
+| Every node's Pod block | `kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.podCIDR}{"\n"}{end}'` |
+| Interfaces and routes inside a Pod | `kubectl exec <pod> -- ip addr` and `kubectl exec <pod> -- ip route` |
+| The Pod's MTU (no tools needed in the image) | `kubectl exec <pod> -- cat /sys/class/net/eth0/mtu` |
+| Routes on a kind node | `docker exec <node> ip route` |
+| Which host veth belongs to a Pod | Note N in the Pod's `eth0@ifN`, then find index N in `ip -o link` on the node |
+| A shell in the node's network namespace | `kubectl debug node/<node> -it --profile=netadmin --image=nicolaka/netshoot` |
+| Whether IP forwarding is on | `sysctl net.ipv4.ip_forward` (on the node) |
+| VXLAN devices and their UDP port | `ip -d link show type vxlan` (on the node) |
+| Which node a VXLAN MAC lives on | `bridge fdb show dev <vxlan-device>` |
+| Pod traffic on the wire | `tcpdump -ni eth0 host <pod-ip>` (routed) or `tcpdump -ni eth0 udp port 4789` (VXLAN; use `-T vxlan` for port 8472) |
+| Whether large packets fit the path | `ping -M do -s <mtu minus 28> <pod-ip>` (iputils ping) |
+| Masquerade rules for egress | `sudo iptables -t nat -S POSTROUTING` (on the node) |
+
+### Check yourself
+
+1. Two copies of a web service, both listening on 8080, are scheduled onto one node. Why is that a problem under Docker's default networking and not in Kubernetes?
+2. State the four rules of the Kubernetes network model. Which rule lets the kubelet run readiness probes, and which lets a Pod safely tell other Pods its own address?
+3. A node's routing table has the line `10.244.2.0/24 via 192.168.1.12 dev eth0`. Which cross-node family is this, what does the line mean, and what must be true of the network between the nodes for it to work?
+4. In a VXLAN cluster, `tcpdump` on a node's `eth0` shows each packet twice with different addresses. Explain both lines, and why the Pod MTU is 1450 on a 1500-byte network.
+5. Small HTTP requests between Pods on different nodes work, but large downloads hang. Pods on the same node have no problem. What do you suspect, and which two commands would you run first?
+6. The model forbids NAT between Pods, yet a Pod's traffic to a public API arrives with the node's address. Why is that consistent with the model?

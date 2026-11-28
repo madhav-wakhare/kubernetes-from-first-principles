@@ -1,0 +1,61 @@
+<svg viewBox="0 0 720 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A routed Pod network across two nodes. Pod A, 10.244.1.5, on node-1 sends to Pod B, 10.244.2.7, on node-2. Node-1's routing table has 10.244.2.0/24 via 192.168.1.12, so the packet leaves node-1's eth0 addressed from 10.244.1.5 to 10.244.2.7, unchanged, and crosses the physical network to node-2. Node-2's table has 10.244.2.0/24 dev cni0 and delivers it to Pod B. This works only if the network between the nodes carries Pod IPs: a shared layer 2 segment, BGP, or cloud route tables">
+	<defs>
+		<linearGradient id="ch15-rt-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch15-rt-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ROUTED: POD IPS TRAVEL AS THEY ARE</text>
+
+	<rect x="20" y="32" width="300" height="208" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="400" y="32" width="300" height="208" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">
+		<text x="36" y="52">node-1</text>
+		<text x="416" y="52">node-2</text>
+	</g>
+
+	<!-- Pods -->
+	<rect x="36" y="62" width="140" height="44" rx="8" fill="url(#ch15-rt-grad)" />
+	<rect x="416" y="62" width="140" height="44" rx="8" fill="url(#ch15-rt-grad)" />
+	<g fill="var(--dg-on-accent)">
+		<text x="50" y="80" font-size="12.5" font-weight="700">Pod A</text>
+		<text x="50" y="97" class="mono" font-size="10.5">10.244.1.5</text>
+		<text x="430" y="80" font-size="12.5" font-weight="700">Pod B</text>
+		<text x="430" y="97" class="mono" font-size="10.5">10.244.2.7</text>
+	</g>
+
+	<!-- Route tables -->
+	<rect x="36" y="118" width="268" height="62" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="416" y="118" width="268" height="62" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="50" y="138" font-weight="700" fill="var(--dg-ink)">ip route</text>
+		<text x="50" y="156">10.244.1.0/24 dev cni0</text>
+		<text x="50" y="171" fill="var(--dg-accent)" font-weight="700">10.244.2.0/24 via 192.168.1.12</text>
+		<text x="430" y="138" font-weight="700" fill="var(--dg-ink)">ip route</text>
+		<text x="430" y="156" fill="var(--dg-accent)" font-weight="700">10.244.2.0/24 dev cni0</text>
+		<text x="430" y="171">10.244.1.0/24 via 192.168.1.11</text>
+	</g>
+
+	<!-- eth0 -->
+	<rect x="36" y="192" width="190" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ink-2)" />
+	<rect x="416" y="192" width="190" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ink-2)" />
+	<g class="mono" font-size="12" fill="var(--dg-ink)">
+		<text x="50" y="214"><tspan font-weight="700">eth0</tspan> 192.168.1.11</text>
+		<text x="430" y="214"><tspan font-weight="700">eth0</tspan> 192.168.1.12</text>
+	</g>
+
+	<!-- Path -->
+	<g stroke="var(--dg-accent)" stroke-width="2" fill="none">
+		<line x1="190" y1="84" x2="250" y2="84" />
+		<line x1="250" y1="84" x2="250" y2="114" marker-end="url(#ch15-rt-arrow)" />
+		<line x1="131" y1="180" x2="131" y2="189" marker-end="url(#ch15-rt-arrow)" />
+		<polyline points="131,226 131,268 511,268 511,230" marker-end="url(#ch15-rt-arrow)" />
+		<line x1="511" y1="192" x2="511" y2="184" marker-end="url(#ch15-rt-arrow)" />
+		<line x1="640" y1="114" x2="640" y2="84" />
+		<line x1="640" y1="84" x2="560" y2="84" marker-end="url(#ch15-rt-arrow)" />
+	</g>
+
+	<!-- Wire -->
+	<rect x="150" y="256" width="340" height="24" rx="6" fill="var(--dg-bg)" stroke="var(--dg-accent)" />
+	<text x="320" y="272" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">on the wire: 10.244.1.5 → 10.244.2.7</text>
+	<text x="360" y="300" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">physical network or VPC between the nodes</text>
+	<text x="20" y="326" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Needs a network that will carry Pod IPs: one L2 segment, BGP peers, or cloud route tables.</text>
+</svg>

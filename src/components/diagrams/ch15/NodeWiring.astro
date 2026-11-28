@@ -1,0 +1,70 @@
+<svg viewBox="0 0 720 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="One node. Pod A and Pod B each have their own network namespace with an eth0 interface, 10.244.1.5 and 10.244.1.6. Each eth0 is one end of a veth pair whose other end, veth-a or veth-b, sits in the host network namespace and is attached to the cni0 bridge, which holds the gateway address 10.244.1.1. Inside each Pod the default route points at 10.244.1.1. Traffic for other destinations leaves the bridge into the host routing table and, with IP forwarding on, out of the node's eth0 at 192.168.1.11">
+	<defs>
+		<linearGradient id="ch15-nw-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch15-nw-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE NODE: THE HOST NETWORK NAMESPACE</text>
+	<rect x="20" y="32" width="680" height="270" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+
+	<!-- Pods -->
+	<rect x="40" y="50" width="190" height="92" rx="10" fill="var(--dg-bg)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<rect x="250" y="50" width="190" height="92" rx="10" fill="var(--dg-bg)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<g class="mono" font-size="10.5" fill="var(--dg-accent)" font-weight="700">
+		<text x="54" y="68">Pod A netns</text>
+		<text x="264" y="68">Pod B netns</text>
+	</g>
+	<rect x="54" y="78" width="162" height="48" rx="8" fill="url(#ch15-nw-grad)" />
+	<rect x="264" y="78" width="162" height="48" rx="8" fill="url(#ch15-nw-grad)" />
+	<g class="mono" fill="var(--dg-on-accent)">
+		<text x="68" y="98" font-size="12" font-weight="700">eth0</text>
+		<text x="68" y="115" font-size="10.5">10.244.1.5/24</text>
+		<text x="278" y="98" font-size="12" font-weight="700">eth0</text>
+		<text x="278" y="115" font-size="10.5">10.244.1.6/24</text>
+	</g>
+
+	<!-- Pod route note -->
+	<rect x="470" y="50" width="210" height="92" rx="10" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="484" y="70" font-weight="700" fill="var(--dg-ink)">inside each Pod</text>
+		<text x="484" y="92">default via 10.244.1.1</text>
+		<text x="484" y="108">10.244.1.0/24 dev eth0</text>
+		<text x="484" y="128">(one routing table per Pod)</text>
+	</g>
+
+	<!-- veth pairs -->
+	<line x1="135" y1="126" x2="135" y2="172" stroke="var(--dg-accent)" stroke-width="3" />
+	<line x1="345" y1="126" x2="345" y2="172" stroke="var(--dg-accent)" stroke-width="3" />
+	<g class="mono" font-size="10.5" fill="var(--dg-accent)">
+		<text x="143" y="156">veth pair</text>
+		<text x="353" y="156">veth pair</text>
+	</g>
+	<rect x="80" y="172" width="110" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ink-2)" />
+	<rect x="290" y="172" width="110" height="34" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ink-2)" />
+	<g class="mono" font-size="12" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="135" y="194">veth-a</text>
+		<text x="345" y="194">veth-b</text>
+	</g>
+	<line x1="135" y1="206" x2="135" y2="226" stroke="var(--dg-ink-2)" stroke-width="1.4" />
+	<line x1="345" y1="206" x2="345" y2="226" stroke="var(--dg-ink-2)" stroke-width="1.4" />
+
+	<!-- Bridge -->
+	<rect x="40" y="226" width="400" height="48" rx="10" fill="url(#ch15-nw-grad)" />
+	<text x="240" y="246" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">cni0 bridge</text>
+	<text x="240" y="263" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">10.244.1.1/24, the Pods' gateway</text>
+
+	<!-- Host routes -->
+	<rect x="470" y="160" width="210" height="56" rx="10" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="484" y="180" font-weight="700" fill="var(--dg-ink)">host routing table</text>
+		<text x="484" y="200">10.244.1.0/24 dev cni0</text>
+	</g>
+
+	<!-- Node eth0 -->
+	<rect x="520" y="230" width="160" height="44" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ink-2)" />
+	<text x="534" y="249" class="mono" font-size="12" font-weight="700" fill="var(--dg-ink)">eth0</text>
+	<text x="534" y="265" class="mono" font-size="10.5" fill="var(--dg-ink-2)">192.168.1.11</text>
+	<line x1="440" y1="252" x2="516" y2="252" stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch15-nw-arrow)" />
+	<text x="478" y="244" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">ip_forward</text>
+
+	<text x="20" y="324" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Same-node Pods talk through the bridge; everything else goes to the host routing table.</text>
+</svg>

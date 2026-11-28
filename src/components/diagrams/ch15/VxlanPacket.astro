@@ -1,0 +1,61 @@
+<svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A VXLAN-encapsulated frame. The original Pod packet, an inner IPv4 header from 10.244.1.5 to 10.244.2.7 plus its payload, is wrapped in an inner Ethernet header of 14 bytes, a VXLAN header of 8 bytes carrying the network identifier, a UDP header of 8 bytes to port 4789 or, with Flannel, 8472, and an outer IPv4 header of 20 bytes from node 192.168.1.11 to node 192.168.1.12. Those four headers add 50 bytes inside the link MTU, so on a 1500-byte link the Pod MTU becomes 1450. An outer Ethernet header goes on the front as on any frame">
+	<defs>
+		<linearGradient id="ch15-vx-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">VXLAN: A POD PACKET INSIDE A NODE PACKET</text>
+
+	<!-- Braces -->
+	<g stroke="var(--dg-warn)" stroke-width="1.4" fill="none">
+		<polyline points="112,58 112,50 488,50 488,58" />
+	</g>
+	<text x="300" y="42" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-warn)">overhead inside the MTU: 50 bytes</text>
+	<g stroke="var(--dg-accent)" stroke-width="1.4" fill="none">
+		<polyline points="492,58 492,50 698,50 698,58" />
+	</g>
+	<text x="595" y="42" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-accent)">original Pod packet</text>
+
+	<!-- Segments -->
+	<rect x="20" y="62" width="88" height="56" rx="6" fill="var(--dg-surface)" stroke="var(--dg-line)" stroke-dasharray="4 3" />
+	<rect x="112" y="62" width="116" height="56" rx="6" fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-width="1.5" />
+	<rect x="232" y="62" width="68" height="56" rx="6" fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-width="1.5" />
+	<rect x="304" y="62" width="76" height="56" rx="6" fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-width="1.5" />
+	<rect x="384" y="62" width="104" height="56" rx="6" fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-width="1.5" />
+	<rect x="492" y="62" width="110" height="56" rx="6" fill="url(#ch15-vx-grad)" />
+	<rect x="606" y="62" width="94" height="56" rx="6" fill="url(#ch15-vx-grad)" />
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="64" y="86" fill="var(--dg-ink-2)">outer Eth</text>
+		<text x="170" y="86">outer IPv4</text>
+		<text x="266" y="86">UDP</text>
+		<text x="342" y="86">VXLAN</text>
+		<text x="436" y="86">inner Eth</text>
+		<text x="547" y="86" fill="var(--dg-on-accent)">inner IPv4</text>
+		<text x="653" y="86" fill="var(--dg-on-accent)">payload</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="64" y="106">14 B</text>
+		<text x="170" y="106">20 B</text>
+		<text x="266" y="106">8 B</text>
+		<text x="342" y="106">8 B</text>
+		<text x="436" y="106">14 B</text>
+		<text x="547" y="106" fill="var(--dg-on-accent)">20 B</text>
+		<text x="653" y="106" fill="var(--dg-on-accent)">ICMP / TCP</text>
+	</g>
+
+	<!-- Details -->
+	<rect x="20" y="138" width="680" height="118" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="36" y="160">outer IPv4</text>
+		<text x="36" y="182">UDP</text>
+		<text x="36" y="204">VXLAN</text>
+		<text x="36" y="226">inner Eth</text>
+		<text x="36" y="248" fill="var(--dg-accent)">inner IPv4</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="130" y="160">192.168.1.11 → 192.168.1.12 (node addresses)</text>
+		<text x="130" y="182">to port 4789 (IANA), or 8472 with Flannel</text>
+		<text x="130" y="204">VNI: which virtual network the frame belongs to</text>
+		<text x="130" y="226">MAC addresses of the two nodes' VXLAN devices</text>
+		<text x="130" y="248">10.244.1.5 → 10.244.2.7 (Pod addresses, untouched)</text>
+	</g>
+	<text x="20" y="282" class="mono" font-size="10.5" fill="var(--dg-ink-2)">The outer Ethernet header sits outside the MTU. On a 1500-byte link: 1500 - 50 = 1450 for Pods.</text>
+</svg>

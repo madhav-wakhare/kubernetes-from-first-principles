@@ -1,0 +1,53 @@
+<svg viewBox="0 0 720 280" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The cluster CIDR 10.244.0.0/16 is split into one /24 per node by the node IPAM controller in kube-controller-manager. The control-plane node gets podCIDR 10.244.0.0/24, worker gets 10.244.1.0/24, worker2 gets 10.244.2.0/24, and the remaining /24 blocks stay free for nodes that join later. Each node's CNI plugin hands out Pod IPs only from its own block, so no two nodes can give out the same address">
+	<defs>
+		<linearGradient id="ch15-cidr-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE CLUSTER RANGE, ONE BLOCK PER NODE</text>
+
+	<rect x="20" y="34" width="680" height="50" rx="10" fill="url(#ch15-cidr-grad)" />
+	<text x="360" y="56" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">cluster CIDR 10.244.0.0/16</text>
+	<text x="360" y="74" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">65,536 addresses, 256 blocks of /24</text>
+
+	<g stroke="var(--dg-ink-2)" stroke-width="1.2">
+		<line x1="99" y1="84" x2="99" y2="120" />
+		<line x1="273" y1="84" x2="273" y2="120" />
+		<line x1="447" y1="84" x2="447" y2="120" />
+	</g>
+	<line x1="621" y1="84" x2="621" y2="120" stroke="var(--dg-line)" stroke-width="1.2" stroke-dasharray="4 3" />
+
+	<g fill="var(--dg-surface)">
+		<rect x="20" y="120" width="158" height="96" rx="10" stroke="var(--dg-accent)" stroke-width="1.5" />
+		<rect x="194" y="120" width="158" height="96" rx="10" stroke="var(--dg-accent)" stroke-width="1.5" />
+		<rect x="368" y="120" width="158" height="96" rx="10" stroke="var(--dg-accent)" stroke-width="1.5" />
+		<rect x="542" y="120" width="158" height="96" rx="10" stroke="var(--dg-line)" stroke-dasharray="5 4" />
+	</g>
+	<g font-size="12.5" font-weight="700" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="99" y="144">control-plane</text>
+		<text x="273" y="144">worker</text>
+		<text x="447" y="144">worker2</text>
+		<text x="621" y="144" fill="var(--dg-ink-2)">not yet used</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="99" y="166">podCIDR</text>
+		<text x="273" y="166">podCIDR</text>
+		<text x="447" y="166">podCIDR</text>
+		<text x="621" y="166">10.244.3.0/24</text>
+		<text x="621" y="182">to</text>
+		<text x="621" y="198">10.244.255.0/24</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-accent)" font-weight="700">
+		<text x="99" y="182">10.244.0.0/24</text>
+		<text x="273" y="182">10.244.1.0/24</text>
+		<text x="447" y="182">10.244.2.0/24</text>
+	</g>
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">
+		<text x="99" y="200">Pods 10.244.0.x</text>
+		<text x="273" y="200">Pods 10.244.1.x</text>
+		<text x="447" y="200">Pods 10.244.2.x</text>
+	</g>
+
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="246">Allocated by the node IPAM controller in kube-controller-manager</text>
+		<text x="20" y="264">(--allocate-node-cidrs, --cluster-cidr, --node-cidr-mask-size), stored in node.spec.podCIDRs</text>
+	</g>
+</svg>
