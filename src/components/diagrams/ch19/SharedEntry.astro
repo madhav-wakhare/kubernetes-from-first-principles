@@ -1,0 +1,71 @@
+<svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two panels. Left: one LoadBalancer Service per app. Three separate layer 4 load balancers, one each for the shop, blog and api Services, which means three addresses and three bills, no host or path rules, and TLS handled inside every app. Right: one shared entry point. A single load balancer with one address sends all traffic to a proxy configured by Ingress or Gateway API, which applies host and path rules and terminates TLS, then forwards each request to the shop, blog or api Service">
+	<defs>
+		<linearGradient id="ch19-se-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch19-se-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+		<marker id="ch19-se-arrow-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE LOAD BALANCER PER APP, OR ONE FRONT DOOR</text>
+
+	<!-- Panels -->
+	<rect x="20" y="32" width="330" height="258" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="370" y="32" width="330" height="258" rx="10" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<g class="mono" font-size="11" font-weight="700">
+		<text x="36" y="54" fill="var(--dg-ink-2)">type: LoadBalancer, per app</text>
+		<text x="386" y="54" fill="var(--dg-accent)">one shared entry point</text>
+	</g>
+
+	<!-- Left: three LBs -->
+	<rect x="36" y="70" width="90" height="40" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<rect x="140" y="70" width="90" height="40" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<rect x="244" y="70" width="90" height="40" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<g text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="81" y="95">LB, L4</text>
+		<text x="185" y="95">LB, L4</text>
+		<text x="289" y="95">LB, L4</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.5" fill="none">
+		<line x1="81" y1="110" x2="81" y2="146" marker-end="url(#ch19-se-arrow)" />
+		<line x1="185" y1="110" x2="185" y2="146" marker-end="url(#ch19-se-arrow)" />
+		<line x1="289" y1="110" x2="289" y2="146" marker-end="url(#ch19-se-arrow)" />
+	</g>
+	<rect x="36" y="150" width="90" height="40" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="140" y="150" width="90" height="40" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="244" y="150" width="90" height="40" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<g text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="81" y="174">svc shop</text>
+		<text x="185" y="174">svc blog</text>
+		<text x="289" y="174">svc api</text>
+	</g>
+	<g class="mono" font-size="10.5">
+		<text x="36" y="222" fill="var(--dg-warn)">- three addresses, three bills</text>
+		<text x="36" y="242" fill="var(--dg-warn)">- no host or path rules (L4 only)</text>
+		<text x="36" y="262" fill="var(--dg-warn)">- TLS and certificates in every app</text>
+	</g>
+
+	<!-- Right: one LB, one proxy -->
+	<rect x="390" y="70" width="290" height="34" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<text x="535" y="92" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">one load balancer, one address</text>
+	<line x1="535" y1="104" x2="535" y2="116" stroke="var(--dg-accent)" stroke-width="1.6" marker-end="url(#ch19-se-arrow-acc)" />
+	<rect x="390" y="120" width="290" height="50" rx="8" fill="url(#ch19-se-grad)" />
+	<g text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="535" y="141" font-size="12.5" font-weight="700">proxy (Ingress or Gateway)</text>
+		<text x="535" y="160" class="mono" font-size="10.5">host and path rules, TLS</text>
+	</g>
+	<g stroke="var(--dg-accent)" stroke-width="1.6" fill="none">
+		<polyline points="450,170 450,182 435,182 435,192" marker-end="url(#ch19-se-arrow-acc)" />
+		<line x1="535" y1="170" x2="535" y2="192" marker-end="url(#ch19-se-arrow-acc)" />
+		<polyline points="620,170 620,182 635,182 635,192" marker-end="url(#ch19-se-arrow-acc)" />
+	</g>
+	<rect x="390" y="196" width="90" height="36" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="490" y="196" width="90" height="36" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="590" y="196" width="90" height="36" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<g text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="435" y="218">svc shop</text>
+		<text x="535" y="218">svc blog</text>
+		<text x="635" y="218">svc api</text>
+	</g>
+	<g class="mono" font-size="10.5">
+		<text x="390" y="254" fill="var(--dg-ok)">+ one address, one place for certs</text>
+		<text x="390" y="274" fill="var(--dg-ok)">+ L7: hosts, paths, headers</text>
+	</g>
+</svg>

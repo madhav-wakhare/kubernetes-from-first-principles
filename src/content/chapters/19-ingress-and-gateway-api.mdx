@@ -1,24 +1,1259 @@
 ---
 title: "Ingress and Gateway API"
-summary: "Getting HTTP traffic from outside the cluster to the right Service."
+summary: "A first-principles walkthrough of how HTTP traffic from outside the cluster reaches the right Service: why one load balancer per app does not scale, how the Ingress resource and its controllers turn host and path rules into proxy configuration, and why Gateway API replaced Ingress's single object with GatewayClass, Gateway and Route resources owned by different people. It covers matching, filters, weighted traffic splitting, cross-namespace references, TLS termination and passthrough, and where the load balancer actually runs. Written so that when a request from the internet gets a 404, a 503 or the wrong certificate, you know which object and which hop to look at."
 chapter: 19
 duration: "2-3 hours"
 part: networking
-status: outline
 ---
 
-## Ingress resources and controllers
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import SharedEntry from '../../components/diagrams/ch19/SharedEntry.astro';
+import ControllerLoop from '../../components/diagrams/ch19/ControllerLoop.astro';
+import HostPathRouting from '../../components/diagrams/ch19/HostPathRouting.astro';
+import RoleSplit from '../../components/diagrams/ch19/RoleSplit.astro';
+import WeightedSplit from '../../components/diagrams/ch19/WeightedSplit.astro';
+import TlsModes from '../../components/diagrams/ch19/TlsModes.astro';
 
-_To be written._
+## The Front-Door Problem
 
-## Limits of Ingress
+Chapter 17 ended with a way in from outside: a **LoadBalancer Service**, which asks a cloud controller for an external load balancer and points it at the Service's node ports or Pods. It works, and for one application it is often enough. This chapter answers the question that comes next: **when many applications share a cluster, how does HTTP traffic from the internet reach the right Service?**
 
-_To be written._
+### Why one load balancer per app does not scale
 
-## Gateway API: GatewayClass, Gateway, HTTPRoute
+Take a cluster that runs a shop, a blog and a public API. Give each one a LoadBalancer Service and you get three load balancers, each with its own address, DNS record, hourly bill and TLS setup. At thirty services you have thirty of each.
 
-_To be written._
+Cost is the obvious problem. The deeper one is the **layer**. A LoadBalancer Service works at **layer 4**: it sees TCP connections, source and destination addresses, and ports. It never sees the HTTP request inside the connection, so it cannot read the `Host` header, the path or a cookie. It cannot send `shop.example.com/api` to one Service and `shop.example.com/` to another, because at layer 4 those are the same thing: a TCP connection to port 443.
 
-## TLS termination
+<Diagram caption="Three layer 4 load balancers, or one shared entry point that understands HTTP">
+	<SharedEntry />
+</Diagram>
 
-_To be written._
+### What we actually want
+
+Each of these requirements shows up later as a field in an API:
+
+- **One entry point.** One address for the whole cluster, so DNS points many names at one place.
+- **Host-based routing.** `shop.example.com` and `blog.example.com` arrive at the same address and go to different Services.
+- **Path-based routing.** `/api` and `/` on the same host go to different Services.
+- **TLS in one place.** Certificates live at the entry point, set up once and shared, not inside every application.
+
+All four require something that **terminates the client's connection and reads the HTTP request**: a layer 7 reverse proxy. That proxy has to know about Services and Pods, and it has to be configured by people who do not want to write NGINX or Envoy config by hand. Kubernetes has two APIs for describing what that proxy should do: the older **Ingress** (secs 2 to 4) and its successor, **Gateway API** (secs 5 to 7).
+
+<Takeaway>
+
+A LoadBalancer Service gives every app its own layer 4 load balancer, which is expensive and blind to HTTP. Host and path routing, TLS in one place and shared policy all need a layer 7 proxy at the edge of the cluster, configured through the Kubernetes API.
+
+</Takeaway>
+
+## The Ingress Resource
+
+An **Ingress** is an API object, in the `networking.k8s.io/v1` group, that describes **HTTP and HTTPS routing rules from outside the cluster to Services inside it**. Each rule says: requests for this host, on this path, go to this Service and port. An Ingress can also name a **TLS certificate** to serve for its hosts and a **default backend** for requests that match no rule.
+
+That is all an Ingress is: a description. Keep that in mind for sec 3.
+
+### A complete Ingress
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  ingressClassName: nginx            # which controller implements this (sec 3)
+  tls:
+  - hosts:
+    - shop.example.com
+    secretName: shop-tls             # a kubernetes.io/tls Secret in this namespace
+  defaultBackend:                    # requests that match no rule
+    service:
+      name: fallback
+      port:
+        number: 80
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: shop-api
+            port:
+              number: 80
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: shop-web
+            port:
+              name: http             # a named Service port also works
+  - host: blog.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: blog
+            port:
+              number: 80
+```
+
+### Rules, hosts and backends
+
+Each entry in **`rules`** has an optional **`host`** and a list of **`paths`**. A request is matched by host first, then by path.
+
+- **`host`** is compared with the request's `Host` header (or, for HTTP/2, the `:authority`). It must be a DNS name, not an IP address. A rule with **no host** applies to every request that reaches the controller's address.
+- A **wildcard host** such as `*.example.com` matches exactly one extra label: `shop.example.com` matches, but `a.shop.example.com` and `example.com` do not.
+- Each path's **`backend.service`** names a Service **in the same namespace as the Ingress**, and a port by `number` or by `name`. An Ingress cannot point at a Service in another namespace. That limit matters in sec 4.
+
+### pathType: three ways to compare a path
+
+Every path must declare a **`pathType`**:
+
+| pathType | Matches | `/api` matches `/api/cart`? | `/api` matches `/apix`? |
+|---|---|---|---|
+| **`Exact`** | The path exactly, case-sensitive | No | No |
+| **`Prefix`** | The path split on `/` into elements, compared element by element | Yes | **No** |
+| **`ImplementationSpecific`** | Whatever the controller decides; often regular expressions | Depends on the controller | Depends on the controller |
+
+`Prefix` works on **path elements, not characters**. `/api` matches `/api`, `/api/` and `/api/cart`, because their first element is `api`. It does not match `/apix`, whose first element is `apix`. A trailing slash in the rule is ignored, so `/api/` and `/api` behave the same.
+
+When several paths match, the **longest** one wins, and if two are the same length, `Exact` beats `Prefix`. That is why the order of `paths` in the YAML above does not matter: `/api/cart` goes to `shop-api` because `/api` is longer than `/`.
+
+<Diagram caption="The host picks the rule, then the longest matching path element picks the Service">
+	<HostPathRouting />
+</Diagram>
+
+### The default backend
+
+**`spec.defaultBackend`** catches requests that match no rule. Without it, the controller supplies its own fallback, usually a 404. Because many controllers merge all Ingresses into one configuration, two Ingresses that each set a default backend conflict, and each controller resolves that its own way.
+
+### TLS
+
+The **`tls`** list pairs hostnames with a **Secret** of type `kubernetes.io/tls`, holding `tls.crt` (the certificate chain) and `tls.key` (the private key), in the Ingress's namespace. The controller serves that certificate to clients asking for those hosts. Sec 7 covers how the certificate is chosen and where it comes from.
+
+```bash
+kubectl create secret tls shop-tls --cert=shop.crt --key=shop.key -n shop
+```
+
+<Takeaway>
+
+An Ingress is a list of rules: host, then path (`Exact`, `Prefix` by whole path elements, or `ImplementationSpecific`), then a Service and port in the same namespace. It can add a default backend and TLS certificates from Secrets. On its own it is only data.
+
+</Takeaway>
+
+## Ingress Controllers
+
+Apply the Ingress above to a fresh cluster and nothing happens. `kubectl get ingress` shows it with an empty `ADDRESS` column, forever. Most built-in objects, like Deployments and Services, have a controller that ships with Kubernetes. **Ingress does not.** The API server stores the object, and something else has to act on it.
+
+That something is an **Ingress controller**: a program, usually running as Pods in the cluster, that **watches Ingress objects and configures a reverse proxy to carry out their rules**. It is the controller pattern from Chapter 09, applied to a proxy.
+
+### What a controller does
+
+<Diagram caption="The controller reads routing objects, Services, EndpointSlices and Secrets, and writes proxy configuration">
+	<ControllerLoop />
+</Diagram>
+
+A controller runs the same loop as any other:
+
+1. **Watch.** It opens watches on Ingresses (filtered to its class, below), and on the Services, EndpointSlices and Secrets those Ingresses refer to.
+2. **Translate.** It turns the combined set of rules into the proxy's own configuration: NGINX `server` and `location` blocks, HAProxy frontends and backends, Envoy listeners, routes and clusters, or calls to a cloud provider's load balancer API.
+3. **Apply.** It loads the new configuration into the proxy, ideally without dropping open connections. NGINX-based controllers reload; Envoy-based ones push changes over Envoy's xDS API.
+4. **Report.** It writes the proxy's external address into the Ingress's **`status.loadBalancer`**, which is what `kubectl get ingress` shows as `ADDRESS`.
+
+Implementations are built on **NGINX**, **HAProxy**, **Envoy** (Contour, Emissary and others) and **Traefik**, and there are cloud controllers such as the **AWS Load Balancer Controller**, which runs no proxy and programs an Application Load Balancer instead (sec 8, Chapter 35).
+
+### IngressClass: which controller owns which Ingress
+
+A cluster can run several controllers, say one public and one internal. A cluster-scoped **IngressClass** names a class and the controller that implements it:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: "true"
+spec:
+  controller: k8s.io/ingress-nginx   # an identifier the controller looks for
+```
+
+An Ingress chooses a class with **`spec.ingressClassName`**. A controller only acts on Ingresses whose class names a `controller` value it recognises, and ignores the rest. If exactly one IngressClass carries the **`is-default-class`** annotation, new Ingresses created without `ingressClassName` get that class filled in. If none does, an Ingress without a class may be ignored by every controller, which is a common reason for an empty `ADDRESS`.
+
+You will still see the older annotation `kubernetes.io/ingress.class: nginx` in tutorials. It predates the IngressClass resource and is deprecated; use `ingressClassName`.
+
+```bash
+kubectl get ingressclass
+# NAME    CONTROLLER             PARAMETERS   AGE
+# nginx   k8s.io/ingress-nginx   <none>       3d
+
+kubectl get ingress -n shop
+# NAME   CLASS   HOSTS                               ADDRESS        PORTS     AGE
+# shop   nginx   shop.example.com,blog.example.com   203.0.113.20   80, 443   2m
+```
+
+### Pod IPs or ClusterIPs?
+
+An Ingress backend names a Service, but most controllers **do not send traffic to the Service's ClusterIP**. They read the Service's EndpointSlices (Chapter 17), and send each request **straight to a Pod IP** and port. There are three reasons:
+
+- **Per-request balancing.** A Service balances **connections**; the proxy spreads **requests**. Through a ClusterIP, every request on a kept-alive connection would land on the same Pod, the limit Chapter 12 described for replica-ratio canaries.
+- **Better algorithms.** Least-requests, consistent hashing for sticky sessions, retries to another Pod and outlier detection, none of which kube-proxy's random choice offers.
+- **One less translation.** No DNAT and no conntrack entry.
+
+The cost is that the controller must keep up with EndpointSlice changes. A Pod just removed from the slice may still get a request or two until the proxy catches up, which is one reason graceful shutdown (Chapter 24) matters behind an Ingress.
+
+#### Why a separate controller is a deliberate design, not a detail
+
+Kubernetes standardises the **description** and leaves the **implementation** to others, the same split it uses for runtimes (CRI, Chapter 04), networking (CNI, Chapter 16) and storage (CSI, Chapter 21). The upside is choice: a cloud load balancer, NGINX or Envoy can all read the same Ingress. The downside is sec 4: a description that every implementation must support has to be small.
+
+<Takeaway>
+
+An Ingress does nothing until an Ingress controller watches it. The controller translates Ingresses, Services, EndpointSlices and Secrets into proxy configuration, reports an address in the status, and usually sends requests straight to Pod IPs. IngressClass and `ingressClassName` decide which controller owns which Ingress.
+
+</Takeaway>
+
+## The Limits of Ingress
+
+Ingress became stable in Kubernetes 1.19 and is still everywhere. But its specification covers only what every implementation could agree on: **match a host, match a path, send to a Service, serve a certificate**. Real traffic needs much more.
+
+### Everything else became annotations
+
+Here are ordinary requirements, and where they live in the Ingress world:
+
+| Requirement | In the Ingress spec? | How controllers provide it |
+|---|---|---|
+| Strip `/api` before forwarding | No | `nginx.ingress.kubernetes.io/rewrite-target`, or a Traefik `Middleware`, or something else |
+| Route on a header or cookie | No | Controller-specific annotations or CRDs |
+| Send 10% of traffic to a canary | No | `nginx.ingress.kubernetes.io/canary-weight` on a second Ingress, or an ALB actions annotation |
+| Timeouts, retries, body size | No | Annotations, each with its own name and units |
+| HTTP to HTTPS redirect | No | Annotation, or default behaviour, depending on the controller |
+| Authentication, rate limits, CORS | No | Annotations or controller CRDs |
+| TCP or UDP routing | No | Controller-specific ConfigMaps or CRDs |
+
+Annotations are untyped strings that the API server does not validate, so a typo is silently ignored. Each controller defines its own names and meanings, so an Ingress written for one controller **does not port** to another. Moving from NGINX to an ALB means rewriting every annotation, and finding out which features have no equivalent.
+
+### One object, several owners
+
+An Ingress mixes concerns that usually belong to different people:
+
+- **Infrastructure** choices: which load balancer, which ports, which certificates, which IP ranges may connect.
+- **Application** choices: which paths go to which Service, timeouts, rewrites.
+
+Because it is one object, either the platform team owns every Ingress and becomes a bottleneck for each new path, or app teams own them and can change shared things such as certificates. Many controllers merge every Ingress into one proxy configuration, so one team's mistaken rule for a host can capture another team's traffic, and no field says who may use which hostname.
+
+### No clean way to share across namespaces
+
+An Ingress can only route to Services **in its own namespace**, and its TLS Secret must also be in that namespace. Two teams who want paths under the same hostname each write their own Ingress for that host and hope the controller merges them sensibly. A shared wildcard certificate has to be copied into every namespace that needs it.
+
+### Where Ingress stands now
+
+The Ingress API is still supported and is not going away soon, but the Kubernetes documentation describes it as **frozen**: new routing features go into Gateway API instead. Separately, in November 2025 the Kubernetes project announced the retirement of the community **ingress-nginx** controller, with best-effort maintenance ending in March 2026. That controller was the most common way to run Ingress, so many clusters now face a migration either to another Ingress controller or to Gateway API (sec 9).
+
+<Callout title="Ingress is not wrong, only small" kind="info">
+
+If all you need is host and path routing with TLS, an Ingress is still a short, readable, widely supported object, and managed controllers such as the AWS Load Balancer Controller keep supporting it. The problems start when you need features outside the core spec, or several teams sharing one entry point.
+
+</Callout>
+
+<Takeaway>
+
+The Ingress spec covers host, path, backend and TLS. Everything else lives in unvalidated, non-portable controller annotations; one object mixes infrastructure and app concerns; and cross-namespace sharing has no clean answer. The API is frozen; new work goes into Gateway API.
+
+</Takeaway>
+
+## Gateway API: Roles and Resources
+
+**Gateway API** is a set of Kubernetes APIs for routing traffic into and within a cluster, developed by SIG Network as the successor to Ingress. Its core resources reached general availability as **v1.0 in October 2023**. It keeps Ingress's good idea, one standard description with many implementations, and fixes sec 4's problems in two ways: it **splits the object along ownership lines**, and it **puts common features into typed fields**.
+
+### The role-oriented model
+
+Gateway API starts from the people involved, not from the proxy:
+
+| Role | Typical owner | Owns | Decides |
+|---|---|---|---|
+| **Infrastructure provider** | Cloud provider, or the team that installs the controller | **GatewayClass** | What kind of load balancer or proxy exists, and which controller runs it |
+| **Cluster operator** | Platform team | **Gateway** | Which ports, protocols and hostnames are open, which certificates are served, and which namespaces may attach routes |
+| **Application developer** | App teams | **HTTPRoute**, GRPCRoute and other Routes | Which requests go to which of their Services, with which filters and weights |
+
+Because these are separate kinds, ordinary RBAC (Chapter 26) can give app teams HTTPRoutes in their namespaces and no access to Gateways. The platform team controls the door without being asked about every path.
+
+<Diagram caption="GatewayClass, Gateway and Routes are separate objects, so separate people can own them">
+	<RoleSplit />
+</Diagram>
+
+<p class="analogy">Think of a shopping centre. The firm that built it decided what kind of doors and gates the building has. Centre management decides which entrances open, when, with what security, and which units may put up signs at each entrance. Each shop arranges its own shelves and signs inside its unit, and cannot move the front doors.</p>
+
+### GatewayClass
+
+A **GatewayClass** is a cluster-scoped resource that names a kind of Gateway and the controller that implements it. It plays the same role as IngressClass.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+```
+
+The controller that owns that `controllerName` sets the class's **`Accepted`** condition to `True`. An optional `parametersRef` points at implementation-specific settings.
+
+### Gateway
+
+A **Gateway** is a namespaced resource that asks for one instance of a GatewayClass: a load balancer or a set of proxy Pods, with specific **listeners**. A **listener** is one port, protocol and optional hostname, with TLS settings and a policy for which Routes may attach to it.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public
+  namespace: infra
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+    allowedRoutes:
+      namespaces:
+        from: All                    # any namespace may attach (used for redirects)
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: "*.example.com"
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: wildcard-example-com   # in the Gateway's own namespace
+    allowedRoutes:
+      namespaces:
+        from: Selector
+        selector:
+          matchLabels:
+            gateway-access: public
+```
+
+The important fields:
+
+- **`gatewayClassName`** picks the implementation.
+- **`listeners[].protocol`** is one of `HTTP`, `HTTPS`, `TLS`, `TCP` or `UDP`; which ones work depends on the implementation and on which Route kinds you have installed.
+- **`listeners[].hostname`** limits the listener to matching hosts. Routes attached to it only receive requests for hostnames that fall inside it.
+- **`listeners[].tls`** chooses `Terminate` or `Passthrough` and names certificates (sec 7).
+- **`allowedRoutes.namespaces.from`** is `Same` (the default: only Routes in the Gateway's namespace), `All`, or `Selector` with a label selector on namespaces. `allowedRoutes.kinds` can also restrict which Route kinds attach.
+
+### Routes
+
+A **Route** describes how requests that arrive at a Gateway's listener reach backends. There is one Route kind per protocol:
+
+| Route | Matches on | Status |
+|---|---|---|
+| **HTTPRoute** | Host, path, headers, query parameters, method | Standard channel, `v1` |
+| **GRPCRoute** | Host, gRPC service and method, headers | Standard channel, `v1` |
+| **TLSRoute** | SNI hostname, without decrypting | Has lived in the experimental channel; check the release notes for its current status |
+| **TCPRoute**, **UDPRoute** | Port only | Experimental channel |
+
+Sec 6 covers HTTPRoute in detail. A GRPCRoute looks the same, but its matches name a gRPC service and method instead of a path:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: orders
+  namespace: team-shop
+spec:
+  parentRefs:
+  - name: public
+    namespace: infra
+  hostnames:
+  - grpc.example.com
+  rules:
+  - matches:
+    - method:
+        service: orders.v1.Orders
+        method: GetOrder
+    backendRefs:
+    - name: orders
+      port: 9000
+```
+
+### Installed as CRDs, in two channels
+
+Gateway API is **not built into Kubernetes**. It is a set of **CustomResourceDefinitions** (Chapter 29), released on its own schedule. Some implementations and platforms install them for you; otherwise apply a release bundle:
+
+```bash
+# Take the current version from the Gateway API releases page.
+kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/<version>/standard-install.yaml
+
+# See which bundle a cluster has.
+kubectl get crd gateways.gateway.networking.k8s.io \
+  -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}{"\n"}'
+```
+
+Each release comes in two **channels**:
+
+- **Standard**: resources and fields that are stable, with backward-compatibility guarantees. GatewayClass, Gateway, HTTPRoute, GRPCRoute and ReferenceGrant are here.
+- **Experimental**: everything in standard plus resources and fields still being designed, such as TCPRoute and UDPRoute. They can change or disappear between releases.
+
+CRDs are cluster-wide, so the channel is a cluster-wide choice. Check which bundle version your implementation requires before upgrading either.
+
+#### Why features have support levels
+
+Not every implementation can do everything, so each feature carries a **support level**. **Core** features, like path matching and backend weights, must work in every conformant implementation. **Extended** features, like request mirroring and URL rewrites, are optional but must behave exactly as specified where supported. **Implementation-specific** features, like regular-expression paths, may vary. An implementation's conformance report lists what it supports, so "portable" becomes a fact you can check.
+
+<Takeaway>
+
+Gateway API splits routing into GatewayClass (which implementation, owned by the infrastructure provider), Gateway (listeners, ports, hostnames, TLS and which namespaces may attach, owned by the cluster operator) and Routes (matching and backends, owned by app teams). It is installed as CRDs, in a standard and an experimental channel, and every feature has a declared support level.
+
+</Takeaway>
+
+## HTTPRoute: Matching, Filtering, Splitting
+
+An **HTTPRoute** attaches to one or more Gateway listeners and lists **rules**. Each rule has **matches** (which requests it applies to), optional **filters** (what to change on the way through) and **backendRefs** (where to send them, with weights).
+
+### A complete HTTPRoute
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: team-shop
+spec:
+  parentRefs:
+  - name: public
+    namespace: infra
+    sectionName: https          # attach to this listener only
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:                    # rule 1: /api for testers who send the header
+    - path:
+        type: PathPrefix
+        value: /api
+      headers:
+      - name: x-canary
+        value: "true"
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /
+    backendRefs:
+    - name: shop-api-v2
+      port: 80
+  - matches:                    # rule 2: /api for everyone else
+    - path:
+        type: PathPrefix
+        value: /api
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /
+    backendRefs:
+    - name: shop-api
+      port: 80
+  - backendRefs:                # rule 3: no matches means PathPrefix /
+    - name: shop-web
+      port: 80
+```
+
+### Matches
+
+Each rule's **`matches`** is a list. A request matches the rule if it satisfies **any one** entry in the list; within one entry, **every** condition must hold. An entry can test:
+
+- **`path`**, with `type` `Exact`, `PathPrefix` (element by element, like Ingress `Prefix`) or `RegularExpression` (implementation-specific). If an entry has no path, it means `PathPrefix /`.
+- **`headers`**, a list of name and value pairs, matched exactly by default. All of them must match.
+- **`queryParams`**, the same for query string parameters, such as `?debug=1`.
+- **`method`**, such as `GET` or `POST`.
+
+When several rules, possibly from several HTTPRoutes on the same listener, match one request, the spec defines who wins, in order: an `Exact` path beats a prefix; a **longer prefix** beats a shorter one; then a rule with a **method** match; then the one with **more header matches**; then **more query parameter matches**. Remaining ties go to the oldest Route, then to namespace and name in alphabetical order, then to rule order. In the example above, a request to `/api/cart` with `x-canary: true` matches rules 1 and 2 with the same prefix, and rule 1 wins because it has one more header match.
+
+### Filters
+
+**`filters`** change the request or response on the way through, without annotations:
+
+| Filter | What it does | Support |
+|---|---|---|
+| **`RequestHeaderModifier`** | `set`, `add` or `remove` request headers before forwarding | Core |
+| **`ResponseHeaderModifier`** | The same, on the response | Extended |
+| **`RequestRedirect`** | Answer with a redirect: change scheme, host, port or path, and choose the status code | Core |
+| **`URLRewrite`** | Change the host or path before forwarding, without telling the client | Extended |
+| **`RequestMirror`** | Send a copy of each request to another backend and ignore its response | Extended |
+| **`ExtensionRef`** | Point at an implementation's own filter object, such as an auth policy | Implementation-specific |
+
+The `URLRewrite` in the example turns `/api/cart` into `/cart` before the API sees it, which is exactly the job the `rewrite-target` annotation did in sec 4, now as a typed field that every implementation supporting it reads the same way. A redirect rule usually has no `backendRefs`, because the gateway answers the client itself:
+
+```yaml
+  rules:
+  - filters:
+    - type: RequestRedirect
+      requestRedirect:
+        scheme: https
+        statusCode: 301
+```
+
+`RequestMirror` tries a new version against real traffic: the copy's responses are discarded, so users only see the primary backend. Make sure the mirrored service does not charge cards or send emails.
+
+### backendRefs and weights
+
+Each **`backendRef`** names a backend, by default a **Service** in the Route's namespace, with a `port`. With more than one backendRef, each gets a share of requests in proportion to its **`weight`** (default 1). Weights are relative: 90 and 10 mean the same as 9 and 1.
+
+This is the routing-layer canary that Chapter 12 promised. The split happens **per request**, inside the proxy, and does not depend on how many Pods each version runs. It also does not drift when an autoscaler changes replica counts.
+
+```yaml
+  rules:
+  - backendRefs:
+    - name: shop-v1
+      port: 80
+      weight: 90
+    - name: shop-v2
+      port: 80
+      weight: 10
+```
+
+<Diagram caption="A header rule sends testers to the canary; everyone else is split by weight, per request">
+	<WeightedSplit />
+</Diagram>
+
+A backend with weight 0 gets no traffic, which is how you roll back without deleting anything. Progressive-delivery tools such as Argo Rollouts and Flagger can change these weights for you step by step, reading metrics in between.
+
+<Callout title="Broken backends return errors, not silence" kind="warn">
+
+If a backendRef points at a Service that does not exist, or one the Route is not allowed to reference, the share of requests that would have gone there gets an HTTP 500 from the gateway. The other backends keep working. Check the Route's `ResolvedRefs` condition (below) after every change.
+
+</Callout>
+
+### parentRefs and attachment
+
+A Route says which Gateway it wants with **`parentRefs`**: a name, a namespace if different, and optionally a **`sectionName`** to pick one listener. Without `sectionName`, the Route tries to attach to every listener on the Gateway that it is compatible with.
+
+Attachment needs **agreement from both sides**:
+
+1. The Route lists the Gateway in `parentRefs`.
+2. The Gateway's listener allows the Route's namespace in `allowedRoutes`, and allows the Route's kind.
+3. The Route's `hostnames` overlap the listener's `hostname`. A Route for `shop.example.com` can attach to a `*.example.com` listener; a Route for `shop.example.org` cannot.
+
+This handshake is what Ingress lacked: a team's Route only takes effect where the Gateway's owner has opened a listener to that namespace, and only for hostnames inside it.
+
+### Cross-namespace references and ReferenceGrant
+
+Pointing **up** at a Gateway in another namespace is controlled by `allowedRoutes`. Pointing **sideways**, at an object in another namespace, needs permission from the owner of the target namespace, in the form of a **ReferenceGrant**. It lives in the **target** namespace and says which kinds from which namespaces may refer to which kinds here.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: shop-routes-may-use-payments
+  namespace: payments            # the namespace being referred to
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    namespace: team-shop
+  to:
+  - group: ""                    # the core API group, where Service lives
+    kind: Service
+```
+
+Now an HTTPRoute in `team-shop` can use a backendRef with `namespace: payments`. The same mechanism lets a Gateway use a certificate Secret from another namespace. **The owner of the thing being used grants access**, so nobody can route to your Service or serve your certificate without consent.
+
+### Status: read it after every change
+
+Every Gateway API object reports what the controller did with it, in **conditions**:
+
+| Object | Condition | `True` means | Common `False` reasons |
+|---|---|---|---|
+| GatewayClass | **`Accepted`** | A controller owns this class | No controller with that `controllerName` is running (the condition stays unset or `Unknown`) |
+| Gateway | **`Accepted`** | The spec is valid for this implementation | Invalid listeners or an unsupported address |
+| Gateway | **`Programmed`** | The data plane is configured and has an address | Load balancer not provisioned yet |
+| Gateway listener | **`ResolvedRefs`** | Certificates and other references resolve | `InvalidCertificateRef` |
+| Route (per parent) | **`Accepted`** | Attached to that Gateway or listener | `NotAllowedByListeners`, `NoMatchingListenerHostname` |
+| Route (per parent) | **`ResolvedRefs`** | Every backendRef resolves | `BackendNotFound`, `RefNotPermitted` |
+
+A Route can be attached to several Gateways, so its status has one entry per parent under `status.parents`. The Gateway's listener status also counts **`attachedRoutes`**, the quickest way to see whether your Route reached the listener you meant:
+
+```bash
+kubectl get httproute shop -n team-shop \
+  -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+# Accepted=True Accepted
+# ResolvedRefs=True ResolvedRefs
+```
+
+<Takeaway>
+
+An HTTPRoute attaches to a Gateway listener through `parentRefs` if the listener allows its namespace and hostname. Its rules match path, headers, query parameters and method with a defined precedence, apply typed filters, and split requests between backendRefs by weight. ReferenceGrant allows references into a namespace, and the `Accepted`, `Programmed` and `ResolvedRefs` conditions say what the controller did.
+
+</Takeaway>
+
+## TLS at the Edge
+
+**TLS** encrypts the connection between client and server and proves the server's identity with a **certificate**, signed by a certificate authority the client trusts, and a matching **private key**. In Kubernetes both live in a Secret of type `kubernetes.io/tls`. The question for an entry point is: **where does the encrypted connection end?**
+
+### SNI: one address, many certificates
+
+The entry point serves many hostnames on one IP address and port 443. During the TLS handshake, before any HTTP is sent, the client says which hostname it wants in the **Server Name Indication (SNI)** field. The proxy uses SNI to pick the certificate to present. That is how `shop.example.com` and `blog.example.com` can share one address and still each get a valid certificate.
+
+If a client sends no SNI, or a name the proxy has no certificate for, the proxy either presents a default certificate, so the client reports a name mismatch, or refuses the handshake, depending on the implementation. When you test with `curl`, this is why you must keep the real hostname in the URL and fake only the address, as the hands-on in sec 10 does, instead of sending a request to an IP address.
+
+### Three ways to handle TLS
+
+<Diagram caption="Termination, passthrough and re-encryption differ in who holds the key and what the proxy can see">
+	<TlsModes />
+</Diagram>
+
+| Mode | Where TLS ends | What the proxy can route on | Who holds the certificate | Gateway API |
+|---|---|---|---|---|
+| **Termination** | At the proxy; plain HTTP to the Pod | Everything: host, path, headers | The proxy | `HTTPS` listener, `tls.mode: Terminate` |
+| **Passthrough** | At the Pod | Only the SNI hostname | The Pod | `TLS` listener, `tls.mode: Passthrough`, with a TLSRoute |
+| **Re-encryption** | At the proxy, then a new TLS connection to the Pod | Everything | Both | `HTTPS` listener plus backend TLS settings (below) |
+
+**Termination** is the usual choice: certificates in one place, full HTTP routing, and apps that only speak plain HTTP. The hop from proxy to Pod is unencrypted, which some security policies forbid.
+
+**Passthrough** is for applications that must hold their own keys, or protocols that are not HTTP. The proxy reads SNI, picks a backend and forwards the encrypted bytes unchanged. It cannot see paths or headers, and cannot add `X-Forwarded-For`.
+
+**Re-encryption** gives full HTTP routing and encryption all the way to the Pod. The proxy must know how to verify the backend's certificate. In Ingress that is an annotation; in Gateway API it is a newer resource, **BackendTLSPolicy**, naming the Service, the hostname to verify and the CA to trust (check which channel your implementation supports it in). Service meshes (sec 8) often encrypt this hop automatically with mutual TLS.
+
+### Certificates in Gateway API
+
+In Gateway API, the certificate belongs to the **listener**, owned by the cluster operator. App teams never handle private keys: they write Routes for hostnames, and the listener serves the matching certificate. With a ReferenceGrant, one central `certs` namespace can serve many Gateways.
+
+### Automating certificates with cert-manager
+
+Public certificates expire, and renewing them by hand is a reliable way to cause an outage. The common answer is **cert-manager**, an add-on controller that obtains and renews certificates into `kubernetes.io/tls` Secrets. Its main resources are:
+
+- **Issuer** (namespaced) and **ClusterIssuer** (cluster-wide): where certificates come from. Most often that is an **ACME** server such as Let's Encrypt, but it can also be a private CA, HashiCorp Vault or a cloud certificate service.
+- **Certificate**: which names you want and which Secret to write. cert-manager requests it, stores it and renews it before it expires.
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wildcard-example-com
+  namespace: infra
+spec:
+  secretName: wildcard-example-com   # the Secret the Gateway listener refers to
+  dnsNames:
+  - "*.example.com"
+  issuerRef:
+    kind: ClusterIssuer
+    name: letsencrypt
+```
+
+**ACME** proves you control a domain with a **challenge**. With **HTTP-01**, the ACME server fetches a token from a URL under `/.well-known/acme-challenge/` on the domain, so cert-manager briefly adds a route for that path to your Ingress or Gateway. With **DNS-01**, cert-manager creates a TXT record through your DNS provider's API. Wildcard certificates such as `*.example.com` require DNS-01.
+
+cert-manager can also create Certificates for you from Ingresses, and optionally Gateways, that carry an annotation such as `cert-manager.io/cluster-issuer: letsencrypt`.
+
+<Takeaway>
+
+The proxy picks a certificate by SNI. Termination ends TLS at the proxy and allows full HTTP routing; passthrough forwards encrypted bytes and routes on SNI only; re-encryption opens a new TLS connection to the Pod. In Gateway API certificates belong to listeners, and cert-manager usually obtains and renews them.
+
+</Takeaway>
+
+## Where the Load Balancer Lives
+
+The proxy has to run somewhere reachable from the internet. There are two basic designs, and the difference shows up in latency, cost and logs.
+
+### An in-cluster proxy behind a LoadBalancer Service
+
+Controllers such as Envoy Gateway, NGINX Gateway Fabric, Traefik and the NGINX-based Ingress controllers run the proxy as **Pods in the cluster**. Those Pods need a way in from outside, so they sit behind a **Service of type LoadBalancer**, exactly as in Chapter 17. The one cloud load balancer is layer 4; the layer 7 work happens in the proxy Pods.
+
+Here is one HTTPS request, from the internet to a Pod, through that design:
+
+<Steps>
+
+1. **DNS.** The client resolves `shop.example.com`. A record you manage, often written automatically by ExternalDNS from the Ingress or Gateway status, points it at the cloud load balancer.
+2. **Cloud load balancer.** The layer 4 load balancer picks a node and forwards the TCP connection to the proxy Service's node port on that node, or straight to a proxy Pod's IP if the load balancer can target Pods.
+3. **kube-proxy.** On that node, kube-proxy's rules (Chapter 17) send the connection to one proxy Pod. With `externalTrafficPolicy: Cluster` that Pod may be on another node, and the packet is source-NATed on the way.
+4. **TLS handshake.** The proxy reads the SNI name, presents the matching certificate and decrypts the connection.
+5. **Routing.** The proxy reads the `Host` header and path, finds the matching rule, and chooses a backend Service, applying filters and weights.
+6. **Endpoint choice.** From its own copy of that Service's EndpointSlices, the proxy picks one ready Pod and sends the request to its IP and target port, over a new or kept-alive connection. No ClusterIP is involved.
+7. **Response.** The Pod answers the proxy, the proxy applies any response filters and sends the response back down the client's connection.
+
+</Steps>
+
+Notice the two load-balancing decisions: the cloud load balancer and kube-proxy pick a **proxy Pod per connection**, and the proxy picks an **application Pod per request**.
+
+### A cloud load balancer programmed directly
+
+The second design has no proxy Pods. A cloud-native controller reads Ingress or Gateway objects and **programs the provider's own layer 7 load balancer** through its API. On AWS, the **AWS Load Balancer Controller** turns Ingresses into **Application Load Balancers**, can group several Ingresses onto one ALB, and in IP target mode registers Pod IPs as targets, so traffic goes from the ALB straight to Pods with no node port and no kube-proxy hop. It also supports Gateway API. Chapter 35 covers it in depth. For service-to-service traffic across VPCs and accounts, AWS also offers a Gateway API controller backed by **VPC Lattice**, covered in Chapter 45.
+
+| | In-cluster proxy | Cloud layer 7 load balancer |
+|---|---|---|
+| **Where routing runs** | Proxy Pods you scale and upgrade | The provider's managed service |
+| **Hops** | Cloud LB, maybe a node hop, proxy Pod, app Pod | Cloud LB, app Pod |
+| **Features** | Whatever the proxy supports, often more | Whatever the cloud LB supports |
+| **Config changes** | Seconds, inside the cluster | Cloud API calls, often slower |
+| **Portability** | Same proxy on every cloud and on-premises | Tied to one provider |
+| **Cost** | Proxy Pods' CPU and memory, plus one L4 LB | The provider's L7 pricing |
+
+### The source IP problem
+
+Every proxy **terminates the client's TCP connection and opens a new one** to the backend, so the application sees the **proxy's** IP as the source of every request. Proxies pass the client's address in the **`X-Forwarded-For`** header (and the original scheme in `X-Forwarded-Proto`). Apps should trust the header only from the proxy, because clients can send a fake one.
+
+The proxy must also see the real address to write it. In the in-cluster design that is Chapter 17's problem: with `externalTrafficPolicy: Cluster` on the proxy's Service, a node forwarding to a proxy Pod elsewhere replaces the source with its own. Set **`externalTrafficPolicy: Local`** on the proxy's Service, and spread the proxy Pods across nodes. Where the cloud load balancer itself rewrites the source, the **PROXY protocol** carries the original address in a small header at the start of the connection; both sides must be configured for it.
+
+### East-west traffic: service meshes and GAMMA
+
+Everything so far is **north-south** traffic, from outside in. Traffic between services inside the cluster is **east-west**, with the same needs: retries, timeouts, weighted canaries, mutual TLS. **Service meshes** such as Istio, Linkerd and Cilium provide them.
+
+The **GAMMA** initiative (Gateway API for Mesh Management and Administration) reuses Gateway API for this. An HTTPRoute names a **Service** in its `parentRefs` instead of a Gateway, and the mesh applies its rules to traffic sent to that Service from inside the cluster. The API you learn here is not only for the front door.
+
+<Takeaway>
+
+Layer 7 work runs either in proxy Pods behind a layer 4 LoadBalancer Service, or in a cloud load balancer programmed directly, such as an ALB (Chapter 35). The app sees the proxy's address and gets the client's in `X-Forwarded-For`, which needs the proxy to see it first: use `externalTrafficPolicy: Local` or the PROXY protocol. GAMMA applies the same Routes to east-west traffic.
+
+</Takeaway>
+
+## Ingress or Gateway API
+
+### The same routing, both ways
+
+Here is the shop from sec 2 (host `shop.example.com`, `/api` to one Service, everything else to another, TLS) written both ways. In Gateway API, the Gateway would normally already exist, owned by the platform team, so the app team writes only the HTTPRoute.
+
+<CodeTabs labels={['Ingress', 'Gateway API']}>
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  ingressClassName: nginx
+  tls:
+  - hosts:
+    - shop.example.com
+    secretName: shop-tls
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /api
+        pathType: Prefix
+        backend:
+          service:
+            name: shop-api
+            port:
+              number: 80
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: shop-web
+            port:
+              number: 80
+```
+
+```yaml
+# Owned by the platform team, in the infra namespace.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public
+  namespace: infra
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: "*.example.com"
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - name: wildcard-example-com
+    allowedRoutes:
+      namespaces:
+        from: All
+---
+# Owned by the shop team, in the shop namespace.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+  namespace: shop
+spec:
+  parentRefs:
+  - name: public
+    namespace: infra
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api
+    backendRefs:
+    - name: shop-api
+      port: 80
+  - backendRefs:
+    - name: shop-web
+      port: 80
+```
+
+</CodeTabs>
+
+### Side by side
+
+| | Ingress | Gateway API |
+|---|---|---|
+| **Where it comes from** | Built into Kubernetes (`networking.k8s.io/v1`) | CRDs you install (`gateway.networking.k8s.io`) |
+| **Objects** | Ingress, IngressClass | GatewayClass, Gateway, HTTPRoute, GRPCRoute, ReferenceGrant, and more |
+| **Ownership** | One object for infrastructure and app concerns | Split by role, each with its own RBAC |
+| **Protocols** | HTTP and HTTPS | HTTP, HTTPS and gRPC in standard; TLS, TCP and UDP routes depend on channel and implementation |
+| **Matching** | Host and path | Host, path, headers, query parameters, method, gRPC method |
+| **Rewrites, redirects, header changes, mirroring** | Annotations, per controller | Typed filters |
+| **Traffic splitting** | Annotations, per controller | `weight` on backendRefs |
+| **Cross-namespace backends** | Not possible | With a ReferenceGrant |
+| **Who may use a hostname** | No control | Listener hostnames plus `allowedRoutes` |
+| **Status** | An address | Conditions on every object, per parent |
+| **Portability** | Core spec only; annotations do not port | Conformance tests and declared support levels |
+| **State** | Stable and frozen | Stable core, still growing |
+
+For a new entry point, Gateway API is the better default when your platform supports it. An Ingress setup that only uses host, path and TLS has no urgent reason to move, unless its controller is going out of support.
+
+### Migrating
+
+Migration is mostly mechanical for the core spec and manual for annotations:
+
+1. **Install the CRDs and an implementation** beside the existing controller, each with its own address.
+2. **Create a Gateway** with the same ports, hostnames and certificates the old controller exposed.
+3. **Translate each Ingress** into HTTPRoutes: hosts become `hostnames`, paths `matches`, backends `backendRefs`. The Kubernetes SIG Network project **ingress2gateway** reads Ingresses, and for some controllers their annotations, and prints equivalent Gateway API resources as a first draft.
+4. **Translate annotations by hand** into filters, weights or the implementation's policy objects. Anything with no equivalent needs a decision.
+5. **Test the new address** with `curl --resolve`, move DNS gradually, and delete the old Ingresses once traffic has drained.
+
+<Takeaway>
+
+Ingress is one built-in object for host, path and TLS; Gateway API is installed CRDs that split ownership, type the features Ingress left to annotations, and report detailed status. Migration translates core rules mechanically, with ingress2gateway as a start, and annotations by hand.
+
+</Takeaway>
+
+## Hands-On with kind
+
+You need `kind`, `kubectl`, `helm`, `openssl`, `curl` and Docker. This lab installs **Envoy Gateway**, a Gateway API implementation from the Envoy project, then routes by host and path, splits traffic 90/10, breaks a backend on purpose, and terminates TLS with a self-signed certificate.
+
+```bash
+kind create cluster --name ch19
+```
+
+<Callout title="Getting traffic into kind" kind="info">
+
+A kind node is a Docker container, so its ports are not on your machine. There are two common ways in. One is **`extraPortMappings`** in the kind config, which maps ports on your machine to ports on the control-plane node container. It works when the proxy listens on a fixed port on that node, through a `hostPort` or a NodePort Service with fixed `nodePort` values:
+
+```yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  extraPortMappings:
+  - containerPort: 30080   # the proxy's fixed node port for HTTP
+    hostPort: 80
+  - containerPort: 30443   # the proxy's fixed node port for HTTPS
+    hostPort: 443
+```
+
+Envoy Gateway instead creates a LoadBalancer Service for each Gateway, which plain kind cannot fulfil (Chapter 17). Its quickstart uses **`kubectl port-forward`** to that Service, and so does this lab. Envoy Gateway's docs describe customising the proxy's Service for the port-mapping route, and the kind project's **cloud-provider-kind** can give LoadBalancer Services real addresses.
+
+</Callout>
+
+### 1. Install Envoy Gateway
+
+Envoy Gateway is installed with Helm, and the chart also installs the Gateway API CRDs. Take the current version from the Envoy Gateway installation docs rather than from this page:
+
+```bash
+helm install eg oci://docker.io/envoyproxy/gateway-helm \
+  --version <version> \
+  -n envoy-gateway-system --create-namespace
+
+kubectl wait --timeout=5m -n envoy-gateway-system \
+  deployment/envoy-gateway --for=condition=Available
+
+kubectl get crd | grep gateway.networking.k8s.io
+```
+
+Among the CRDs you should see `gatewayclasses`, `gateways`, `httproutes`, `grpcroutes` and `referencegrants`.
+
+### 2. A GatewayClass and a Gateway
+
+Save as `gateway.yaml` and apply it with `kubectl apply -f gateway.yaml`:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg
+  namespace: default
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+```
+
+```bash
+kubectl get gatewayclass
+# NAME   CONTROLLER                                      ACCEPTED   AGE
+# eg     gateway.envoyproxy.io/gatewayclass-controller   True       15s
+
+kubectl get gateway eg
+kubectl get pods,svc -n envoy-gateway-system
+```
+
+Next to the `envoy-gateway` controller you now have an Envoy proxy Deployment and a LoadBalancer Service created for the Gateway `eg`. On kind the Gateway's `ADDRESS` stays empty, because nothing gives that Service an address, and its `Programmed` condition may say so. The proxy is running, which is all the port-forward needs.
+
+### 3. Three small apps
+
+Each app is nginx answering every request with the Pod's name and the path it received:
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo-conf
+data:
+  default.conf: |
+    server {
+      listen 8080;
+      location / {
+        default_type text/plain;
+        return 200 "$hostname $request_uri\n";
+      }
+    }
+EOF
+
+for app in shop-v1 shop-v2 blog; do
+kubectl apply -f - <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: $app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: $app
+  template:
+    metadata:
+      labels:
+        app: $app
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.27
+        ports:
+        - containerPort: 8080
+        volumeMounts:
+        - name: conf
+          mountPath: /etc/nginx/conf.d
+      volumes:
+      - name: conf
+        configMap:
+          name: echo-conf
+EOF
+kubectl expose deployment $app --port=80 --target-port=8080
+done
+
+kubectl get deploy,svc
+```
+
+### 4. Reach the proxy
+
+Find the Service that Envoy Gateway created for the Gateway, forward a local port to it, and define a small `curl` wrapper:
+
+```bash
+ENVOY_SERVICE=$(kubectl get svc -n envoy-gateway-system \
+  --selector=gateway.envoyproxy.io/owning-gateway-namespace=default,gateway.envoyproxy.io/owning-gateway-name=eg \
+  -o jsonpath='{.items[0].metadata.name}')
+
+kubectl -n envoy-gateway-system port-forward service/$ENVOY_SERVICE 8080:80 &
+
+# Send requests for any host on port 80 to 127.0.0.1:8080, and port 443 to 8443.
+gw() { curl -s --connect-to :80:127.0.0.1:8080 --connect-to :443:127.0.0.1:8443 "$@"; }
+```
+
+`--connect-to` changes only where `curl` connects; the `Host` header and TLS SNI name still come from the URL, as after a real DNS lookup. Its cousin **`--resolve shop.example.com:443:203.0.113.20`** fakes the DNS answer for one host and port, and is the tool against a real load balancer address. Here the local ports are 8080 and 8443, so `--connect-to` fits better.
+
+### 5. Route by host and by path
+
+Two HTTPRoutes: `blog.example.com` goes to `blog` by host, and `www.example.com` splits by path, stripping `/blog` on the way. Save as `routes.yaml` and apply it:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: blog
+spec:
+  parentRefs:
+  - name: eg
+  hostnames:
+  - blog.example.com
+  rules:
+  - backendRefs:
+    - name: blog
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: www
+spec:
+  parentRefs:
+  - name: eg
+  hostnames:
+  - www.example.com
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /blog
+    filters:
+    - type: URLRewrite
+      urlRewrite:
+        path:
+          type: ReplacePrefixMatch
+          replacePrefixMatch: /
+    backendRefs:
+    - name: blog
+      port: 80
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /shop
+    backendRefs:
+    - name: shop-v1
+      port: 80
+```
+
+Test it. Your Pod name suffixes will differ:
+
+```bash
+gw http://blog.example.com/posts/1
+# blog-5d8c9f7b6-k2xqp /posts/1
+
+gw http://www.example.com/blog/posts/1
+# blog-5d8c9f7b6-r7tmw /posts/1        <- /blog was stripped by URLRewrite
+
+gw http://www.example.com/shop/cart
+# shop-v1-6f4b8d9c7-x9lzn /shop/cart   <- no rewrite on this rule
+
+gw -o /dev/null -w '%{http_code}\n' http://www.example.com/shopping
+# 404                                  <- /shop matches whole path elements only
+```
+
+### 6. Split traffic 90/10
+
+The `shop` route sends testers who set a header to `shop-v2`, and splits everyone else 90/10. Save as `shop-route.yaml` and apply it:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+spec:
+  parentRefs:
+  - name: eg
+  hostnames:
+  - shop.example.com
+  rules:
+  - matches:
+    - headers:
+      - name: x-canary
+        value: "true"
+    backendRefs:
+    - name: shop-v2
+      port: 80
+  - backendRefs:
+    - name: shop-v1
+      port: 80
+      weight: 90
+    - name: shop-v2
+      port: 80
+      weight: 10
+```
+
+```bash
+for i in $(seq 200); do gw http://shop.example.com/; done | cut -d- -f1,2 | sort | uniq -c
+#  181 shop-v1
+#   19 shop-v2
+
+gw -H 'x-canary: true' http://shop.example.com/
+# shop-v2-7b9c5d4f8-q4hzv /
+```
+
+Counts vary around 180 and 20. Scale `shop-v2` to five replicas (`kubectl scale deployment shop-v2 --replicas=5`) and rerun the loop: the split stays near 90/10, because weights ignore Pod counts, unlike Chapter 12's replica-ratio canary.
+
+### 7. Break a backend and read the status
+
+Point the canary share at a Service that does not exist:
+
+```bash
+kubectl patch httproute shop --type=json \
+  -p '[{"op":"replace","path":"/spec/rules/1/backendRefs/1/name","value":"shop-v3"}]'
+
+kubectl get httproute shop \
+  -o jsonpath='{range .status.parents[*].conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+# Accepted=True Accepted
+# ResolvedRefs=False BackendNotFound
+
+for i in $(seq 100); do gw -o /dev/null -w '%{http_code}\n' http://shop.example.com/; done | sort | uniq -c
+#   89 200
+#   11 500
+```
+
+The route is still attached, but about a tenth of requests now get a 500 from the gateway. Put it back:
+
+```bash
+kubectl patch httproute shop --type=json \
+  -p '[{"op":"replace","path":"/spec/rules/1/backendRefs/1/name","value":"shop-v2"}]'
+```
+
+### 8. Terminate TLS
+
+Create a self-signed certificate for both hostnames and store it in a Secret. The `-addext` option needs OpenSSL 1.1.1 or later, or a recent LibreSSL:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+  -keyout tls.key -out tls.crt -subj "/CN=shop.example.com" \
+  -addext "subjectAltName=DNS:shop.example.com,DNS:blog.example.com"
+
+kubectl create secret tls example-tls --cert=tls.crt --key=tls.key
+```
+
+Add an HTTPS listener to the Gateway, and a redirect route on the HTTP listener for the shop's hostname. Save as `gateway-tls.yaml`:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: eg
+  namespace: default
+spec:
+  gatewayClassName: eg
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+  - name: https
+    protocol: HTTPS
+    port: 443
+    hostname: "*.example.com"
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: example-tls
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop-redirect
+spec:
+  parentRefs:
+  - name: eg
+    sectionName: http
+  hostnames:
+  - shop.example.com
+  rules:
+  - filters:
+    - type: RequestRedirect
+      requestRedirect:
+        scheme: https
+        statusCode: 301
+```
+
+Apply it, and attach the `shop` route to the HTTPS listener only, with `sectionName`:
+
+```bash
+kubectl apply -f gateway-tls.yaml
+kubectl patch httproute shop --type=json \
+  -p '[{"op":"add","path":"/spec/parentRefs/0/sectionName","value":"https"}]'
+```
+
+Without that patch, `shop` would still be attached to the HTTP listener too. It matches the same requests as `shop-redirect` and is older, so by the tie-breaking rules in sec 6 it would win, and the redirect would never fire.
+
+The proxy Service now has a port 443, so restart the port-forward with both ports and test:
+
+```bash
+kill %1
+kubectl -n envoy-gateway-system port-forward service/$ENVOY_SERVICE 8080:80 8443:443 &
+
+gw --cacert tls.crt https://shop.example.com/
+# shop-v1-6f4b8d9c7-x9lzn /
+
+gw -o /dev/null -w '%{http_code} %{redirect_url}\n' http://shop.example.com/
+# 301 https://shop.example.com/
+
+gw -o /dev/null -w '%{http_code}\n' --cacert tls.crt https://blog.example.com/
+# 200
+```
+
+`--cacert tls.crt` tells `curl` to trust our self-signed certificate; `-k` skips the check entirely, which is fine for a lab and wrong anywhere else. The listener status shows the routes on each listener:
+
+```bash
+kubectl get gateway eg \
+  -o jsonpath='{range .status.listeners[*]}{.name}: attachedRoutes={.attachedRoutes}{"\n"}{end}'
+# http: attachedRoutes=3
+# https: attachedRoutes=3
+```
+
+The HTTP listener carries `blog`, `www` and `shop-redirect`; the HTTPS listener carries `blog`, `www` and `shop`, since routes without a `sectionName` attach to both.
+
+### 9. Clean up
+
+```bash
+kill %1
+kind delete cluster --name ch19
+```
+
+<Takeaway>
+
+HTTP traffic from outside reaches the right Service through a layer 7 proxy at the edge. Ingress describes its work as host, path and TLS rules, leaving everything else to annotations. Gateway API splits it into GatewayClass, Gateway and Routes owned by different roles, with typed matches, filters and weights, explicit attachment, cross-namespace grants and status on every object. The proxy runs as Pods behind a LoadBalancer Service or as a cloud load balancer, picks certificates by SNI, and sends each request straight to a Pod IP.
+
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| Symptom or question | Likely cause | Check with |
+|---|---|---|
+| Ingress `ADDRESS` stays empty | No controller for its class, no default IngressClass, or the controller's own LoadBalancer Service is `<pending>` | `kubectl get ingressclass`; `kubectl get ingress <name> -o jsonpath='{.spec.ingressClassName}'`; the controller's Pods and logs |
+| GatewayClass `ACCEPTED` is not `True` | No running controller owns that `controllerName` | `kubectl get gatewayclass`; compare `controllerName` with the implementation's docs |
+| Gateway not `Programmed` | Data plane not ready, or no address assigned | `kubectl describe gateway <name>`; the proxy Pods and Service in the implementation's namespace |
+| Route `Accepted=False`, `NotAllowedByListeners` | The listener's `allowedRoutes` does not include the Route's namespace or kind | `kubectl get gateway <name> -o yaml` (listeners), and the namespace's labels |
+| Route `Accepted=False`, `NoMatchingListenerHostname` | Route hostnames do not overlap any listener hostname | Compare `spec.hostnames` with `spec.listeners[].hostname` |
+| Route `ResolvedRefs=False`, `BackendNotFound` | Typo in a backendRef, or the Service is in another namespace | `kubectl get svc -n <ns>`; the backendRef's `name` and `namespace` |
+| Route `ResolvedRefs=False`, `RefNotPermitted` | Cross-namespace reference without a ReferenceGrant | `kubectl get referencegrant -n <target-ns> -o yaml` |
+| Some requests get 500 | A weighted backendRef does not resolve | The Route's `status.parents[].conditions` |
+| 503 for one host or path | Backend Service has no ready endpoints | `kubectl get endpointslices -l kubernetes.io/service-name=<svc>` |
+| 404 from the proxy | No rule matches the host or path (`Prefix` matches whole elements), or the route attached to a different listener | `curl -v` to see the `Host` sent; listener `attachedRoutes`; the route's `hostnames` and `sectionName` |
+| Wrong certificate or name mismatch | No certificate for the SNI name, a Secret in the wrong namespace, or testing by IP instead of hostname | `openssl s_client -connect <addr>:443 -servername <host>`; listener `ResolvedRefs` |
+| Annotation has no effect | Misspelled, or meant for a different controller | `kubectl get ingress <name> -o yaml`; the controller's annotation docs |
+| App logs show the proxy's IP | Normal for a proxy; the client IP is in a header | Read `X-Forwarded-For`; for the proxy itself, `externalTrafficPolicy: Local` or the PROXY protocol |
+| Which Gateway API version is installed | CRD bundle annotation | `kubectl get crd gateways.gateway.networking.k8s.io -o yaml \| grep bundle-version` |
+
+### Check yourself
+
+1. A cluster runs twelve web services, each behind its own LoadBalancer Service. Name two things this setup cannot do at all, and explain why the layer it works at is the reason.
+2. You apply an Ingress to a new cluster and `kubectl get ingress` shows no address after ten minutes. List three separate causes, and the command that would rule each one out.
+3. An HTTPRoute has a rule for `PathPrefix /api` and another for `PathPrefix /api` with a header match on `x-beta: 1`. Which rule handles `/api/users` with that header, where does `/apix` go, and why?
+4. An app team's HTTPRoute in `team-a` points at the Gateway `public` in `infra`, and its status says `Accepted=False` with reason `NotAllowedByListeners`. Who has to change what? If the Route instead needed a Service in `payments`, who would have to create what, and in which namespace?
+5. Compare TLS termination and passthrough. Which one lets the proxy route `/api` and `/` differently, and which one keeps the private key out of the proxy?
+6. Behind an in-cluster proxy, your application logs show only two or three source IPs. Explain where the client's real address went, which header carries it, and which Service setting keeps it visible to the proxy.
