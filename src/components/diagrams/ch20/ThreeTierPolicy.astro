@@ -1,0 +1,81 @@
+<svg viewBox="0 0 720 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A three-tier shop under default-deny. The shop namespace holds frontend and backend Pods and the data namespace holds the db Pod; both namespaces have a default-deny policy. Allowed paths: the gateway Pod in gateway-system to the frontend over http, the frontend to the backend, and the backend to the db on port 6379. Both shop Pods may send DNS queries to CoreDNS in kube-system on UDP and TCP port 53. Prometheus in the monitoring namespace may scrape the backend's metrics port. A direct path from the frontend to the db has no rule and is dropped">
+	<defs>
+		<linearGradient id="ch20-tt-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch20-tt-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+		<marker id="ch20-tt-arrow-info" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-info)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">DEFAULT-DENY, THEN ONE ALLOW PER PATH</text>
+
+	<!-- Namespace frames -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="50" width="150" height="120" rx="10" />
+		<rect x="200" y="50" width="310" height="120" rx="10" />
+		<rect x="540" y="50" width="160" height="120" rx="10" />
+		<rect x="200" y="220" width="200" height="100" rx="10" />
+		<rect x="430" y="220" width="270" height="100" rx="10" />
+	</g>
+	<g class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">
+		<text x="30" y="68">ns: gateway-system</text>
+		<text x="210" y="68">ns: shop</text>
+		<text x="550" y="68">ns: data</text>
+		<text x="210" y="238">ns: kube-system</text>
+		<text x="440" y="238">ns: monitoring</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-warn)">
+		<text x="210" y="84">default-deny</text>
+		<text x="550" y="84">default-deny</text>
+	</g>
+
+	<!-- Pods -->
+	<rect x="35" y="96" width="120" height="44" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="215" y="96" width="120" height="44" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="375" y="96" width="120" height="44" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<rect x="560" y="96" width="120" height="44" rx="8" fill="url(#ch20-tt-grad)" />
+	<rect x="240" y="256" width="120" height="44" rx="8" fill="var(--dg-bg)" stroke="var(--dg-info)" />
+	<rect x="520" y="256" width="130" height="44" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<g text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="95" y="123">gateway</text>
+		<text x="275" y="123">frontend</text>
+		<text x="435" y="123">backend</text>
+		<text x="620" y="123" fill="var(--dg-on-accent)">db</text>
+		<text x="300" y="283">CoreDNS</text>
+		<text x="585" y="283">Prometheus</text>
+	</g>
+
+	<!-- Allowed paths -->
+	<g stroke="var(--dg-accent)" stroke-width="1.6" fill="none" marker-end="url(#ch20-tt-arrow)">
+		<line x1="155" y1="118" x2="211" y2="118" />
+		<line x1="335" y1="118" x2="371" y2="118" />
+		<line x1="495" y1="118" x2="556" y2="118" />
+		<polyline points="585,256 585,190 470,190 470,144" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-accent)" text-anchor="middle">
+		<text x="185" y="110">http</text>
+		<text x="525" y="110">6379</text>
+	</g>
+	<text x="594" y="208" class="mono" font-size="10.5" fill="var(--dg-accent)">scrape metrics</text>
+
+	<!-- DNS -->
+	<g stroke="var(--dg-info)" stroke-width="1.5" fill="none" stroke-dasharray="5 3" marker-end="url(#ch20-tt-arrow-info)">
+		<line x1="275" y1="140" x2="275" y2="252" />
+		<polyline points="415,140 415,196 330,196 330,252" />
+	</g>
+	<text x="190" y="282" text-anchor="end" class="mono" font-size="10.5" fill="var(--dg-info)">DNS: UDP + TCP 53</text>
+
+	<!-- Blocked: frontend to db -->
+	<polyline points="300,96 300,36 660,36 660,86" fill="none" stroke="var(--dg-warn)" stroke-width="1.4" stroke-dasharray="4 3" />
+	<g stroke="var(--dg-warn)" stroke-width="2" stroke-linecap="round">
+		<line x1="655" y1="84" x2="665" y2="94" /><line x1="665" y1="84" x2="655" y2="94" />
+	</g>
+	<text x="440" y="31" class="mono" font-size="10.5" fill="var(--dg-warn)">frontend to db: no rule, dropped</text>
+
+	<!-- Legend -->
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<line x1="20" y1="342" x2="48" y2="342" stroke="var(--dg-accent)" stroke-width="1.6" />
+		<text x="56" y="346">allowed by a policy</text>
+		<line x1="220" y1="342" x2="248" y2="342" stroke="var(--dg-info)" stroke-width="1.5" stroke-dasharray="5 3" />
+		<text x="256" y="346">DNS egress, needed everywhere</text>
+		<line x1="480" y1="342" x2="508" y2="342" stroke="var(--dg-warn)" stroke-width="1.4" stroke-dasharray="4 3" />
+		<text x="516" y="346">no rule: dropped</text>
+	</g>
+</svg>

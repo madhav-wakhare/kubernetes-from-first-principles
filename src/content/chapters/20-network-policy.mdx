@@ -1,24 +1,1223 @@
 ---
 title: "NetworkPolicy"
-summary: "A default-allow network, and how to make it default-deny."
+summary: "A first-principles walkthrough of how to turn the cluster's default-allow Pod network into a default-deny one that still lets the right traffic through: the NetworkPolicy object field by field, the rules that decide when a Pod becomes isolated, the selector trap that silently opens a database to a whole namespace, default-deny patterns with the DNS rule nobody should forget, how the CNI agent enforces it all at each Pod's interface, and what Calico, Cilium and AdminNetworkPolicy add on top. Written so that when a connection is blocked, or should be and is not, you can find the policy and the label responsible."
 chapter: 20
 duration: "2 hours"
 part: networking
-status: outline
 ---
 
-## How NetworkPolicy selects Pods and traffic
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import FlatVsSegmented from '../../components/diagrams/ch20/FlatVsSegmented.astro';
+import PeerAndOr from '../../components/diagrams/ch20/PeerAndOr.astro';
+import IsolationStates from '../../components/diagrams/ch20/IsolationStates.astro';
+import ThreeTierPolicy from '../../components/diagrams/ch20/ThreeTierPolicy.astro';
+import EnforcementPoints from '../../components/diagrams/ch20/EnforcementPoints.astro';
+import PolicyLayers from '../../components/diagrams/ch20/PolicyLayers.astro';
 
-_To be written._
+## The Problem with a Flat Network
 
-## Ingress and egress rules
+Chapter 15 set out the Kubernetes network model: every Pod can reach every other Pod at its own IP, with no translation. It ended with a warning. By default, every Pod not only *can* reach every other Pod; it also *may*. This chapter answers the question that leaves: **the network is default-allow; how do you make it default-deny and still let the right traffic through?**
 
-_To be written._
+A **flat network** is one in which any endpoint can open a connection to any other. Every cluster starts flat. That is convenient while you build, and dangerous once you run anything that matters, because security then depends on every application being correct.
 
-## Default-deny patterns
+### What one compromised Pod can reach
 
-_To be written._
+Take a small online shop. The `shop` namespace runs a `frontend` that faces the internet and a `backend` API; the `data` namespace runs the `db`. Other teams run their own namespaces. Now suppose an attacker finds a remote code execution bug in a library the frontend uses, and runs code inside the frontend Pod. On a flat network they can:
 
-## Which CNIs enforce policy
+- **Connect straight to the database**, skipping the backend and every check it makes.
+- **Scan the whole Pod range.** Pod addresses come from one known range (Chapter 15, sec 5), so a loop over `10.244.0.0/16` finds every listening service, including other teams' internal tools.
+- **Reach the API server** at the `kubernetes` Service, using whatever ServiceAccount token is mounted in the Pod (Chapter 26 covers what that token can do).
+- **Reach the cloud's metadata endpoint** at `169.254.169.254`, which on a poorly configured node hands out the node's cloud credentials (Chapter 34).
 
-_To be written._
+None of these needs a second bug. The first bug, plus a flat network, is enough.
+
+<Diagram caption="On a flat network one compromised Pod reaches everything; segmented, it reaches only what its role needs">
+	<FlatVsSegmented />
+</Diagram>
+
+### Why segmentation matters
+
+**Segmentation** means dividing a network so that each part can talk only to the parts it has a reason to talk to. It is the network form of **least privilege**. It does three jobs:
+
+- **It limits the blast radius.** A compromise of the frontend stays a compromise of the frontend. The next step needs another bug, in a service the frontend is actually allowed to reach.
+- **It turns mistakes into errors.** A test job pointed at the production database by a wrong config value fails to connect instead of quietly writing to it.
+- **It answers auditors.** Standards such as PCI DSS, for systems that handle card data, expect sensitive systems to be separated from everything else, and an auditor will ask you to show how.
+
+Segmentation does not replace authentication or TLS inside your applications. It is one layer: a database that requires a password **and** is reachable only from the backend is much harder to attack than one with either alone.
+
+#### Why default-allow is a deliberate design, not a detail
+
+Kubernetes could have shipped a default-deny network. It did not, for the same reason the network model makes Pods look like hosts (Chapter 15, sec 2): existing software expects to reach its dependencies, and a default-deny cluster would break every application on day one. So the default is open, and isolation is **opt-in, per namespace, through an API object** that the network plugin enforces.
+
+<Takeaway>
+
+A Pod network is flat, so one compromised Pod can reach databases, other teams' services, the API server and the cloud metadata endpoint. Segmentation limits the blast radius, catches mistakes and satisfies auditors. Kubernetes makes it opt-in, through NetworkPolicy.
+
+</Takeaway>
+
+## The NetworkPolicy Object
+
+A **NetworkPolicy** is a namespaced API object, in the `networking.k8s.io/v1` API group, that **selects a set of Pods and lists the traffic allowed to reach them, leave them, or both**. It says nothing about how to enforce that; the network plugin does the enforcing (sec 7). Here is a complete policy that lets only the backend talk to the database:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db-allow-backend
+  namespace: data              # a policy lives in one namespace
+spec:
+  podSelector:                 # 1. which Pods in this namespace it is about
+    matchLabels:
+      app: db
+  policyTypes:                 # 2. which directions it isolates
+  - Ingress
+  ingress:                     # 3. what may come in
+  - from:                      #    from these peers...
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: shop
+      podSelector:
+        matchLabels:
+          app: backend
+    ports:                     #    ...on these ports
+    - protocol: TCP
+      port: 6379
+```
+
+| Field | What it means |
+|---|---|
+| `metadata.namespace` | The policy applies only to Pods in this namespace |
+| `spec.podSelector` | A label selector choosing the Pods the policy applies to. Required, but may be empty |
+| `spec.policyTypes` | `Ingress`, `Egress` or both: the directions in which the selected Pods become isolated |
+| `spec.ingress` | A list of rules for traffic **into** the selected Pods; each rule has `from` peers and `ports` |
+| `spec.egress` | A list of rules for traffic **out of** the selected Pods; each rule has `to` peers and `ports` |
+
+"Ingress" here has nothing to do with the Ingress API of Chapter 19. In a NetworkPolicy, **ingress** means traffic arriving at the selected Pods from anywhere, and **egress** means traffic they send, to anywhere.
+
+### podSelector: the Pods the policy is about
+
+`podSelector` is an ordinary label selector, written with `matchLabels`, `matchExpressions` or both, exactly like a Deployment's selector (Chapter 12). It can only select Pods **in the policy's own namespace**. A policy in `data` can never change what happens to Pods in `shop`.
+
+The empty selector, `podSelector: {}`, selects **every Pod in the namespace**, including Pods created later. That is how the default-deny policies in sec 5 cover a whole namespace with one object.
+
+### policyTypes, and how it is inferred
+
+`policyTypes` decides which directions the policy isolates. If you leave it out, the API server fills it in when the policy is created:
+
+| You write | The stored `policyTypes` |
+|---|---|
+| `policyTypes` omitted, no `egress` section | `["Ingress"]` |
+| `policyTypes` omitted, an `egress` section present | `["Ingress", "Egress"]` |
+| `policyTypes: ["Egress"]` | `["Egress"]` |
+| `policyTypes: ["Ingress", "Egress"]`, no rules at all | Both; the selected Pods may send and receive nothing |
+
+The second row is a trap. **Ingress is always assumed when `policyTypes` is missing.** Write an egress-only policy, forget `policyTypes`, and the selected Pods are also isolated for ingress with no ingress rules: nothing can reach them any more.
+
+<Callout title="Rule of thumb: always write policyTypes" kind="ok">
+Never rely on the inferred value. Write <code>policyTypes</code> on every policy, listing exactly the directions you mean to isolate. A reviewer can then see the intent, and an egress policy cannot silently cut off incoming traffic.
+</Callout>
+
+### Rules: a list of alternatives
+
+`ingress` and `egress` are lists of **rules**. Each rule has two parts, peers (`from` for ingress, `to` for egress) and `ports`. Read them like this:
+
+- **Within one rule, the parts are ANDed.** Traffic matches the rule if it comes from (or goes to) one of the listed peers **and** uses one of the listed ports.
+- **Between rules, the logic is OR.** Traffic is allowed if it matches any rule.
+- **A missing part matches everything.** A rule with no `from` allows any source; a rule with no `ports` allows every port.
+- **A missing or empty list of rules allows nothing.** With `Ingress` in `policyTypes` and no `ingress` rules, all incoming traffic to the selected Pods is denied.
+
+So `ingress: [{}]`, one rule with no parts, allows everything in, and an absent `ingress` field allows nothing in. The two look almost the same in YAML and mean opposite things.
+
+<Takeaway>
+
+A NetworkPolicy is a namespaced object that selects Pods with `podSelector` (empty means all Pods in the namespace), names the directions it isolates in `policyTypes`, and lists allowed traffic as ingress and egress rules. Inside a rule, peers and ports are ANDed; separate rules are ORed. Always write `policyTypes`, because Ingress is assumed when it is missing.
+
+</Takeaway>
+
+## Peers and Ports
+
+A **peer** is the other end of a connection: the source of ingress traffic, or the destination of egress traffic. There are four ways to describe one.
+
+| Peer | Matches | Example use |
+|---|---|---|
+| `podSelector` alone | Pods with these labels **in the policy's namespace** | Frontend to backend in the same namespace |
+| `namespaceSelector` alone | **All** Pods in namespaces with these labels | Anything in the `monitoring` namespace |
+| `namespaceSelector` and `podSelector` in **one** peer | Pods with these labels **in** namespaces with those labels | The backend Pods of the `shop` namespace |
+| `ipBlock` | Addresses in a CIDR range, minus any `except` ranges | A database outside the cluster, the internet |
+
+An empty `namespaceSelector: {}` matches every namespace, so on its own it means "any Pod in the cluster". An empty `podSelector: {}` on its own means "any Pod in this namespace".
+
+### The AND/OR trap
+
+The two-selector peer is where most policy bugs come from, because the difference between AND and OR is **one dash**. In YAML, a dash starts a new list item. Each item in `from` is a separate peer, and separate peers are ORed.
+
+<CodeTabs labels={['One peer (AND)', 'Two peers (OR)']}>
+
+```yaml
+# ONE peer with two selectors: both must match.
+# Allows: Pods labelled app=backend that run in the shop namespace.
+ingress:
+- from:
+  - namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: shop
+    podSelector:              # no dash: same list item as namespaceSelector
+      matchLabels:
+        app: backend
+```
+
+```yaml
+# TWO peers: either may match.
+# Allows: EVERY Pod in the shop namespace,
+#     OR: Pods labelled app=backend in the policy's own namespace.
+ingress:
+- from:
+  - namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: shop
+  - podSelector:              # a dash: a new, separate peer
+      matchLabels:
+        app: backend
+```
+
+</CodeTabs>
+
+<Diagram caption="One dash changes the meaning: a single peer is an intersection, two peers are a union">
+	<PeerAndOr />
+</Diagram>
+
+The OR version is valid, applies without a warning, and lets the frontend, and every other Pod in `shop`, reach the database. It also does something less obvious: the second peer's `podSelector` has no `namespaceSelector`, so it refers to the **policy's** namespace (`data`), not `shop`. When you mean "these Pods in that namespace", both selectors must sit in the same list item, indented to the same level, with no dash before the second.
+
+### ipBlock: addresses, with exceptions
+
+An `ipBlock` peer matches by address. `cidr` is the range to allow, and `except` lists ranges inside it to leave out:
+
+```yaml
+egress:
+- to:
+  - ipBlock:
+      cidr: 0.0.0.0/0             # anywhere...
+      except:
+      - 10.0.0.0/8                # ...except private ranges
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 169.254.169.254/32        # ...and the cloud metadata endpoint
+  ports:
+  - protocol: TCP
+    port: 443
+```
+
+This rule allows HTTPS to the internet while keeping the selected Pods away from private networks and the metadata endpoint. Every `except` range must fall inside `cidr`. `ipBlock` is meant for addresses **outside** the cluster; sec 6 explains why it is a poor tool for Pods.
+
+### Ports
+
+Each entry in `ports` narrows a rule to particular ports:
+
+| Field | Meaning |
+|---|---|
+| `protocol` | `TCP` (the default), `UDP` or `SCTP` |
+| `port` | A port number, or the **name** of a container port |
+| `endPort` | With a numeric `port`, the last port of a range, inclusive |
+
+```yaml
+ports:
+- protocol: TCP
+  port: metrics          # a named port: whatever number the Pod calls "metrics"
+- protocol: UDP
+  port: 53
+- protocol: TCP
+  port: 32000            # a range: 32000 to 32768
+  endPort: 32768
+```
+
+A **named port** refers to the `name` of a container port on the Pods at the far end of the rule: the selected Pods for an ingress rule, the destination Pods for an egress rule. It lets one policy cover Pods that expose the same role on different numbers, and it keeps working if an image changes its port. `endPort` cannot be combined with a named port, and older plugins may not support ranges, so check yours before relying on them.
+
+Policies see the **real Pod port**, not the Service port. Chapter 17 showed that a connection to a Service's ClusterIP is DNATed to a Pod IP and `targetPort` on the sending node, before the packet goes anywhere. Network plugins evaluate policy on the translated packet. A Service that listens on 80 and forwards to 8080 needs a policy that allows **8080**, and an egress rule written with an `ipBlock` for the ClusterIP does not do what it seems to.
+
+<Takeaway>
+
+Peers are chosen by `podSelector` (this namespace), `namespaceSelector` (whole namespaces), both in one list item (an intersection), or `ipBlock` (addresses outside the cluster). One dash turns an AND into an OR, which is the most common policy bug. Ports can be numbers, names or ranges, and policies always see the Pod's port after Service translation.
+
+</Takeaway>
+
+## How Policies Combine
+
+The fields are simple. What trips people up is how several policies, and the absence of policies, add up.
+
+### Isolation: the switch a policy flips
+
+Every Pod is in one of two states for each direction, independently:
+
+- **Non-isolated** for ingress: no policy that selects the Pod has `Ingress` in its `policyTypes`. All incoming traffic is allowed. This is the default for every Pod.
+- **Isolated** for ingress: at least one such policy exists. Now **only** traffic that matches at least one ingress rule of **at least one** of those policies is allowed. Everything else is dropped.
+
+Egress works the same way, with `Egress` in `policyTypes` and egress rules. A Pod can be isolated for ingress and wide open for egress, which is the most common state in real clusters.
+
+<Diagram caption="A Pod accepts everything until a policy selects it; from then on it accepts only the union of what its policies allow">
+	<IsolationStates />
+</Diagram>
+
+<p class="analogy">Think of an office floor where every door is propped open. Nobody needs a badge to go anywhere. The day a card reader is fitted to one door, that door closes, and only badges on its list open it. Fitting a second reader to the same door does not lock out anyone who was already allowed; it adds another list of badges that work.</p>
+
+### The rules of evaluation
+
+| Property | What it means in practice |
+|---|---|
+| **Allow-lists only** | The core API has no deny rule. A policy can only allow traffic; the "deny" in default-deny comes from isolation itself |
+| **Additive** | Policies never conflict and have no order. The allowed set is the union of all rules that apply |
+| **Adding a policy only adds access, with one exception** | The first policy that selects a Pod in a direction isolates it, so traffic that was allowed before is now denied unless a rule allows it |
+| **Both ends must agree** | A connection from A to B needs A's egress to allow it (if A is isolated for egress) **and** B's ingress to allow it (if B is isolated for ingress) |
+| **Stateful** | Once a connection is allowed, its reply packets are allowed too. You never write a rule for return traffic |
+| **Namespaced** | A policy only selects Pods in its own namespace. There is no cluster-wide NetworkPolicy in the core API |
+
+"Both ends must agree" explains many confused afternoons. If `shop` denies all egress and `data` denies all ingress, letting the backend reach the database takes **two** rules: egress in `shop` and ingress in `data`. Either alone does nothing.
+
+"Stateful" means the plugin tracks connections, much as conntrack does for Services (Chapter 17, sec 5): once the backend's SYN to the database is allowed, every later packet of that connection, in both directions, is allowed with it.
+
+### What NetworkPolicy does not do
+
+The core API is deliberately small. Know its edges:
+
+| You cannot, with core NetworkPolicy | Where that need is met instead |
+|---|---|
+| Write an explicit **deny**, or order rules | AdminNetworkPolicy, Calico and Cilium policies (sec 8) |
+| Set one policy for **the whole cluster** | AdminNetworkPolicy, Calico `GlobalNetworkPolicy`, `CiliumClusterwideNetworkPolicy` |
+| Match on **layer 7**: HTTP paths, methods, headers | Cilium's L7 rules, or a service mesh |
+| Allow egress by **DNS name**, such as `api.example.com` | Cilium's `toFQDNs` and similar plugin features |
+| **Log** allowed or dropped connections | Plugin features: Calico's `Log` action, Cilium's Hubble |
+| Select peers by **Service name** or ServiceAccount | Select the Service's Pods by label instead; some plugins can match ServiceAccounts |
+| Control traffic of **`hostNetwork` Pods** | Not defined by the API; such Pods share the node's network, and plugins treat them differently |
+
+Traffic between a Pod and **its own node** is also left largely to the plugin. Most plugins allow it, so that the kubelet's liveness and readiness probes (Chapter 24) keep working under a default-deny policy. Check your plugin before you assume either way.
+
+<Takeaway>
+
+A Pod is open in a direction until a policy selects it for that direction; then only the union of all matching rules gets through. Policies are additive allow-lists with no order and no deny. Both the sender's egress and the receiver's ingress must allow a connection, and replies are allowed automatically. Layer 7, DNS names, logging, explicit deny and cluster-wide rules are outside the core API.
+
+</Takeaway>
+
+## Default-Deny Patterns
+
+A **default-deny** policy selects every Pod in a namespace and allows nothing, which isolates them all. Because policies are additive, this is the natural way to use the API: one policy closes the namespace, and every other policy opens one specific path.
+
+<CodeTabs labels={['Deny ingress', 'Deny egress', 'Deny both']}>
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: shop
+spec:
+  podSelector: {}          # every Pod in shop, now and later
+  policyTypes:
+  - Ingress                # isolated for ingress; no rules, so nothing comes in
+```
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress                 # isolated for egress; no rules, so nothing goes out
+```
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+```
+
+</CodeTabs>
+
+The opposite, an explicit allow-all, is occasionally useful to record that a namespace is open on purpose: `podSelector: {}`, `policyTypes: ["Ingress"]` and `ingress: [{}]`, one rule that matches everything.
+
+### The rule nobody should forget: DNS
+
+Apply a default-deny egress policy and **everything breaks**, including calls you have allowed. A Pod that connects to `backend` first asks CoreDNS for its address (Chapter 18), and denying all egress denies that query. The application waits for the resolver to time out and reports a timeout or "could not resolve host" seconds later, which looks like an outage rather than a policy.
+
+Every namespace that denies egress needs this policy, or its equivalent:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:                       # same list item: CoreDNS Pods in kube-system
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 53
+```
+
+Four details make it correct:
+
+- **It selects the CoreDNS Pods, not the Service.** Policy sees the packet after the `kube-dns` ClusterIP has been translated to a Pod IP (sec 3). The `k8s-app: kube-dns` label is the one the Service itself selects on.
+- **It allows UDP and TCP.** Most queries use UDP, but an answer too large for one packet is retried over TCP (Chapter 18, sec 3). Allowing only UDP works until the first large answer, which makes the failure intermittent and very hard to place.
+- **The port is CoreDNS's real port.** On kubeadm, kind and most managed clusters that is 53. If your CoreDNS listens on another port behind the Service, the policy needs that port; `kubectl -n kube-system get endpointslices -l kubernetes.io/service-name=kube-dns` shows it.
+- **NodeLocal DNSCache changes the destination.** With the cache from Chapter 18, sec 8, Pods query a link-local address on their own node. Plugins treat that traffic differently; you may need an `ipBlock` for it. Test it.
+
+### Traffic from an Ingress or Gateway controller
+
+Under a default-deny ingress policy, the Ingress or Gateway controller from Chapter 19 is just another peer that needs a rule. It usually runs in its own namespace:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-allow-gateway
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: frontend
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: gateway-system   # where your controller runs
+    ports:
+    - protocol: TCP
+      port: http
+```
+
+Two cases need more. A controller with `hostNetwork: true` sends from the node's address, which no namespace selector matches. A cloud load balancer that sends **straight to Pod IPs**, as the AWS Load Balancer Controller does in IP target mode (Chapter 35), needs an `ipBlock` for the load balancer's subnets, which its health checks also come from.
+
+### Prometheus scraping
+
+Monitoring is the other peer almost every workload must accept. A Prometheus server (Chapter 27) in the `monitoring` namespace scrapes each Pod's metrics port, so allow exactly that:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-scrape
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
+    ports:
+    - protocol: TCP
+      port: metrics          # every container port named "metrics"
+```
+
+The named port lets one policy cover every workload in the namespace, whatever number each uses. Check your Prometheus Pods' labels with `kubectl get pods -n monitoring --show-labels`; installs differ.
+
+### The API server
+
+Operators and controllers call the API server, which is usually not a Pod, so selectors cannot match it. Under default-deny egress, use an `ipBlock` with the addresses behind the `kubernetes` Service and the **port they listen on**, not 443, because policy sees the translated packet:
+
+```bash
+kubectl get endpointslices -l kubernetes.io/service-name=kubernetes
+# NAME         ADDRESSTYPE   PORTS   ENDPOINTS    AGE
+# kubernetes   IPv4          6443    172.18.0.3   3d
+```
+
+On a managed service these addresses can change, which is why plugins offer better tools here, such as Cilium's `kube-apiserver` entity.
+
+### Rolling out default-deny without an outage
+
+<Callout title="Rule of thumb: allows first, deny last" kind="ok">
+Write and apply the allow policies <strong>before</strong> the default-deny, so that the moment the namespace is isolated, the paths it needs already exist. Start with ingress, which is easier to reason about, and add egress once you know every destination, DNS first. Roll out one namespace at a time, and use a plugin that can show dropped flows (sec 9) to find what you missed.
+</Callout>
+
+<Diagram caption="Default-deny in every namespace, then one narrow allow per real path, DNS included">
+	<ThreeTierPolicy />
+</Diagram>
+
+<Takeaway>
+
+Default-deny is a policy with `podSelector: {}` and no rules, for ingress, egress or both. Every namespace that denies egress needs a DNS rule to the CoreDNS Pods on UDP **and** TCP 53, or everything fails with timeouts. Then add one narrow allow per real path: the Ingress or Gateway controller, Prometheus on its named port, the API server by address. Apply the allows before the deny.
+
+</Takeaway>
+
+## Namespaces as Boundaries
+
+A **namespace** is the natural unit of a network boundary. It usually maps to a team, an application or an environment, and RBAC (Chapter 26) already uses it to decide who may change what. NetworkPolicy builds on that: policies live in a namespace, and peers name other namespaces with `namespaceSelector`.
+
+### The label every namespace has
+
+`namespaceSelector` matches **labels on Namespace objects**, not names. Kubernetes gives you one to use: the API server sets the label **`kubernetes.io/metadata.name`** on every namespace, with the namespace's name as its value, and will not let it be changed to anything else.
+
+```bash
+kubectl get namespace kube-system --show-labels
+# NAME          STATUS   AGE   LABELS
+# kube-system   Active   3d    kubernetes.io/metadata.name=kube-system
+```
+
+That makes it the safest way to pick one namespace by name, and it is what every example in this chapter uses. To pick several, use `matchExpressions` with the `In` operator and a list of names.
+
+### Team and environment labels
+
+For groups of namespaces, add your own labels, such as `team: payments` or `env: prod`, and select on those. New namespaces with the right labels are covered as soon as they exist.
+
+<Callout title="Trap: whoever can label a namespace can open your policy" kind="warn">
+A <code>namespaceSelector</code> on <code>team: payments</code> trusts every namespace that carries that label. Anyone with permission to create or label namespaces can add it to their own namespace and walk through your policy. Restrict who can change namespace labels with RBAC (Chapter 26), or prefer <code>kubernetes.io/metadata.name</code>, which nobody can forge.
+</Callout>
+
+### Why selectors beat addresses inside the cluster
+
+Inside the cluster, always describe peers by labels, not by addresses:
+
+- **Pod IPs change.** Every replaced Pod gets a new address (Chapter 15, sec 9). A rule written against an address is wrong after the next deploy; a rule written against `app: backend` follows the Pods wherever they go.
+- **Labels carry meaning.** `app: backend` says who may connect; `10.244.2.7/32` says nothing a reviewer can check.
+- **The API leaves `ipBlock` for Pods loosely defined.** NetworkPolicy intends `ipBlock` for addresses outside the cluster and does not promise how it behaves for Pod IPs. Some plugins match them, others do not.
+
+### Where ipBlock is the right tool
+
+`ipBlock` is for things that have no labels because they are not Pods: a database on a VM, a partner's API, an office network, the internet. It has one more limit that bites in practice: **source NAT hides the real address**. Chapter 17, sec 8 showed that traffic arriving through a NodePort or a load balancer with `externalTrafficPolicy: Cluster` may be masqueraded to a node's address before it reaches the Pod. An ingress rule with an `ipBlock` for your office range will then never match, because the packet the Pod receives comes from a node. Egress is easier: policy is checked at the Pod's interface, before the node masquerades the packet on its way out (Chapter 15, sec 9), so an egress `ipBlock` sees the real destination.
+
+| Peer is | Describe it with | Why |
+|---|---|---|
+| Pods in the same namespace | `podSelector` | Follows the Pods as they move |
+| Pods in another namespace | `namespaceSelector` + `podSelector` in one peer | Precise, and unforgeable with the name label |
+| A whole namespace, such as `monitoring` | `namespaceSelector` | One rule covers all its Pods |
+| Something outside the cluster | `ipBlock` | It has an address, not labels |
+| Clients behind a load balancer or NodePort | Depends on SNAT | Check what source address the Pod actually sees |
+
+<Takeaway>
+
+Namespaces are the natural boundary, and every namespace carries the `kubernetes.io/metadata.name` label, which makes it easy and safe to select one by name. Use labels for everything inside the cluster, because Pod IPs change and `ipBlock` for Pods is not reliable. Keep `ipBlock` for addresses outside the cluster, and remember that source NAT can hide the address you meant to match.
+
+</Takeaway>
+
+## How Enforcement Works
+
+Nothing in the control plane enforces a NetworkPolicy. The API server **stores** it and hands it to anyone who watches. The work happens on every node, in the **network plugin's agent** from Chapter 16: Calico's Felix in `calico-node`, the Cilium agent, the network policy agent of the Amazon VPC CNI, and so on.
+
+### From object to kernel rules
+
+Each node's agent runs the same kind of loop as every controller in Chapter 09:
+
+<Steps>
+
+1. **Watch.** The agent watches NetworkPolicies, Pods and Namespaces through the API server. All three matter: a new Pod with `app: backend` changes who matches an existing policy, and so does a new label on a namespace.
+2. **Compute.** For each Pod on its own node, the agent works out which policies select it, whether it is isolated in each direction, and the full set of allowed peers and ports. Selectors are turned into something the kernel can check: lists of Pod IPs, or in Cilium's case numeric identities.
+3. **Program.** The agent writes the result into the node's kernel: iptables or nftables chains plus IP sets, or eBPF programs and maps (Chapter 16, sec 8), attached at each local Pod's interface.
+4. **Repeat.** Every change to a policy, a Pod or a namespace label starts the loop again, on every node.
+
+</Steps>
+
+### Where the checks happen
+
+Policy is enforced at **the Pod's own network interface**, the host side of its veth pair from Chapter 15, sec 3. A connection from Pod A on node-1 to Pod B on node-2 is checked twice:
+
+- **On node-1, as it leaves A**, against A's egress policies. A's Service traffic has already been translated to B's Pod IP and port at this point (Chapter 17, sec 6).
+- **On node-2, as it reaches B**, against B's ingress policies.
+
+<Diagram caption="Each node's agent turns the API objects into rules at its own Pods' interfaces: egress is checked where a packet leaves, ingress where it arrives">
+	<EnforcementPoints />
+</Diagram>
+
+A dropped packet is simply discarded. TCP clients see a **timeout**, not a refusal, because nothing sends a reset. That is the signature of a policy drop: `connection refused` means the packet arrived and nothing was listening; a hang means something in between, very often a policy, threw it away.
+
+Data planes differ in how they match peers. Calico in iptables mode keeps **sets of IP addresses** per selector, in chains whose names start with `cali-`, and every node updates them when a Pod starts or stops anywhere. Cilium gives each distinct set of labels a **security identity** (Chapter 16, sec 7) and looks up "may identity X reach identity Y on this port" in an eBPF map.
+
+Updates are fast but not instant, and whether a connection that is already open survives a newly applied policy depends on the plugin, so always test with new connections.
+
+### A policy nobody enforces
+
+Because enforcement lives entirely in the plugin, a cluster whose plugin does not implement NetworkPolicy **accepts every policy and ignores all of them**. `kubectl apply` succeeds, `kubectl get networkpolicy` lists your policy, and traffic flows exactly as before. Chapter 16 listed which plugins enforce: Flannel alone does not, Calico and Cilium do, and the Amazon VPC CNI does in recent versions when the feature is turned on.
+
+<Callout title="Trap: a policy is not proof" kind="warn">
+Never treat the existence of a NetworkPolicy as evidence of isolation. On every new cluster, and after every change of network plugin, apply a default-deny policy to a test namespace and check that a connection which should now fail actually fails. Sec 9 shows how. It takes a minute and is the only way to know.
+</Callout>
+
+<Takeaway>
+
+The API server only stores NetworkPolicies. Each node's plugin agent watches policies, Pods and namespaces and programs iptables, nftables or eBPF at each local Pod's interface. Egress is checked where a packet leaves, ingress where it arrives, both after Service translation. Drops cause timeouts, and a plugin without policy support enforces nothing and warns no one.
+
+</Takeaway>
+
+## Beyond the Core API
+
+The core API covers namespace owners allowing the traffic their workloads need. It cannot express what a **cluster administrator** often wants: rules for every namespace that owners cannot override, explicit denies, logging, or rules about HTTP paths and DNS names. Plugins and the Kubernetes project have each filled that gap.
+
+### Calico: order, deny and logging
+
+Calico adds its own `NetworkPolicy` (namespaced) and `GlobalNetworkPolicy` (cluster-wide) resources in the `projectcalico.org/v3` API. Their rules have an **`action`**, `Allow`, `Deny`, `Log` or `Pass`, and policies have an **`order`**: lower numbers are evaluated first, and the first rule that allows or denies decides. Selectors use Calico's own expression syntax. The policy below gives the database a precise allow, then logs and drops everything else:
+
+```yaml
+apiVersion: projectcalico.org/v3
+kind: NetworkPolicy
+metadata:
+  name: db-ingress
+  namespace: data
+spec:
+  order: 100
+  selector: app == 'db'
+  types:
+  - Ingress
+  ingress:
+  - action: Allow
+    protocol: TCP
+    source:
+      namespaceSelector: kubernetes.io/metadata.name == 'shop'
+      selector: app == 'backend'
+    destination:
+      ports:
+      - 6379
+  - action: Log          # record anything that got this far...
+  - action: Deny         # ...then drop it
+```
+
+Calico evaluates Kubernetes NetworkPolicies alongside its own, so the two can be mixed. Applying `projectcalico.org/v3` resources with `kubectl` needs the Calico API server to be installed; otherwise use `calicoctl apply -f`.
+
+### Cilium: layer 7 and DNS names
+
+Cilium's `CiliumNetworkPolicy` (namespaced) and `CiliumClusterwideNetworkPolicy`, in the `cilium.io/v2` API, select Pods with `endpointSelector` and can look **inside** connections. Two features have no equivalent in the core API:
+
+<CodeTabs labels={['L7 HTTP rules', 'DNS-based egress']}>
+
+```yaml
+# Only GET requests under /api/ from the frontend reach the backend.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: backend-http
+  namespace: shop
+spec:
+  endpointSelector:
+    matchLabels:
+      app: backend
+  ingress:
+  - fromEndpoints:
+    - matchLabels:
+        app: frontend
+    toPorts:
+    - ports:
+      - port: "80"
+        protocol: TCP
+      rules:
+        http:
+        - method: GET
+          path: "/api/.*"
+```
+
+```yaml
+# The backend may call one external API by name, and nothing else outside.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: backend-egress-fqdn
+  namespace: shop
+spec:
+  endpointSelector:
+    matchLabels:
+      app: backend
+  egress:
+  - toEndpoints:                    # DNS, seen by Cilium's DNS proxy
+    - matchLabels:
+        k8s:io.kubernetes.pod.namespace: kube-system
+        k8s:k8s-app: kube-dns
+    toPorts:
+    - ports:
+      - port: "53"
+        protocol: ANY
+      rules:
+        dns:
+        - matchPattern: "*"
+  - toFQDNs:
+    - matchName: api.example.com
+    toPorts:
+    - ports:
+      - port: "443"
+        protocol: TCP
+```
+
+</CodeTabs>
+
+The HTTP rule sends matching connections through a proxy on the node that parses HTTP; a request for another path gets an HTTP 403. The FQDN rule works because Cilium's DNS proxy sees the answers the Pod receives and allows the addresses in them, which is why DNS must pass through that proxy via the `dns` rule. Both cost some latency and CPU. Selectors without a namespace label refer to the policy's own namespace.
+
+### AdminNetworkPolicy and BaselineAdminNetworkPolicy
+
+Plugin-specific resources tie you to one plugin. The Kubernetes SIG Network **network-policy-api** project defines plugin-neutral, cluster-scoped policies for administrators. They are **not built into Kubernetes**: they are CRDs you install, in the `policy.networking.k8s.io` group, published as `v1alpha1`, and implemented by only some plugins. Treat them as alpha, check whether your plugin supports them, and expect the API to change.
+
+- **AdminNetworkPolicy** (ANP) is cluster-scoped, has a **`priority`** (a lower number wins), and rules with an `action` of `Allow`, `Deny` or `Pass`. It is evaluated **before** NetworkPolicies, so its `Allow` and `Deny` decisions cannot be overridden by namespace owners. `Pass` hands the decision down to the namespace's own policies.
+- **BaselineAdminNetworkPolicy** (BANP) is a single cluster-wide object named `default`, evaluated **after** NetworkPolicies. It sets the default for traffic nobody else decided, such as "deny between tenant namespaces unless their own policies allow it".
+
+```yaml
+# Monitoring may always scrape every namespace; tenants cannot block it.
+apiVersion: policy.networking.k8s.io/v1alpha1
+kind: AdminNetworkPolicy
+metadata:
+  name: allow-monitoring
+spec:
+  priority: 10
+  subject:
+    namespaces: {}
+  ingress:
+  - name: from-monitoring
+    action: Allow
+    from:
+    - namespaces:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+```
+
+<Diagram caption="Administrator rules come first and last; namespace owners' NetworkPolicies decide what is left in between">
+	<PolicyLayers />
+</Diagram>
+
+### Side by side
+
+| | Core NetworkPolicy | AdminNetworkPolicy / Baseline | Calico NetworkPolicy / GlobalNetworkPolicy | CiliumNetworkPolicy / Clusterwide |
+|---|---|---|---|---|
+| **API group** | `networking.k8s.io/v1` | `policy.networking.k8s.io/v1alpha1` (CRDs) | `projectcalico.org/v3` | `cilium.io/v2` |
+| **Scope** | Namespace | Cluster | Namespace or cluster | Namespace or cluster |
+| **Typical author** | Namespace owner | Cluster administrator | Either | Either |
+| **Actions** | Allow only | Allow, Deny, Pass | Allow, Deny, Log, Pass | Allow, plus separate deny rules |
+| **Ordering** | None; union of all | `priority`; ANP before, BANP after NetworkPolicy | `order` | Deny rules win over allow rules |
+| **Layer 7** | No | No | Depends on edition and add-ons | HTTP and DNS rules, some other protocols |
+| **Egress by DNS name** | No | Not in the core of the API | Depends on edition | `toFQDNs` |
+| **Logging** | No | No | `Log` action | Hubble flow logs with verdicts |
+| **Portability** | Every enforcing plugin | Plugins that implement it | Calico only | Cilium only |
+
+Write ordinary NetworkPolicies for anything a namespace owner needs, because they move with you to any plugin. Reach for the others only for what only they offer.
+
+### Policy as code, and tools that help
+
+Policies are YAML, so treat them like code: keep them in Git next to the workload they protect (Chapter 31), review them, and test them in CI with the method of sec 9. An admission policy engine (Chapter 26) can require a default-deny policy in every namespace. Visualisers that draw who can reach whom help reviewers catch the AND/OR trap; the Network Policy Editor at `editor.networkpolicy.io`, from the Cilium community, builds standard and Cilium policies graphically. Only a test against the real plugin tells you what is enforced.
+
+### On AWS
+
+On EKS, recent versions of the **Amazon VPC CNI** can enforce standard NetworkPolicy. The feature is off by default and is turned on in the add-on's configuration (`enableNetworkPolicy: "true"`); a policy agent then runs in each `aws-node` Pod and enforces policy with eBPF (Chapter 33).
+
+**Security groups for Pods** are a different, VPC-level control: they attach VPC security groups to individual Pods through dedicated network interfaces, so rules can refer to other security groups, such as an RDS database's. NetworkPolicy understands labels, which security groups do not. They complement each other; Chapter 41 combines them.
+
+<Takeaway>
+
+Core NetworkPolicy is portable but limited to namespaced allow-lists. Calico adds ordered policies with deny, log and cluster-wide scope; Cilium adds HTTP and DNS-name rules and flow visibility; AdminNetworkPolicy and its baseline are alpha, plugin-neutral CRDs for administrator rules before and after namespace policies. On AWS, the VPC CNI enforces NetworkPolicy and security groups for Pods add VPC-level control.
+
+</Takeaway>
+
+## Testing and Debugging Policies
+
+A policy problem is either traffic that should flow being blocked, which is noisy, or traffic that should be blocked flowing, which is silent and worse. Both yield to the same method.
+
+### The method
+
+<Steps>
+
+1. **Confirm the plugin enforces policy.** If a default-deny in a test namespace does not block anything, stop here: no policy in the cluster is doing anything (sec 7).
+2. **Find the policies that select each end.** List the policies in the namespace of the **sender** and of the **receiver** with `kubectl get networkpolicy -n <ns>`, and compare each `POD-SELECTOR` with the Pod's labels from `kubectl get pod <pod> -n <ns> --show-labels`. An empty selector selects every Pod.
+3. **Decide which directions are isolated.** For the sender, does any selecting policy list `Egress`? For the receiver, `Ingress`? Only the isolated directions need a matching rule.
+4. **Check that a rule matches.** For each isolated direction, find a rule whose peer matches the other end and whose ports include the **Pod's** port. Test selectors directly: `kubectl get pods -n shop -l app=backend` and `kubectl get ns -l kubernetes.io/metadata.name=shop` should list what you expect. Look hard at the dashes (sec 3).
+5. **Check DNS.** If the sender is isolated for egress, is there a DNS rule for UDP and TCP 53? A name that will not resolve looks exactly like a blocked connection.
+6. **Test from the right identity.** Run a test Pod with the **same labels** in the **same namespace** as the real sender, and connect with a short timeout. A timeout means a drop somewhere; `refused` means the packet arrived.
+7. **Ask the plugin.** Use its tools to see the drop and the reason: Hubble or `cilium-dbg monitor` on Cilium, `calicoctl` on Calico.
+
+</Steps>
+
+### Reading a policy back
+
+`kubectl describe` turns a policy into sentences, which makes AND/OR mistakes easier to see:
+
+```bash
+kubectl describe networkpolicy db-allow-backend -n data
+# Name:         db-allow-backend
+# Namespace:    data
+# ...
+# Spec:
+#   PodSelector:     app=db
+#   Allowing ingress traffic:
+#     To Port: 6379/TCP
+#     From:
+#       NamespaceSelector: kubernetes.io/metadata.name=shop
+#       PodSelector: app=backend
+#   Not affecting egress traffic
+#   Policy Types: Ingress
+```
+
+The output is trimmed. In the OR version from sec 3, the two selectors would appear as two separate `From` entries.
+
+### Testing with a borrowed identity
+
+Policies match labels, so test with labels. `kubectl run` can give a throwaway Pod any labels, letting it stand in for a real workload:
+
+```bash
+# Pretend to be the frontend, in the frontend's namespace.
+kubectl run probe -n shop --rm -it --labels=app=frontend \
+  --image=nicolaka/netshoot -- bash
+
+# Inside: always use short timeouts, so a drop fails fast.
+curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://backend
+nc -z -w 3 db.data 6379 && echo open || echo blocked
+dig +short backend.shop.svc.cluster.local
+```
+
+This is also a lesson about trust. Anyone who can create Pods in `shop` can label them `app: backend` and inherit the backend's access. Labels are identity for NetworkPolicy, so who may create Pods in a namespace is part of your network security (Chapter 26).
+
+### Plugin tools
+
+<CodeTabs labels={['Cilium', 'Calico']}>
+
+```bash
+# Per-endpoint view on one node: is policy enforced for ingress and egress?
+# Run it in the Cilium agent Pod on the node that hosts the Pod you care about.
+kubectl -n kube-system exec <cilium-pod-on-that-node> -- cilium-dbg endpoint list
+
+# Watch drops as they happen on that node.
+kubectl -n kube-system exec <cilium-pod-on-that-node> -- cilium-dbg monitor --type drop
+
+# With Hubble enabled: dropped flows in a namespace, cluster-wide.
+hubble observe --namespace shop --verdict DROPPED
+```
+
+```bash
+# Calico's own policies, and the Kubernetes ones it is enforcing.
+calicoctl get networkpolicy -n data -o yaml
+calicoctl get globalnetworkpolicy -o wide
+kubectl get networkpolicy -A
+
+# On a node, in iptables mode: Calico's chains for workload interfaces.
+sudo iptables-save | grep '^:cali-'
+```
+
+</CodeTabs>
+
+`kubectl -n kube-system get pods -l k8s-app=cilium -o wide` shows which Cilium Pod runs on which node. Hubble names the source, destination, port, direction and verdict of each flow.
+
+<Callout title="Rule of thumb: test the deny, not only the allow" kind="ok">
+After every policy change, run one test that must succeed and one that must fail. A test suite that only checks allowed paths passes perfectly on a cluster that enforces nothing.
+</Callout>
+
+<Takeaway>
+
+Debug in order: the plugin enforces policy; find the policies selecting both ends and the directions they isolate; check that a rule's peer and port match, dashes included; check DNS; test from a Pod with the same labels and short timeouts; ask the plugin to show the drop. Always test that blocked paths stay blocked.
+
+</Takeaway>
+
+## Hands-On: Default-Deny in kind
+
+This lab builds the three-tier shop from sec 1, closes both namespaces, watches everything fail, DNS included, and then opens exactly the paths the application needs.
+
+### 1. A cluster that enforces policy
+
+Whether kind's default plugin, kindnet, enforces NetworkPolicy depends on your kind version, so check rather than assume. This lab removes the question by using Cilium, installed as in Chapter 16's hands-on, on a cluster created without kindnet:
+
+```bash
+cat > kind-np.yaml <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+nodes:
+- role: control-plane
+- role: worker
+- role: worker
+EOF
+kind create cluster --name np --config kind-np.yaml
+cilium install
+cilium status --wait
+kubectl get nodes          # all three Ready once Cilium is running
+```
+
+### 2. The application
+
+Save this as `shop.yaml`. The backend Pod runs nginx plus a `shell` container with network tools; both share the Pod's IP and are covered by the same policies, because policy applies to the Pod, not the container.
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    team: shop
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: data
+  labels:
+    team: data
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: frontend
+  namespace: shop
+  labels:
+    app: frontend
+spec:
+  containers:
+  - name: shell
+    image: nicolaka/netshoot
+    command: ["sleep", "infinity"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: backend
+  namespace: shop
+  labels:
+    app: backend
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27
+    ports:
+    - name: http
+      containerPort: 80
+  - name: shell
+    image: nicolaka/netshoot
+    command: ["sleep", "infinity"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: shop
+spec:
+  selector:
+    app: backend
+  ports:
+  - port: 80
+    targetPort: http
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db
+  namespace: data
+  labels:
+    app: db
+spec:
+  containers:
+  - name: redis
+    image: redis:7
+    ports:
+    - name: redis
+      containerPort: 6379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: data
+spec:
+  selector:
+    app: db
+  ports:
+  - port: 6379
+    targetPort: redis
+```
+
+Redis stands in for the database because it needs no setup. Apply it and wait:
+
+```bash
+kubectl apply -f shop.yaml
+kubectl wait -n shop --for=condition=Ready pod --all
+kubectl wait -n data --for=condition=Ready pod --all
+```
+
+### 3. The flat network
+
+Three checks, which you will repeat after every step. Save them as `check.sh`:
+
+```bash
+cat > check.sh <<'EOF'
+printf 'frontend -> backend:  '
+kubectl exec -n shop frontend -- curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://backend 2>/dev/null
+printf 'backend  -> db:       '
+kubectl exec -n shop backend -c shell -- nc -z -w 3 db.data 6379 2>/dev/null && echo open || echo blocked
+printf 'frontend -> db:       '
+kubectl exec -n shop frontend -- nc -z -w 3 db.data 6379 2>/dev/null && echo open || echo blocked
+EOF
+sh check.sh
+# frontend -> backend:  200
+# backend  -> db:       open
+# frontend -> db:       open
+```
+
+The last line is the problem from sec 1: the internet-facing Pod can reach the database directly.
+
+### 4. Default-deny everywhere
+
+Save as `deny.yaml` and apply it:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: shop
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: data
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+```
+
+```bash
+kubectl apply -f deny.yaml
+sh check.sh
+# frontend -> backend:  000
+# backend  -> db:       blocked
+# frontend -> db:       blocked
+```
+
+Everything fails. `000` means curl gave up without any HTTP answer. Now look at **why** it failed:
+
+```bash
+kubectl exec -n shop frontend -- curl -sS -m 3 http://backend
+# curl: (28) Resolving timed out after 3000 milliseconds
+```
+
+The wording varies between curl versions, but note the word *resolving*: the DNS query to CoreDNS was dropped, so the request never left. This is Chapter 18's warning made real. If the checks still print `200` and `open`, your plugin is not enforcing policy.
+
+### 5. Allow DNS
+
+Apply the `allow-dns` policy from sec 5 to `shop` (save it as `dns.yaml`). Do not apply it to `data`: the database makes no outgoing calls, so it gets no egress at all.
+
+```bash
+kubectl apply -f dns.yaml
+kubectl exec -n shop frontend -- dig +short backend.shop.svc.cluster.local
+# 10.96.88.141         <- the Service's ClusterIP; yours will differ
+sh check.sh
+# frontend -> backend:  000
+# backend  -> db:       blocked
+# frontend -> db:       blocked
+```
+
+Names resolve now, but no path is open yet.
+
+### 6. Open frontend to backend
+
+Both namespaces deny both directions, so each path needs an egress rule at the sender **and** an ingress rule at the receiver (sec 4). Save as `frontend-backend.yaml`:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-egress
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: frontend
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - podSelector:
+        matchLabels:
+          app: backend
+    ports:
+    - protocol: TCP
+      port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend-ingress
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: frontend
+    ports:
+    - protocol: TCP
+      port: http
+```
+
+```bash
+kubectl apply -f frontend-backend.yaml
+sh check.sh
+# frontend -> backend:  200
+# backend  -> db:       blocked
+# frontend -> db:       blocked
+```
+
+The egress rule allows the backend **Pods**, not the Service: the frontend called the ClusterIP, and policy matched the packet after translation (sec 3).
+
+### 7. Open backend to database
+
+This path crosses namespaces, so both rules put a `namespaceSelector` and a `podSelector` in **one** peer. Save as `backend-db.yaml`:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: backend-egress
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: backend
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: data
+      podSelector:
+        matchLabels:
+          app: db
+    ports:
+    - protocol: TCP
+      port: 6379
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db-ingress
+  namespace: data
+spec:
+  podSelector:
+    matchLabels:
+      app: db
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: shop
+      podSelector:
+        matchLabels:
+          app: backend
+    ports:
+    - protocol: TCP
+      port: 6379
+```
+
+```bash
+kubectl apply -f backend-db.yaml
+sh check.sh
+# frontend -> backend:  200
+# backend  -> db:       open
+# frontend -> db:       blocked
+```
+
+That is the segmented network from sec 1: each Pod reaches only what its role needs. Two more checks:
+
+```bash
+# The frontend cannot reach the internet either: no egress rule allows it.
+kubectl exec -n shop frontend -- curl -s -m 3 -o /dev/null -w '%{http_code}\n' https://example.com
+# 000
+
+# Everything the cluster now holds, in one list.
+kubectl get networkpolicy -A
+# NAMESPACE   NAME              POD-SELECTOR   AGE
+# data        db-ingress        app=db         1m
+# data        default-deny      <none>         5m
+# shop        allow-dns         <none>         4m
+# shop        backend-egress    app=backend    1m
+# shop        backend-ingress   app=backend    3m
+# shop        default-deny      <none>         5m
+# shop        frontend-egress   app=frontend   3m
+```
+
+`<none>` in the `POD-SELECTOR` column is the empty selector: every Pod in the namespace.
+
+### 8. Break it on purpose
+
+Two experiments that teach more than any diagram:
+
+- **The OR trap.** Edit `db-ingress` and put a dash before its `podSelector`, making two peers. Re-run `check.sh`. The frontend is still blocked, but only because the frontend's own **egress** policy saves you: the database itself now accepts any Pod in `shop`. Put the dash back.
+- **The borrowed identity.** Start a Pod in `shop` labelled `app=backend` with `kubectl run fake -n shop --labels=app=backend --image=nicolaka/netshoot -- sleep infinity`, wait for it to be Running, then run `kubectl exec -n shop fake -- nc -z -w 3 db.data 6379 && echo open`. It gets the backend's access, because NetworkPolicy trusts labels. Delete it with `kubectl delete pod fake -n shop`.
+
+To see the drops, run `cilium hubble enable`, install the `hubble` CLI as the Cilium documentation describes, run `cilium hubble port-forward` in another terminal, then `hubble observe --namespace shop --verdict DROPPED` while you re-run a failing check. When you are done:
+
+```bash
+kind delete cluster --name np
+```
+
+### The end of Part IV
+
+Part IV built the cluster network from the bottom up. Chapter 15 gave every Pod an address and a path to every other Pod, and Chapter 16 showed the plugin and agent that build that path. Chapter 17 put stable Service addresses in front of Pods that come and go, Chapter 18 gave those addresses names, and Chapter 19 brought traffic in from outside. This chapter closed the loop: the same agents that make every Pod reachable can make each one reachable only by the Pods that should reach it. Part V turns from moving packets to keeping data.
+
+<Takeaway>
+
+The Pod network is default-allow, and NetworkPolicy makes it default-deny. The first policy that selects a Pod for a direction isolates it; from then on only the union of matching allow rules gets through, replies included. Close each namespace with `podSelector: {}`, allow DNS on UDP and TCP 53, then open one narrow path per real dependency, egress at the sender and ingress at the receiver. Select peers by labels, keep both selectors in one list item when you mean AND, and keep `ipBlock` for the outside world. Enforcement is the plugin's job, so test that blocked paths really are blocked.
+
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Which policies exist in a namespace, and what they select | `kubectl get networkpolicy -n <ns>` (`<none>` in POD-SELECTOR means every Pod) |
+| What a policy allows, in words | `kubectl describe networkpolicy <name> -n <ns>` |
+| The stored `policyTypes` after inference | `kubectl get networkpolicy <name> -n <ns> -o jsonpath='{.spec.policyTypes}'` |
+| A Pod's labels, to compare with selectors | `kubectl get pod <pod> -n <ns> --show-labels` |
+| Whether a Pod selector matches what you think | `kubectl get pods -n <ns> -l <key>=<value>` |
+| A namespace's labels, for `namespaceSelector` | `kubectl get namespace <ns> --show-labels` |
+| The real port behind a Service, which policy sees | `kubectl get endpointslices -n <ns> -l kubernetes.io/service-name=<svc>` |
+| Test a path as a given workload | `kubectl run probe -n <ns> --rm -it --labels=app=<role> --image=nicolaka/netshoot -- bash` |
+| Whether a TCP port is reachable, fast | `nc -z -w 3 <host> <port>` (a timeout means dropped, refused means nothing listening) |
+| Whether DNS works under an egress policy | `dig +short <svc>.<ns>.svc.cluster.local` from the Pod, or a probe with its labels |
+| Which Cilium agent runs on which node | `kubectl -n kube-system get pods -l k8s-app=cilium -o wide` |
+| Cilium: is policy enforced on each endpoint | `kubectl -n kube-system exec <cilium-pod> -- cilium-dbg endpoint list` |
+| Cilium: live drops on a node | `kubectl -n kube-system exec <cilium-pod> -- cilium-dbg monitor --type drop` |
+| Cilium: dropped flows in a namespace | `hubble observe --namespace <ns> --verdict DROPPED` |
+| Calico: its own policies | `calicoctl get networkpolicy -n <ns> -o yaml`, `calicoctl get globalnetworkpolicy` |
+| Calico (iptables mode): its chains on a node | `sudo iptables-save \| grep '^:cali-'` |
+
+### Check yourself
+
+1. A namespace has no NetworkPolicies. You add one policy that selects `app: db` with `policyTypes: ["Ingress"]` and one rule allowing the backend. What happens to traffic from the frontend to the database, and to traffic from the database to the internet?
+2. A policy has an `egress` section and no `policyTypes`. What does the API server store, and what happens to incoming traffic to the selected Pods?
+3. Write the `from` section that allows only Pods labelled `app: backend` in the `shop` namespace. Then change one character so that it allows every Pod in `shop`, and explain why.
+4. You apply a default-deny egress policy and every request from the namespace starts taking several seconds and then failing, including requests to Services in the same namespace. What is missing, and why must it cover both UDP and TCP?
+5. A Service listens on port 80 and forwards to `targetPort: 8080`. Which port must the receiving Pod's ingress rule allow, and why?
+6. You apply a default-deny policy and a test connection that should fail still succeeds. Give two possible causes, and how you would tell them apart.

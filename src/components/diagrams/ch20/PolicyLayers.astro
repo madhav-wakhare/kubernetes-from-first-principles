@@ -1,0 +1,56 @@
+<svg viewBox="0 0 720 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Who decides, in order. First, AdminNetworkPolicy: cluster-scoped, ordered by priority, with Allow, Deny and Pass actions. Traffic it passes or does not match goes to NetworkPolicy: namespaced allow-lists whose rules are combined as a union. If no NetworkPolicy selects the Pod in that direction, BaselineAdminNetworkPolicy decides: one cluster object named default, with Allow and Deny. If nothing matches, the Kubernetes default applies: allow. Beside this stack, plugin policies such as Calico's ordered policies with tiers, Deny and Log, and Cilium's L7, FQDN and deny rules are evaluated by the plugin in its own order">
+	<defs>
+		<linearGradient id="ch20-pl-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch20-pl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WHO DECIDES, IN ORDER</text>
+
+	<!-- Bands -->
+	<rect x="20" y="36" width="450" height="56" rx="10" fill="var(--dg-surface)" stroke="var(--dg-info)" stroke-width="1.5" />
+	<rect x="20" y="118" width="450" height="56" rx="10" fill="url(#ch20-pl-grad)" />
+	<rect x="20" y="200" width="450" height="56" rx="10" fill="var(--dg-surface)" stroke="var(--dg-info)" stroke-width="1.5" />
+	<rect x="20" y="282" width="450" height="40" rx="10" fill="var(--dg-bg)" stroke="var(--dg-line)" stroke-dasharray="5 4" />
+
+	<g font-size="12.5" font-weight="700">
+		<text x="36" y="58" fill="var(--dg-info)">1. AdminNetworkPolicy</text>
+		<text x="36" y="140" fill="var(--dg-on-accent)">2. NetworkPolicy</text>
+		<text x="36" y="222" fill="var(--dg-info)">3. BaselineAdminNetworkPolicy</text>
+	</g>
+	<g class="mono" font-size="10.5">
+		<text x="36" y="80" fill="var(--dg-ink-2)">cluster admin, priority, Allow / Deny / Pass</text>
+		<text x="36" y="162" fill="var(--dg-on-accent)">namespace owners, allow-lists, union of rules</text>
+		<text x="36" y="244" fill="var(--dg-ink-2)">one object named default, Allow / Deny</text>
+		<text x="36" y="306" fill="var(--dg-ink-2)">nothing decided: the Kubernetes default, allow</text>
+	</g>
+
+	<!-- Flow arrows -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4" marker-end="url(#ch20-pl-arrow)">
+		<line x1="60" y1="92" x2="60" y2="114" />
+		<line x1="60" y1="174" x2="60" y2="196" />
+		<line x1="60" y1="256" x2="60" y2="278" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="72" y="109">Pass, or no rule matched</text>
+		<text x="72" y="191">no NetworkPolicy selects the Pod</text>
+		<text x="72" y="273">no rule matched</text>
+	</g>
+
+	<!-- Plugin column -->
+	<rect x="490" y="36" width="210" height="286" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="506" y="58" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Plugin policies</text>
+	<g font-size="12" font-weight="700" fill="var(--dg-ink)">
+		<text x="506" y="92">Calico</text>
+		<text x="506" y="168">Cilium</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="506" y="110">order, Deny, Log, Pass</text>
+		<text x="506" y="126">GlobalNetworkPolicy</text>
+		<text x="506" y="142">tiers in some versions</text>
+		<text x="506" y="186">L7 HTTP rules</text>
+		<text x="506" y="202">toFQDNs egress</text>
+		<text x="506" y="218">deny rules, Clusterwide</text>
+		<text x="506" y="260">evaluated by the plugin,</text>
+		<text x="506" y="276">in its own order, next</text>
+		<text x="506" y="292">to NetworkPolicy</text>
+	</g>
+</svg>
