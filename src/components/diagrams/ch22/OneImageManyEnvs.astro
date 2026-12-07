@@ -1,0 +1,69 @@
+<svg viewBox="0 0 720 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="One image, web version 2.4.1, with a single digest, runs in two namespaces. In dev, the Pod gets a ConfigMap with LOG_LEVEL debug and the new checkout turned on, and a Secret with a dev-only database password. In prod, the same image gets a ConfigMap with LOG_LEVEL info and the new checkout turned off, and a Secret with the production password">
+	<defs>
+		<linearGradient id="ch22-oi-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch22-oi-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<!-- The image -->
+	<rect x="250" y="16" width="220" height="56" rx="10" fill="url(#ch22-oi-grad)" />
+	<text x="360" y="40" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--dg-on-accent)">image web:2.4.1</text>
+	<text x="360" y="58" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">one build, one digest</text>
+
+	<!-- Environment frames -->
+	<rect x="20" y="104" width="330" height="210" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="370" y="104" width="330" height="210" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">
+		<text x="36" y="124">NAMESPACE DEV</text>
+		<text x="386" y="124">NAMESPACE PROD</text>
+	</g>
+
+	<!-- Pods -->
+	<g fill="var(--dg-bg)" stroke="var(--dg-line)">
+		<rect x="40" y="136" width="290" height="44" rx="8" />
+		<rect x="390" y="136" width="290" height="44" rx="8" />
+	</g>
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="56" y="163">Pod web</text>
+		<text x="406" y="163">Pod web</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)" text-anchor="end">
+		<text x="314" y="163">same image, dev config</text>
+		<text x="664" y="163">same image, prod config</text>
+	</g>
+
+	<!-- ConfigMaps and Secrets -->
+	<g fill="var(--dg-bg)" stroke="var(--dg-info)" stroke-width="1.4">
+		<rect x="40" y="206" width="140" height="92" rx="8" />
+		<rect x="390" y="206" width="140" height="92" rx="8" />
+	</g>
+	<g fill="var(--dg-bg)" stroke="var(--dg-warn)" stroke-width="1.4">
+		<rect x="190" y="206" width="140" height="92" rx="8" />
+		<rect x="540" y="206" width="140" height="92" rx="8" />
+	</g>
+	<g font-size="12.5" font-weight="700">
+		<text x="52" y="228" fill="var(--dg-info)">ConfigMap</text>
+		<text x="202" y="228" fill="var(--dg-warn)">Secret</text>
+		<text x="402" y="228" fill="var(--dg-info)">ConfigMap</text>
+		<text x="552" y="228" fill="var(--dg-warn)">Secret</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="52" y="252">LOG_LEVEL=debug</text>
+		<text x="52" y="270">newCheckout: on</text>
+		<text x="202" y="252">DB_PASSWORD</text>
+		<text x="202" y="270">dev-only value</text>
+		<text x="402" y="252">LOG_LEVEL=info</text>
+		<text x="402" y="270">newCheckout: off</text>
+		<text x="552" y="252">DB_PASSWORD</text>
+		<text x="552" y="270">production value</text>
+	</g>
+
+	<!-- Arrows -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4" fill="none" marker-end="url(#ch22-oi-arrow)">
+		<line x1="320" y1="72" x2="190" y2="132" />
+		<line x1="400" y1="72" x2="530" y2="132" />
+		<line x1="110" y1="206" x2="110" y2="184" />
+		<line x1="260" y1="206" x2="260" y2="184" />
+		<line x1="460" y1="206" x2="460" y2="184" />
+		<line x1="610" y1="206" x2="610" y2="184" />
+	</g>
+</svg>

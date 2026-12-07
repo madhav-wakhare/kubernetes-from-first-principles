@@ -1,0 +1,76 @@
+<svg viewBox="0 0 720 344" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A mounted ConfigMap directory before and after an update. Before: the files LOG_LEVEL and flags.json are symlinks into ..data, and ..data is a symlink to a timestamped directory holding LOG_LEVEL info. After the kubelet syncs: a new timestamped directory holds LOG_LEVEL debug, ..data now points to it, and the old directory is deleted. The kubelet does this in four steps: write the files into a new directory, point a temporary link ..data_tmp at it, rename that link over ..data, which is atomic, and remove the old directory">
+	<defs>
+		<linearGradient id="ch22-ds-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch22-ds-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+	<g class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">
+		<text x="20" y="20">/etc/web BEFORE THE EDIT</text>
+		<text x="370" y="20">/etc/web AFTER THE SYNC</text>
+	</g>
+
+	<!-- Panels -->
+	<rect x="20" y="30" width="330" height="232" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="370" y="30" width="330" height="232" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+
+	<!-- Symlink boxes -->
+	<g fill="var(--dg-bg)" stroke="var(--dg-line)">
+		<rect x="36" y="44" width="298" height="74" rx="8" />
+		<rect x="386" y="44" width="298" height="74" rx="8" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="48" y="64">LOG_LEVEL -&gt; ..data/LOG_LEVEL</text>
+		<text x="48" y="84">flags.json -&gt; ..data/flags.json</text>
+		<text x="48" y="104" font-weight="700">..data -&gt; ..2026_12_07_10_15_02.812345678</text>
+		<text x="398" y="64">LOG_LEVEL -&gt; ..data/LOG_LEVEL</text>
+		<text x="398" y="84">flags.json -&gt; ..data/flags.json</text>
+		<text x="398" y="104" font-weight="700">..data -&gt; ..2026_12_07_10_21_40.190438112</text>
+	</g>
+
+	<!-- Before: the current directory -->
+	<rect x="60" y="150" width="274" height="94" rx="8" fill="url(#ch22-ds-grad)" />
+	<g class="mono" font-size="10.5" fill="var(--dg-on-accent)">
+		<text x="72" y="172" font-weight="700">..2026_12_07_10_15_02.812345678/</text>
+		<text x="72" y="196">LOG_LEVEL    info</text>
+		<text x="72" y="216">flags.json   newCheckout: off</text>
+	</g>
+
+	<!-- After: old directory, deleted -->
+	<rect x="410" y="128" width="274" height="44" rx="8" fill="var(--dg-bg)" stroke="var(--dg-warn)" stroke-dasharray="5 4" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="422" y="146">..2026_12_07_10_15_02.812345678/</text>
+		<text x="422" y="162" fill="var(--dg-warn)">deleted after the swap</text>
+	</g>
+	<!-- After: new directory -->
+	<rect x="410" y="182" width="274" height="70" rx="8" fill="url(#ch22-ds-grad)" />
+	<g class="mono" font-size="10.5" fill="var(--dg-on-accent)">
+		<text x="422" y="202" font-weight="700">..2026_12_07_10_21_40.190438112/</text>
+		<text x="422" y="222">LOG_LEVEL    debug</text>
+		<text x="422" y="240">flags.json   newCheckout: on</text>
+	</g>
+
+	<!-- Links from ..data -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4" fill="none" marker-end="url(#ch22-ds-arrow)">
+		<path d="M46 110 V196 H56" />
+		<path d="M396 110 V217 H406" />
+	</g>
+
+	<!-- The four steps -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="282" width="156" height="50" rx="8" />
+		<rect x="194" y="282" width="156" height="50" rx="8" />
+		<rect x="542" y="282" width="156" height="50" rx="8" />
+	</g>
+	<rect x="368" y="282" width="156" height="50" rx="8" fill="url(#ch22-ds-grad)" />
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="32" y="302" font-weight="700">1 write the files</text>
+		<text x="32" y="320">into a new dir</text>
+		<text x="206" y="302" font-weight="700">2 point ..data_tmp</text>
+		<text x="206" y="320">at the new dir</text>
+		<text x="554" y="302" font-weight="700">4 remove the</text>
+		<text x="554" y="320">old dir</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-on-accent)">
+		<text x="380" y="302" font-weight="700">3 rename it over</text>
+		<text x="380" y="320">..data: atomic</text>
+	</g>
+</svg>
