@@ -1,0 +1,61 @@
+<svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Memory on one node with 14 GiB allocatable. Requests of 4, 3 and 2 GiB total 9 GiB, which fits, leaving 5 GiB free to promise. Limits of 4, 8 and 5 GiB total 17 GiB, more than the node has, which is allowed and is called overcommit. Real use is 3.5, 7 and 2.5 GiB, 13 GiB in total, close to the edge. The batch worker is using 7 GiB against a 3 GiB request, so it is first in line if the node runs short">
+	<defs>
+		<linearGradient id="ch23-oc-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE NODE'S MEMORY · 1 GiB = 30 px</text>
+
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="66">allocatable</text>
+		<text x="20" y="118">requests</text>
+		<text x="20" y="170">limits</text>
+		<text x="20" y="222">real use</text>
+	</g>
+
+	<!-- Allocatable -->
+	<rect x="140" y="44" width="420" height="36" rx="8" fill="url(#ch23-oc-grad)" />
+	<text x="350" y="67" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">allocatable 14 GiB</text>
+
+	<!-- Requests -->
+	<rect x="140" y="96" width="118" height="36" rx="8" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="262" y="96" width="88" height="36" rx="8" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="354" y="96" width="58" height="36" rx="8" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="416" y="96" width="144" height="36" rx="8" fill="none" stroke="var(--dg-line)" stroke-dasharray="4 3" />
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-on-accent)" font-weight="700">
+		<text x="199" y="118">api 4 GiB</text>
+		<text x="306" y="118">worker 3</text>
+		<text x="383" y="118">other 2</text>
+	</g>
+	<text x="488" y="118" class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink-2)">5 GiB free</text>
+
+	<!-- Limits -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="140" y="148" width="118" height="36" rx="8" />
+		<rect x="504" y="148" width="146" height="36" rx="8" />
+	</g>
+	<rect x="262" y="148" width="238" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-warn)" />
+	<g class="mono" font-size="10.5" text-anchor="middle" fill="var(--dg-ink)">
+		<text x="199" y="170">api 4 GiB</text>
+		<text x="381" y="170">worker 8 GiB</text>
+		<text x="577" y="170">other 5 GiB</text>
+	</g>
+
+	<!-- Real use -->
+	<rect x="140" y="200" width="103" height="36" rx="8" fill="var(--dg-info)" opacity="0.85" />
+	<rect x="247" y="200" width="208" height="36" rx="8" fill="var(--dg-warn)" opacity="0.85" />
+	<rect x="459" y="200" width="73" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g class="mono" font-size="10.5" text-anchor="middle" font-weight="700">
+		<text x="191" y="222" fill="var(--dg-on-accent)">api 3.5</text>
+		<text x="351" y="222" fill="var(--dg-on-accent)">worker 7 GiB</text>
+		<text x="495" y="222" fill="var(--dg-ink)">other 2.5</text>
+	</g>
+
+	<!-- The allocatable edge -->
+	<line x1="560" y1="36" x2="560" y2="246" stroke="var(--dg-accent)" stroke-width="1.6" stroke-dasharray="5 4" />
+	<text x="568" y="118" class="mono" font-size="10.5" fill="var(--dg-accent)">edge</text>
+	<text x="656" y="170" class="mono" font-size="10.5" fill="var(--dg-warn)">17</text>
+
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="270">Requests must fit: 9 of 14 GiB. Limits may overcommit: 17 of 14 GiB.</text>
+		<text x="20" y="288">If real use reaches the edge, the worker goes first: 7 GiB used against a 3 GiB request.</text>
+	</g>
+</svg>

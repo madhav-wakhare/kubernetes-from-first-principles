@@ -1,0 +1,63 @@
+<svg viewBox="0 0 720 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The three QoS classes. Guaranteed: every container sets CPU and memory requests equal to its limits; its Pods sit directly under kubepods and get oom_score_adj minus 997. Burstable: at least one request or limit but not Guaranteed; Pods sit under kubepods-burstable and get oom_score_adj between 2 and 999, lower for bigger memory requests. BestEffort: no requests or limits in any container; Pods sit under kubepods-besteffort and get oom_score_adj 1000. When the node runs short, BestEffort goes first and Guaranteed last">
+	<defs>
+		<linearGradient id="ch23-qos-grad" x1="1" y1="0" x2="0" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch23-qos-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 10 5 0 10Z" fill="var(--dg-on-accent)" /></marker>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">THREE CLASSES, COMPUTED FROM THE SPEC</text>
+
+	<!-- Cards -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="36" width="220" height="212" rx="10" />
+		<rect x="250" y="36" width="220" height="212" rx="10" />
+		<rect x="480" y="36" width="220" height="212" rx="10" />
+	</g>
+	<path d="M30 36h200a10 10 0 0 1 10 10v24H20V46a10 10 0 0 1 10-10Z" fill="var(--dg-ok)" />
+	<path d="M260 36h200a10 10 0 0 1 10 10v24H250V46a10 10 0 0 1 10-10Z" fill="var(--dg-info)" />
+	<path d="M490 36h200a10 10 0 0 1 10 10v24H480V46a10 10 0 0 1 10-10Z" fill="var(--dg-warn)" />
+	<g font-size="13" font-weight="700" fill="var(--dg-on-accent)">
+		<text x="34" y="58">Guaranteed</text>
+		<text x="264" y="58">Burstable</text>
+		<text x="494" y="58">BestEffort</text>
+	</g>
+
+	<!-- Labels -->
+	<g class="mono" font-size="10" fill="var(--dg-ink-2)" letter-spacing="1">
+		<text x="34" y="92">RULE</text><text x="264" y="92">RULE</text><text x="494" y="92">RULE</text>
+		<text x="34" y="160">CGROUP</text><text x="264" y="160">CGROUP</text><text x="494" y="160">CGROUP</text>
+		<text x="34" y="208">OOM_SCORE_ADJ</text><text x="264" y="208">OOM_SCORE_ADJ</text><text x="494" y="208">OOM_SCORE_ADJ</text>
+	</g>
+
+	<!-- Values -->
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="34" y="110">every container sets</text>
+		<text x="34" y="125">cpu and memory, with</text>
+		<text x="34" y="140">requests = limits</text>
+		<text x="34" y="178">kubepods (top level)</text>
+		<text x="34" y="226">-997</text>
+
+		<text x="264" y="110">at least one request</text>
+		<text x="264" y="125">or limit somewhere,</text>
+		<text x="264" y="140">but not Guaranteed</text>
+		<text x="264" y="178">kubepods-burstable</text>
+		<text x="264" y="226">2 to 999, lower for a</text>
+		<text x="264" y="240">bigger memory request</text>
+
+		<text x="494" y="110">no requests and no</text>
+		<text x="494" y="125">limits in any</text>
+		<text x="494" y="140">container</text>
+		<text x="494" y="178">kubepods-besteffort</text>
+		<text x="494" y="226">1000</text>
+	</g>
+
+	<!-- Order bar -->
+	<rect x="20" y="264" width="680" height="34" rx="8" fill="url(#ch23-qos-grad)" />
+	<g stroke="var(--dg-on-accent)" stroke-width="1.4" marker-end="url(#ch23-qos-arrow)">
+		<line x1="650" y1="281" x2="495" y2="281" />
+		<line x1="225" y1="281" x2="72" y2="281" />
+	</g>
+	<g font-size="12" font-weight="700" fill="var(--dg-on-accent)">
+		<text x="32" y="286">last</text>
+		<text x="688" y="286" text-anchor="end">first</text>
+		<text x="360" y="286" text-anchor="middle">who goes when the node runs short</text>
+	</g>
+</svg>
