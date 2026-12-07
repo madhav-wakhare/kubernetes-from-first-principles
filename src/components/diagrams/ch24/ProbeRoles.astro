@@ -1,0 +1,61 @@
+<svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The kubelet runs three probes against each container, and each one controls something different. The startup probe runs only until it passes once, and until then the liveness and readiness probes do not run. The liveness probe runs for the rest of the container's life, and when it fails the kubelet kills the container and the restart policy starts a new one. The readiness probe also runs for the rest of the container's life, and when it fails the Pod's Ready condition becomes false and its endpoint stops getting new traffic, while the container keeps running">
+	<defs>
+		<linearGradient id="ch24-pr-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch24-pr-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+	<text x="20" y="22" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WHO RUNS IT</text>
+	<text x="200" y="22" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">PROBE</text>
+	<text x="450" y="22" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WHAT A FAILURE DOES</text>
+
+	<!-- kubelet -->
+	<rect x="20" y="36" width="140" height="224" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="90" y="138" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">kubelet</text>
+	<g text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="90" y="156">prober, on the</text>
+		<text x="90" y="171">Pod's own node</text>
+	</g>
+
+	<!-- probes -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="200" y="36" width="210" height="64" rx="9" />
+		<rect x="200" y="116" width="210" height="64" rx="9" />
+		<rect x="200" y="196" width="210" height="64" rx="9" />
+	</g>
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="214" y="62">startupProbe</text>
+		<text x="214" y="142">livenessProbe</text>
+		<text x="214" y="222">readinessProbe</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="214" y="82">until it passes once</text>
+		<text x="214" y="162">after startup, for life</text>
+		<text x="214" y="242">after startup, for life</text>
+	</g>
+
+	<!-- consequences -->
+	<rect x="450" y="36" width="250" height="64" rx="9" fill="var(--dg-surface)" stroke="var(--dg-info)" stroke-width="1.5" />
+	<rect x="450" y="116" width="250" height="64" rx="9" fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-width="1.5" />
+	<rect x="450" y="196" width="250" height="64" rx="9" fill="url(#ch24-pr-grad)" />
+	<g font-size="12.5" font-weight="700">
+		<text x="464" y="62" fill="var(--dg-ink)">The other two wait</text>
+		<text x="464" y="142" fill="var(--dg-ink)">Container restarted</text>
+		<text x="464" y="222" fill="var(--dg-on-accent)">Pod taken out of traffic</text>
+	</g>
+	<g class="mono" font-size="10.5">
+		<text x="464" y="82" fill="var(--dg-ink-2)">too many failures: restart</text>
+		<text x="464" y="162" fill="var(--dg-ink-2)">kubelet kills; restartPolicy</text>
+		<text x="464" y="242" fill="var(--dg-on-accent)">Ready=False, keeps running</text>
+	</g>
+
+	<!-- arrows -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4" fill="none" marker-end="url(#ch24-pr-arrow)">
+		<line x1="160" y1="68" x2="196" y2="68" />
+		<line x1="160" y1="148" x2="196" y2="148" />
+		<line x1="160" y1="228" x2="196" y2="228" />
+		<line x1="410" y1="68" x2="446" y2="68" />
+		<line x1="410" y1="148" x2="446" y2="148" />
+		<line x1="410" y1="228" x2="446" y2="228" />
+	</g>
+
+	<text x="20" y="288" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Readiness never restarts anything. Liveness never edits the endpoint list itself.</text>
+</svg>

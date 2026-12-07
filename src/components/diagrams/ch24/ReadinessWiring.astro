@@ -1,0 +1,70 @@
+<svg viewBox="0 0 720 290" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="How one readiness result travels. The kubelet on the Pod's node runs the readiness probe and writes the result into the Pod's status as the ContainersReady and Ready conditions. Readiness gates, set by other controllers, add extra conditions that Ready also requires. The Deployment controller reads Ready to count available Pods. The EndpointSlice controller copies Ready into the endpoint's ready condition. kube-proxy on every node sends new connections only to ready endpoints, and Ingress and Gateway proxies and cloud load balancer controllers read the same slices. None of these restarts anything">
+	<defs>
+		<linearGradient id="ch24-rw-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch24-rw-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+	<text x="20" y="24" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">ONE PROBE RESULT, MANY READERS</text>
+
+	<!-- top row -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="40" width="150" height="80" rx="9" />
+		<rect x="196" y="40" width="150" height="80" rx="9" />
+		<rect x="372" y="40" width="150" height="80" rx="9" />
+	</g>
+	<rect x="548" y="40" width="150" height="80" rx="9" fill="url(#ch24-rw-grad)" />
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="32" y="64">kubelet</text>
+		<text x="208" y="64">Pod status</text>
+		<text x="384" y="64">EndpointSlice</text>
+		<text x="560" y="64" fill="var(--dg-on-accent)">EndpointSlice</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="32" y="84">runs readinessProbe</text>
+		<text x="32" y="100">on the Pod's node</text>
+		<text x="208" y="84">ContainersReady</text>
+		<text x="208" y="100">Ready</text>
+		<text x="384" y="84">controller</text>
+		<text x="384" y="100">copies Ready</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-on-accent)">
+		<text x="560" y="84">ready: false</text>
+		<text x="560" y="100">serving: false</text>
+	</g>
+
+	<!-- bottom row -->
+	<g fill="var(--dg-surface)" stroke="var(--dg-line)">
+		<rect x="20" y="170" width="150" height="72" rx="9" />
+		<rect x="196" y="170" width="150" height="72" rx="9" />
+		<rect x="372" y="170" width="150" height="72" rx="9" />
+		<rect x="548" y="170" width="150" height="72" rx="9" />
+	</g>
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="32" y="194">readinessGates</text>
+		<text x="208" y="194">Deployment</text>
+		<text x="384" y="194">kube-proxy</text>
+		<text x="560" y="194">Ingress, Gateway</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="32" y="214">extra conditions</text>
+		<text x="32" y="230">set by controllers</text>
+		<text x="208" y="214">counts Ready Pods</text>
+		<text x="208" y="230">as available</text>
+		<text x="384" y="214">new connections</text>
+		<text x="384" y="230">only to ready ones</text>
+		<text x="560" y="214">proxies and cloud</text>
+		<text x="560" y="230">LB controllers</text>
+	</g>
+
+	<!-- arrows -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4" fill="none" marker-end="url(#ch24-rw-arrow)">
+		<line x1="170" y1="80" x2="192" y2="80" />
+		<line x1="346" y1="80" x2="368" y2="80" />
+		<line x1="522" y1="80" x2="544" y2="80" />
+		<polyline points="95,170 95,145 230,145 230,124" />
+		<line x1="300" y1="120" x2="300" y2="166" />
+		<polyline points="590,120 590,145 447,145 447,166" />
+		<line x1="640" y1="120" x2="640" y2="166" />
+	</g>
+
+	<text x="20" y="272" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Every reader decides about traffic or counting. None of them restarts a container.</text>
+</svg>

@@ -1,24 +1,778 @@
 ---
 title: "Health Probes"
-summary: "Liveness, readiness and startup probes, and how wrong probes cause outages."
+summary: "A first-principles walkthrough of how Kubernetes decides whether a container is healthy, and what it does with the answer: liveness probes that restart a stuck process, readiness probes that move traffic away without restarting anything, and startup probes that protect a slow start. It follows one slow-starting checkout service that depends on Postgres through probe mechanisms, timing maths, the probe mistakes that turn a database blip into an outage, and a graceful shutdown that drops no requests. Written so that every probe you configure is a decision you can defend, and every probe failure is one you can trace."
 chapter: 24
 duration: "1-2 hours"
 part: production
-status: outline
 ---
 
-## What each probe controls
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import ProbeRoles from '../../components/diagrams/ch24/ProbeRoles.astro';
+import ReadinessWiring from '../../components/diagrams/ch24/ReadinessWiring.astro';
+import ProbeTiming from '../../components/diagrams/ch24/ProbeTiming.astro';
+import StartupTimeline from '../../components/diagrams/ch24/StartupTimeline.astro';
+import LivenessCascade from '../../components/diagrams/ch24/LivenessCascade.astro';
+import ShutdownRace from '../../components/diagrams/ch24/ShutdownRace.astro';
 
-_To be written._
+## A Running Process Is Not a Working Service
 
-## Probe types: HTTP, TCP, exec, gRPC
+Here is the service we will follow through this chapter. `checkout-api` takes orders for an online shop. It runs as six replicas behind a Service, listens on port 8080, and keeps its orders in Postgres. When it starts, it spends about 40 seconds loading the price catalogue into memory and opening its pool of database connections. Until that is done, it cannot answer a single request correctly.
 
-_To be written._
+Now consider four bad afternoons:
 
-## Common mistakes that restart healthy Pods
+- **Starting up.** A new Pod has been running for 10 seconds. The process exists, but the catalogue is half loaded. Every request it gets fails.
+- **Deadlocked.** Two threads each wait for a lock the other holds. The process is alive, uses no CPU and answers nothing. It will stay like that for ever.
+- **Lost its database.** Postgres fails over to a replica. For 20 seconds every query fails. The process itself is fine, and it will be fine again as soon as the database is back.
+- **Overloaded.** One Pod got a burst of slow requests and has 400 queued. New requests wait 30 seconds and then time out.
 
-_To be written._
+In all four, Kubernetes sees the same thing: a container whose main process has not exited. By default the kubelet restarts a container when its process **exits**, and marks it ready as soon as it has **started** (Chapter 11). Neither event happens here. As Chapter 06 put it, a controller can only correct what it can see.
 
-## Graceful shutdown and preStop hooks
+So Kubernetes asks you to tell it. A **probe** is a check that the kubelet runs against a container on a schedule. You choose the check: an HTTP request, a TCP connection, a command, or a gRPC call. The kind of probe you put it in decides the consequence.
 
-_To be written._
+That matters because the four afternoons need **different** responses. A deadlock needs a restart. A lost database does not: a restart would only add a 40-second warm-up to a 20-second blip. A starting Pod needs patience and no traffic. An overloaded Pod needs less traffic, not a restart that throws away its queue. Most probe outages come from picking the wrong response.
+
+<Takeaway>
+
+Kubernetes only knows whether a process exists. Whether it can do its job is something you have to tell it, through probes, and the probe type you choose decides whether a failure means a restart, a pause in traffic, or more time to start.
+
+</Takeaway>
+
+## Three Probes, Three Consequences
+
+There are three probe types, and they differ only in what happens when they fail. Each container can have at most one of each.
+
+A **liveness probe** answers "should this container be killed and started again?" When it fails often enough, the kubelet kills the container, and the Pod's `restartPolicy` decides what happens next (with the default `Always`, a new container starts in the same Pod, Chapter 11, sec 8). It exists for one situation: the process is stuck in a state it cannot leave by itself.
+
+A **readiness probe** answers "should this container get traffic right now?" When it fails, the container is marked not ready, the Pod's `Ready` condition becomes false, and its endpoint stops receiving new connections. **Nothing is restarted.** The probe runs for the whole life of the container, so when it passes again, the Pod goes straight back into service.
+
+A **startup probe** answers "has this container finished starting?" Until it passes, the kubelet does **not run** the liveness and readiness probes at all. Once it passes, it never runs again for that container. If it fails too many times, the kubelet kills the container, as a liveness failure would. It lets a slow start and a stuck process have different deadlines.
+
+<Diagram caption="Same kinds of check, three different consequences">
+	<ProbeRoles />
+</Diagram>
+
+| | Liveness | Readiness | Startup |
+|---|---|---|---|
+| **Question** | Is it stuck for good? | Can it serve right now? | Has it finished starting? |
+| **On failure** | Kubelet kills the container; `restartPolicy` decides the rest | Container not ready; Pod `Ready` is false; endpoint not ready | Kubelet kills the container |
+| **On success** | Nothing | Pod returns to service | Liveness and readiness probes start |
+| **Runs** | After startup succeeds, until the container stops | After startup succeeds, until the container stops | From container start until its first success |
+| **If you leave it out** | Only an exit causes a restart | Ready as soon as the container has started | Liveness and readiness start at once |
+| **`successThreshold`** | Must be 1 | 1 or more | Must be 1 |
+
+<p class="analogy">Think of a small shop. Readiness is the "open" sign on the door: the owner can turn it to "closed" while restocking, and nobody is sacked. Liveness is the decision to shut the shop and reopen it with a fresh shift. Startup is the rule that nobody judges the new shift until it has unlocked the doors.</p>
+
+Probes start over with each restart: a container killed by its liveness probe comes back with its startup probe running again and its readiness set to false.
+
+### From a probe result to a Pod condition
+
+Chapter 11, sec 7 introduced the Pod conditions. Two of them come from readiness:
+
+- **`ContainersReady`** is true when every container in the Pod is ready. A container with no readiness probe counts as ready once it has started (and, if it has a startup probe, once that probe has passed).
+- **`Ready`** is true when `ContainersReady` is true **and** every readiness gate is true.
+
+A **readiness gate** is an extra condition that something outside the kubelet must set before the Pod counts as ready. You list the condition types in the Pod spec, and another controller writes them into the Pod's status:
+
+```yaml
+spec:
+  readinessGates:
+  - conditionType: "example.com/registered-in-lb"   # Ready waits for this condition to be True
+```
+
+The kubelet treats a missing or false condition of that type as "not ready". The AWS Load Balancer Controller uses this to hold a new Pod out of the rollout until the load balancer has registered it and found it healthy (Chapter 35).
+
+### Who reads readiness
+
+The `Ready` condition is written in one place and read by several components, none of which restarts anything:
+
+<Diagram caption="Readiness flows from the kubelet to everyone who sends traffic or counts Pods">
+	<ReadinessWiring />
+</Diagram>
+
+- **The EndpointSlice controller** copies it into each endpoint's `ready` condition (Chapter 17, sec 3), so kube-proxy on every node stops sending new connections to the Pod. DNS for headless Services follows the same list (Chapter 18).
+- **Ingress and Gateway controllers** that send traffic straight to Pod IPs read the same slices (Chapter 19).
+- **The Deployment controller** counts a Pod as available only once it is ready, plus `minReadySeconds`, which is what makes a rolling update wait (Chapter 12, sec 5). With an honest readiness probe, a release that cannot serve stalls the rollout. Without one, the rollout happily deletes your healthy old Pods.
+
+One reader is missing: a **cloud load balancer's own health check**. An AWS ALB or NLB that targets Pod IPs sends its own health checks, on its own schedule and path, and knows nothing about `Ready`. Two health systems can disagree; Chapter 35 shows how the readiness gate ties them together.
+
+<Takeaway>
+
+Liveness restarts, readiness withdraws traffic, startup delays the other two. Readiness becomes the Pod's `Ready` condition, which the EndpointSlice controller, proxies and the Deployment controller all read, so the same probe protects both live traffic and rollouts.
+
+</Takeaway>
+
+## How a Probe Checks
+
+Every probe has the same shape: **one mechanism** (how to check) plus **timing fields** (how often, and how many results count). This section covers the mechanism. There are four, and a probe uses exactly one.
+
+<CodeTabs labels={['httpGet', 'tcpSocket', 'exec', 'grpc']}>
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http              # a named port from the container's ports, or a number
+    scheme: HTTP            # or HTTPS: the kubelet does not verify the certificate
+    httpHeaders:            # optional extra request headers
+    - name: X-Health-Check
+      value: kubelet
+```
+
+```yaml
+livenessProbe:
+  tcpSocket:
+    port: 5432              # success = the TCP connection opens
+```
+
+```yaml
+readinessProbe:
+  exec:
+    command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432"]   # success = exit code 0
+```
+
+```yaml
+livenessProbe:
+  grpc:
+    port: 9090              # must be a number: named ports are not accepted here
+    service: checkout       # optional: the service name sent in the health check
+```
+
+</CodeTabs>
+
+### httpGet
+
+The kubelet sends an HTTP `GET` to the path and port. Any status from **200 to 399** is a success; any other status, a refused connection or no answer within the timeout is a failure. The request's `User-Agent` is `kube-probe/<version>`, which helps you filter probe noise out of access logs. With `scheme: HTTPS` the kubelet skips certificate verification, so a self-signed certificate is fine. This is the right default for anything that speaks HTTP: it exercises your server's real request path, and different paths can give different answers, which sec 6 relies on.
+
+### tcpSocket
+
+The kubelet opens a TCP connection and closes it. That proves only that **something is listening**: the kernel completes the handshake for a listening socket even when the application behind it is deadlocked. It suits servers that do not speak HTTP, such as databases and message brokers.
+
+### exec
+
+The kubelet asks the container runtime to run a command **inside the container**. Exit code 0 is a success; any other code, or running past the timeout, is a failure. It is flexible but expensive: every check is a new process, every period, for every container on the node, and its CPU and memory are charged to your container's cgroup (Chapter 23). The binary must also exist in the image, which rules out most commands in distroless images. Use it when the only honest check is a tool the software ships with, like `pg_isready`.
+
+### grpc
+
+The kubelet calls the standard **gRPC health checking protocol**, the `Check` method of the `grpc.health.v1.Health` service, and passes if the answer is `SERVING`. Your server must implement that service; most gRPC libraries ship one. Native gRPC probes became stable in Kubernetes 1.27. Older manifests run a `grpc_health_probe` binary with `exec` instead.
+
+### Who sends the probe, and from where
+
+The kubelet runs probes from the **node**. For `httpGet`, `tcpSocket` and `grpc`, it connects from the node's network namespace to the **Pod's IP**, which is one reason Chapter 15 requires that a node can reach every Pod it runs. Three consequences follow:
+
+- **An app that listens only on `127.0.0.1` fails every network probe**, because the kubelet cannot reach the Pod's loopback interface. Listen on `0.0.0.0`. Do not set `httpGet.host: 127.0.0.1`: that probes the **node's** loopback, where your app is not.
+- **Network policies may matter.** Most CNI plugins let a Pod's own node through so that probes survive default-deny, but that is plugin behaviour, not a guarantee (Chapter 20, sec 4).
+- **`exec` is the exception.** It runs inside the container, so it reaches `127.0.0.1` and ignores network policy.
+
+<Callout title="Rule of thumb: pick the cheapest honest check" kind="ok">
+
+Use `httpGet` for HTTP servers, `grpc` for gRPC servers, and `tcpSocket` for other network servers. Reach for `exec` only when no network check can tell the truth, and then keep the command fast.
+
+</Callout>
+
+<Takeaway>
+
+A probe checks an HTTP status (200 to 399), an open TCP connection, a command's exit code or a gRPC `SERVING` answer. Network probes come from the node to the Pod IP; `exec` probes cost a new process every period.
+
+</Takeaway>
+
+## Timing: How Fast a Probe Notices
+
+A single failed check proves very little: a request can be slow once. So every probe has fields that say how often to check and how many results in a row change its verdict.
+
+| Field | Meaning | Default |
+|---|---|---|
+| `initialDelaySeconds` | Wait this long after the container starts before the first check | 0 |
+| `periodSeconds` | Time between checks | 10 |
+| `timeoutSeconds` | How long one check may take before it counts as a failure | 1 |
+| `failureThreshold` | Failures in a row that flip the probe to failed | 3 |
+| `successThreshold` | Successes in a row that flip it back to passing (must be 1 for liveness and startup) | 1 |
+
+Liveness and startup probes may also set their own `terminationGracePeriodSeconds`. It replaces the Pod's grace period only when that probe causes the kill, so a stuck process can be put down quickly while normal deletions keep the full grace period. Readiness probes never kill anything, so they do not accept it.
+
+### Detection time
+
+The question to ask of any probe is: **how long between the app breaking and Kubernetes acting?** Suppose the app hangs just after a successful check. Checks then fail one period apart until there are `failureThreshold` in a row, and each one waits out its timeout. So:
+
+```text
+worst case  ≈  failureThreshold × periodSeconds  +  timeoutSeconds
+best case   ≈  (failureThreshold − 1) × periodSeconds  +  timeoutSeconds
+```
+
+With the defaults, a liveness probe takes up to about **31 seconds** to restart a hung container. That is also how long a readiness probe with defaults keeps sending traffic to a Pod that has stopped answering: half a minute of failed requests from one Pod in six.
+
+<Diagram caption="Detection time is failures × period, plus the timeout of the last check">
+	<ProbeTiming />
+</Diagram>
+
+That gives the first tuning rule: **readiness should be quicker than liveness.** A false readiness alarm removes a Pod for a few seconds. A false liveness alarm throws away a warm process and 40 seconds of start-up. So give readiness a short period and a low threshold, and liveness a longer, more forgiving window.
+
+### The startup budget
+
+Now apply the same arithmetic to starting. `checkout-api` needs 40 seconds, more on a busy node. Without a startup probe, liveness fails three times in about 30 seconds and kills the container before it finishes. The next one is killed too, and the Pod ends up in `CrashLoopBackOff` (Chapter 11, sec 8) with nothing wrong in the code.
+
+The old fix was `initialDelaySeconds: 60` on the liveness probe. It charges the delay to every start, and it is still a guess: the day a start takes 70 seconds, the crash loop is back. A startup probe gives a **budget** instead:
+
+```text
+startup budget  ≈  initialDelaySeconds  +  failureThreshold × periodSeconds
+```
+
+With `periodSeconds: 5` and `failureThreshold: 24`, the container has up to 120 seconds. If it is ready after 40, the startup probe passes at the next check, and liveness and readiness take over. A fast start costs nothing extra.
+
+<Diagram caption="The startup probe absorbs a slow start; liveness and readiness only begin once it passes">
+	<StartupTimeline />
+</Diagram>
+
+Here is the full set for `checkout-api`:
+
+```yaml
+containers:
+- name: checkout
+  image: registry.example.com/checkout-api:2.3.0
+  ports:
+  - name: http
+    containerPort: 8080
+  startupProbe:
+    httpGet:
+      path: /livez
+      port: http
+    periodSeconds: 5
+    failureThreshold: 24        # up to 120 s to start
+  livenessProbe:
+    httpGet:
+      path: /livez              # process-local and cheap (sec 6)
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3         # about 30 s of being stuck before a restart
+  readinessProbe:
+    httpGet:
+      path: /readyz             # can this Pod serve right now? (sec 6)
+      port: http
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 2         # out of traffic about 10 s after it stops answering
+```
+
+The startup probe uses the liveness endpoint on purpose: it asks the same question with a longer deadline.
+
+<Callout title="Rule of thumb: size the startup budget from data" kind="ok">
+
+Look at how long your slowest real starts take (the gap between the container's start time and its `Ready` condition), and set the budget to two or three times that. A budget that is too generous only delays the restart of a container that will never start.
+
+</Callout>
+
+<Takeaway>
+
+Detection time is roughly `failureThreshold × periodSeconds + timeoutSeconds`, about 31 seconds with the defaults. Make readiness fast and liveness forgiving, and use a startup probe's budget rather than `initialDelaySeconds` for slow starts.
+
+</Takeaway>
+
+## How Probes Cause Outages
+
+A probe is a small piece of automation with the power to restart your fleet or empty your Service. These are the patterns behind most probe incidents, from the most damaging down.
+
+### Liveness that checks dependencies
+
+The classic. Someone writes one `/healthz` endpoint that runs `SELECT 1` against Postgres, "so we know the app is really healthy", and uses it for liveness. Then Postgres fails over.
+
+<Diagram caption="A database blip becomes a fleet-wide restart loop">
+	<LivenessCascade />
+</Diagram>
+
+Every Pod's liveness probe fails at once, because they share the database, and about 30 seconds later the kubelet restarts all of them. Each new container needs 40 seconds to warm up, so **no Pod can serve**, even if Postgres is already back. Then all six open their pools and load the catalogue together, and that burst can push a freshly promoted database over again. A 20-second blip has become an outage of several minutes, and the restarts fixed nothing, because the problem was never inside the process.
+
+The rule: **a liveness probe must only check things a restart can fix.** A restart fixes a deadlock, corrupted in-memory state or a leak inside the process. It does not fix a database, DNS, a full disk or a slow downstream service.
+
+### One endpoint for liveness and readiness
+
+A close cousin. Whatever the shared endpoint checks, one probe is now wrong. If it checks dependencies, liveness restarts Pods during a database blip. If it checks only the process, readiness keeps sending traffic to Pods that cannot reach their database. Two questions need two endpoints (sec 6).
+
+### Timeouts that are too short
+
+The default `timeoutSeconds` is 1 second. A health endpoint usually answers in a millisecond, so this looks generous. It is not, at the moments that matter:
+
+- **CPU throttling.** A container that uses up its CPU quota is paused until the next period (Chapter 23). The health handler waits along with everything else.
+- **Garbage collection.** A JVM or .NET process can pause all its threads for a second or more during a full collection.
+- **Queueing.** If health requests share a thread pool or event loop with real requests, an overloaded Pod answers its probe only after everything queued in front of it.
+
+All three get worse under load, so the probe fails exactly when the service is busiest. The kubelet restarts a Pod mid-peak, the others take its share, their probes slow down too, and the restarts spread. For liveness, use a timeout of a few seconds and a failure window long enough to ride out a pause.
+
+### Fixed delays and heavy exec probes
+
+`initialDelaySeconds` in place of a startup probe is a guess, too long on good days and too short on bad ones (sec 4). An `exec` probe that starts a JVM, a Python interpreter or a database client every 5 seconds, in each of 30 Pods on a node, is a steady load on the node, charged to your CPU limits, and if it opens a database connection, that is one more connection every period from every Pod.
+
+### Readiness that is missing or never fails
+
+Without a readiness probe, a container is ready the moment it starts. Every new Pod gets traffic 40 seconds before it can handle it, and a rolling update moves on before the new version has served a request (Chapter 12, sec 5). A readiness probe that returns 200 whenever the process is up is barely better: on the afternoons of sec 1, it keeps traffic flowing to a Pod that has lost its database and to one with 400 queued requests.
+
+<Callout title="Rules of thumb for probes" kind="warn">
+
+<ul>
+<li><strong>Every Pod that receives traffic gets a readiness probe.</strong></li>
+<li><strong>Liveness is optional.</strong> Add it only if the process can get stuck in a way it cannot recover from by itself. If the app crashes when it breaks, the restart policy already handles it.</li>
+<li><strong>Liveness checks only the process.</strong> Never a database, a cache, another service or a disk outside the container.</li>
+<li><strong>Liveness is slower to act than readiness.</strong> A Pod should leave traffic long before anything restarts it.</li>
+<li><strong>Slow starts get a startup probe</strong>, not a large <code>initialDelaySeconds</code>.</li>
+<li><strong>Timeouts of a few seconds</strong>, not the 1-second default, for anything that can pause under load.</li>
+</ul>
+
+</Callout>
+
+<Takeaway>
+
+Probes cause outages when liveness checks shared dependencies, when one endpoint serves both probes, when timeouts are shorter than a pause under load, and when readiness is missing or never fails. Liveness should be rare, local and slow; readiness everywhere and quick.
+
+</Takeaway>
+
+## Designing Health Endpoints
+
+The probes are only as good as the endpoints behind them. The convention Kubernetes itself uses is two endpoints with two jobs: **`/livez`** says whether the process is working at all, and **`/readyz`** says whether it should get traffic now. You will also see `/healthz`, the older single endpoint; the API server now treats its own `/healthz` as deprecated, for the reasons in sec 5.
+
+| | `/livez` | `/readyz` |
+|---|---|---|
+| **Question** | Is this process able to make progress? | Should this Pod get new requests now? |
+| **Checks** | Only the process itself | The process, plus what this Pod needs to serve |
+| **Must not check** | Databases, caches, other services | Things that are not this Pod's problem |
+| **Cost** | Trivial, no I/O | Small: cached results, short timeouts |
+| **Used by** | Liveness and startup probes | Readiness probe |
+
+### What /livez should check
+
+Less than you think. That the server accepted the request and a handler ran is most of the evidence. Add checks only for stuck states inside the process: for example, a worker loop records a timestamp after each cycle, and `/livez` fails if it is more than a minute old. That catches a deadlocked worker, which a restart does fix.
+
+### What /readyz can check
+
+The question is whether **this Pod** can serve, so the useful checks are about this Pod's own state:
+
+- **Start-up work is done.** The catalogue is loaded and the pool is open. This keeps a new `checkout-api` Pod out of traffic for its first 40 seconds.
+- **Its connection to a critical dependency works.** Check that the pool has a usable connection, and cache the result for a few seconds rather than querying Postgres on every probe.
+- **It is not overloaded.** Above a queue limit, return 503 so traffic moves elsewhere while it catches up. This is readiness as **load shedding**.
+- **It is not shutting down** (sec 7).
+
+Shared dependencies are a real trade-off, even here. If every Pod's `/readyz` checks Postgres and Postgres goes down, every Pod goes unready at once, the Service has no endpoints, and clients get refused connections instead of a clear 503. If `checkout-api` can do something useful without the database, such as showing the cart from a cache, leave the database out of `/readyz`. If it can do nothing, an empty Service is an honest answer. Decide on purpose. Load shedding has the same limit: if every Pod sheds, the load has nowhere to go, so it only works while some Pods have room and an autoscaler (Chapter 25) adds more.
+
+### A real example: the API server
+
+The Kubernetes API server follows this design, and you can read its answers. `/livez` and `/readyz` are each made of named checks, and `?verbose` lists them:
+
+```bash
+kubectl get --raw='/readyz?verbose'
+# [+]ping ok
+# [+]log ok
+# [+]etcd ok
+# ...
+# [+]informer-sync ok
+# ...
+# [+]shutdown ok
+# readyz check passed
+```
+
+Each check also has its own path, such as `/readyz/etcd`. Two details are worth copying. Readiness waits for start-up work: `informer-sync` fails until the server's caches are filled. And there is a `shutdown` check: started with `--shutdown-delay-duration`, the API server keeps serving for that long after it is asked to stop, with `/readyz` failing, so load balancers take it out of rotation first. That is the next section's pattern, in Kubernetes' own front door.
+
+On kubeadm clusters, including kind, the API server's static Pod uses startup and liveness probes on `/livez` and a readiness probe on `/readyz`:
+
+```bash
+# On a kind cluster; on a kubeadm node, run the grep directly
+docker exec <cluster-name>-control-plane \
+  grep -A3 -E 'livenessProbe|readinessProbe|startupProbe' /etc/kubernetes/manifests/kube-apiserver.yaml
+```
+
+<Takeaway>
+
+Serve two endpoints. `/livez` checks only that the process can make progress. `/readyz` checks whether this Pod should take traffic now: started, connected, not overloaded, not shutting down. The API server's own endpoints are a good model.
+
+</Takeaway>
+
+## Graceful Shutdown
+
+Probes decide when a Pod starts taking traffic. Stopping without dropping requests uses the same machinery in reverse. Chapter 11, sec 9 walked through the termination sequence; here we use it to answer one question: **how do you delete a `checkout-api` Pod, in a rollout, a scale-down or a drain, without a single failed order?**
+
+Two things start in parallel when a Pod is deleted:
+
+<Steps>
+
+1. **Endpoint removal.** The EndpointSlice controller marks the Pod's endpoint `ready: false` and `terminating: true` almost at once. That change then has to reach every node's kube-proxy, every Ingress or Gateway proxy, and any cloud load balancer, each of which updates on its own schedule.
+2. **Container shutdown.** The kubelet runs the container's `preStop` hook if it has one, then sends the stop signal (`SIGTERM` unless the image says otherwise), then waits. The whole stop, hook included, must finish within `terminationGracePeriodSeconds` (30 by default), counted from the delete. Whatever is still running after that gets `SIGKILL`.
+
+</Steps>
+
+Nothing makes step 2 wait for step 1. That is the race Chapters 11 and 17 warned about.
+
+<Diagram caption="Without a preStop delay, the process can exit before traffic stops arriving">
+	<ShutdownRace />
+</Diagram>
+
+### The race, concretely
+
+A well-written app does the textbook thing on `SIGTERM`: it stops accepting connections and exits once open requests are done. With nothing in flight, that takes milliseconds. But kube-proxy on some nodes has not yet seen the endpoint change, so for a second or two it keeps sending new connections to the Pod's IP, and those clients get `connection refused`. Behind a cloud load balancer, deregistering a target can take far longer. The app is correct and still drops requests, because the problem is ordering.
+
+### The fix: wait, then stop
+
+A **preStop hook** runs before the stop signal, inside the grace period. A hook that only sleeps keeps the process serving normally while endpoint removal spreads, so `SIGTERM` arrives after traffic has moved away:
+
+<CodeTabs labels={['sleep action', 'exec sleep']}>
+
+```yaml
+lifecycle:
+  preStop:
+    sleep:
+      seconds: 5            # built in: no binary needed in the image
+```
+
+```yaml
+lifecycle:
+  preStop:
+    exec:
+      command: ["sleep", "5"]   # needs a sleep binary in the image
+```
+
+</CodeTabs>
+
+The `sleep` action has been on by default since Kubernetes 1.30. On older clusters, the `exec` form works anywhere the image has a `sleep` binary, which excludes most distroless and scratch images.
+
+How long to sleep? Inside the cluster, endpoint changes usually reach every kube-proxy within a second or two, so **5 seconds** is a common, safe choice. Behind a cloud load balancer, match how long it takes to stop sending to a deregistering target; Chapter 35 works this out for AWS. Then size the grace period to hold everything:
+
+```text
+terminationGracePeriodSeconds  >  preStop sleep  +  longest normal request  +  a margin
+```
+
+For `checkout-api`, with a 5-second sleep and orders that take up to 10 seconds, the default 30 is enough. A service with 2-minute report downloads needs more, or it will `SIGKILL` them halfway. The hook also runs before a liveness kill, so a long sleep delays those restarts too; one more reason for a probe-level `terminationGracePeriodSeconds` (sec 4).
+
+### What the app must do on SIGTERM
+
+The hook buys time. The app still has to use it:
+
+- **Stop accepting connections, finish the open ones.** Most servers have a graceful stop built in: `Shutdown` on Go's `http.Server`, `server.close()` in Node.js, `server.shutdown=graceful` in Spring Boot. gunicorn treats `SIGTERM` as graceful; nginx uses `SIGQUIT`, which is why the official nginx image sets `STOPSIGNAL SIGQUIT`.
+- **Close idle keep-alive connections.** conntrack keeps an established connection going to the same Pod (Chapter 17, sec 5), so a client keeps reusing it after the endpoint is gone. Closing it, or answering with `Connection: close`, sends the client's next request to another Pod.
+- **Release what it holds.** Finish or hand back work in progress, close the database pool, flush logs.
+- **Fail readiness at once.** For Service traffic this changes nothing, since a deleting Pod's endpoint is already `ready: false`. It matters for load balancers that health-check the Pod directly, and it keeps the `serving` condition honest (Chapter 17, sec 3).
+
+All of this assumes the signal arrives. PID 1 gets no default signal handling, and a shell-form `CMD` makes a shell PID 1 that never forwards `SIGTERM` (Chapter 01, sec 4; Chapter 11, sec 9). The symptom: **every deletion takes exactly the grace period and ends with exit code 137**. Use the exec form of `CMD`, end wrapper scripts with `exec "$@"`, or put a small init such as `tini` or `dumb-init` in front of the app.
+
+<Callout title="Rule of thumb: the shutdown checklist" kind="ok">
+
+A `preStop` sleep of about 5 seconds (longer behind a cloud load balancer), an app that drains on `SIGTERM`, a grace period longer than both, and a signal that reaches the app. If deletions take exactly 30 seconds, check the last one first.
+
+</Callout>
+
+<Takeaway>
+
+Deleting a Pod starts endpoint removal and container shutdown at the same time, so a fast-exiting app can refuse traffic that is still arriving. A short `preStop` sleep puts them in order, and the app must then drain on `SIGTERM` within a grace period sized for its longest request.
+
+</Takeaway>
+
+## Debugging Probes
+
+Probe problems show up as two symptoms: **a climbing restart count** (liveness, startup, or a real crash) and **`READY 0/1` with `STATUS Running`** (readiness). Work through them in the same order every time.
+
+<Steps>
+
+1. **Read the columns.** `kubectl get pods` shows `READY` and `RESTARTS`. `0/1 Running` with zero restarts is readiness; a climbing restart count, or `CrashLoopBackOff`, is liveness, startup or a real crash.
+2. **Read the probe settings and the events.** `kubectl describe pod <pod>` prints each probe's settings on one line, and the recent failures at the bottom:
+
+   ```text
+       Liveness:   http-get http://:http/livez delay=0s timeout=3s period=10s #success=1 #failure=3
+       Readiness:  http-get http://:http/readyz delay=0s timeout=2s period=5s #success=1 #failure=2
+       Startup:    http-get http://:http/livez delay=0s timeout=1s period=5s #success=1 #failure=24
+   ...
+   Events:
+     Type     Reason     Age                From     Message
+     ----     ------     ----               ----     -------
+     Warning  Unhealthy  12s (x3 over 32s)  kubelet  Liveness probe failed: HTTP probe failed with statuscode: 500
+     Normal   Killing    12s                kubelet  Container checkout failed liveness probe, will be restarted
+   ```
+
+   The message says how the check failed. A status code means the app answered and said no. `connection refused` means nothing listens on that address and port. `context deadline exceeded` means no answer within `timeoutSeconds`.
+3. **Check what traffic sees.** `kubectl get endpointslices -l kubernetes.io/service-name=<svc> -o yaml` shows each endpoint's `ready`, `serving` and `terminating` conditions, so you know whether the Pod is in rotation.
+4. **Call the endpoint from where the kubelet stands.** The kubelet calls the Pod IP from outside the Pod, so do the same, with the probe's timeout. A throwaway Pod works on any cluster:
+
+   ```bash
+   POD_IP=$(kubectl get pod <pod> -o jsonpath='{.status.podIP}')
+   kubectl run probe-test --rm -it --restart=Never --image=busybox:1.36 -- \
+     wget -qO- -T 2 http://$POD_IP:8080/readyz
+   ```
+
+   `kubectl port-forward` connects through the Pod's own loopback interface, so an app that listens only on `127.0.0.1` answers a port-forward and still fails every probe.
+5. **Correlate with load.** If probes fail only at busy times, suspect the timeout: check CPU throttling and memory (Chapter 23), GC logs, and whether the health handler queues behind real requests.
+6. **For restarts, read the run that died.** `kubectl logs <pod> --previous` and the last exit code (Chapter 11, sec 8). A liveness kill usually ends with 143 (`SIGTERM`), or 137 if the process ignored the signal for the whole grace period.
+
+</Steps>
+
+<Takeaway>
+
+Climbing restarts point at liveness or startup; `0/1 Running` points at readiness. The events say how the probe failed, and calling the Pod IP from inside the cluster reproduces what the kubelet sees.
+
+</Takeaway>
+
+## Hands-On with kind
+
+You need `kind`, `kubectl` and Docker. We will break readiness, break liveness, rescue a slow starter with a startup probe, and time a graceful shutdown.
+
+```bash
+kind create cluster --name ch24
+```
+
+### 1. A shop with switchable health
+
+The app is nginx. Its start command writes two files, `livez` and `readyz`, into the web root, then `exec`s nginx so that nginx is PID 1 and gets the stop signal. Each probe requests one file; deleting it makes nginx answer 404. The files live in the container's writable layer, so a restart brings them back. Save this as `shop.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: shop
+  template:
+    metadata:
+      labels:
+        app: shop
+    spec:
+      containers:
+      - name: web
+        image: nginx:1.27
+        command: ["sh", "-c"]
+        args:
+        - |
+          cd /usr/share/nginx/html
+          echo ok > livez
+          echo ok > readyz
+          exec nginx -g 'daemon off;'
+        ports:
+        - name: http
+          containerPort: 80
+        livenessProbe:
+          httpGet:
+            path: /livez
+            port: http
+          periodSeconds: 3
+          failureThreshold: 2
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: http
+          periodSeconds: 2
+          failureThreshold: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop
+spec:
+  selector:
+    app: shop
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+```
+
+```bash
+kubectl apply -f shop.yaml
+kubectl rollout status deployment/shop
+POD=$(kubectl get pods -l app=shop -o jsonpath='{.items[0].metadata.name}')
+```
+
+### 2. Break readiness
+
+```bash
+kubectl exec $POD -- rm /usr/share/nginx/html/readyz
+sleep 5
+kubectl get pods -l app=shop
+# NAME                    READY   STATUS    RESTARTS   AGE
+# shop-6c8f9d7b5c-4xk2p   0/1     Running   0          2m
+# shop-6c8f9d7b5c-q7m9w   1/1     Running   0          2m
+
+kubectl get endpointslices -l kubernetes.io/service-name=shop \
+  -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name}{"\t"}{.conditions.ready}{"\n"}{end}'
+# shop-6c8f9d7b5c-4xk2p   false
+# shop-6c8f9d7b5c-q7m9w   true
+
+kubectl describe pod $POD | grep Unhealthy
+# Warning  Unhealthy  ...  kubelet  Readiness probe failed: HTTP probe failed with statuscode: 404
+```
+
+The Pod is out of rotation with zero restarts. Put the file back and it returns within a couple of seconds:
+
+```bash
+kubectl exec $POD -- sh -c 'echo ok > /usr/share/nginx/html/readyz'
+kubectl get pods -l app=shop        # back to 1/1
+```
+
+### 3. Break liveness
+
+```bash
+kubectl exec $POD -- rm /usr/share/nginx/html/livez
+kubectl get pod $POD -w
+# RESTARTS goes from 0 to 1 within about 6 seconds (2 failures, 3 s apart)
+```
+
+Press Ctrl-C, then look at what happened:
+
+```bash
+kubectl describe pod $POD | grep -E 'Unhealthy|Killing'
+# Warning  Unhealthy  ...  kubelet  Liveness probe failed: HTTP probe failed with statuscode: 404
+# Normal   Killing    ...  kubelet  Container web failed liveness probe, will be restarted
+
+kubectl exec $POD -- ls /usr/share/nginx/html
+# 50x.html  index.html  livez  readyz
+```
+
+`livez` is back: the restart made a new container with a fresh writable layer, and the start command wrote the file again. That is the case liveness is for, a broken state inside the container fixed by starting over. The Pod also showed `0/1` briefly, because the new container's readiness started as false.
+
+### 4. A slow start, without and with a startup probe
+
+This Pod sleeps 40 seconds before starting nginx, like `checkout-api` warming up, and has a liveness probe but no startup probe. During the sleep `sh` is PID 1 and ignores `SIGTERM`, so a short grace period keeps each kill quick. Save as `slow.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: slow
+spec:
+  terminationGracePeriodSeconds: 5
+  containers:
+  - name: web
+    image: nginx:1.27
+    command: ["sh", "-c"]
+    args:
+    - |
+      sleep 40
+      echo ok > /usr/share/nginx/html/livez
+      exec nginx -g 'daemon off;'
+    livenessProbe:
+      httpGet:
+        path: /livez
+        port: 80
+      periodSeconds: 3
+      failureThreshold: 2
+```
+
+```bash
+kubectl apply -f slow.yaml
+kubectl get pod slow -w
+# READY shows 1/1 at once: with no readiness probe, "started" counts as ready
+# RESTARTS climbs every few seconds, then STATUS shows CrashLoopBackOff
+```
+
+The events show `Liveness probe failed` with `connect: connection refused`: nothing listens on port 80 during the sleep, so the container is killed before it can finish starting, every time. And the Pod claimed to be ready while serving nothing, which is what a missing readiness probe does to a rollout.
+
+Probes cannot be changed on a running Pod, so delete it and add a startup probe with a 60-second budget:
+
+```bash
+kubectl delete pod slow
+```
+
+```yaml
+    startupProbe:                   # add under the container in slow.yaml
+      httpGet:
+        path: /livez
+        port: 80
+      periodSeconds: 5
+      failureThreshold: 12          # 12 × 5 s = up to 60 s to start
+```
+
+```bash
+kubectl apply -f slow.yaml
+kubectl get pod slow -w
+# READY stays 0/1 with 0 restarts for about 40 s, then turns 1/1
+kubectl get pod slow -o jsonpath='{.status.containerStatuses[0].started}{"\n"}'
+# true
+```
+
+While the startup probe was failing, the liveness probe did not run and the container was not ready. Once it passed, liveness took over.
+
+### 5. Time a graceful shutdown
+
+First, delete a Pod that has no `preStop` hook. nginx exits quickly on `SIGQUIT`:
+
+```bash
+POD=$(kubectl get pods -l app=shop -o jsonpath='{.items[0].metadata.name}')
+time kubectl delete pod $POD
+# real  a second or two
+```
+
+Now add a 5-second `preStop` sleep. Edit `shop.yaml` and add this under the `web` container, at the same level as `ports`:
+
+```yaml
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 5      # on clusters older than 1.30: exec: command: ["sleep", "5"]
+```
+
+```bash
+kubectl apply -f shop.yaml
+kubectl rollout status deployment/shop
+```
+
+Open a second terminal to watch the endpoint conditions once a second:
+
+```bash
+# Terminal 2
+while true; do
+  kubectl get endpointslices -l kubernetes.io/service-name=shop \
+    -o jsonpath='{range .items[*].endpoints[*]}{.targetRef.name} ready={.conditions.ready} serving={.conditions.serving} terminating={.conditions.terminating}{"\n"}{end}'
+  echo ---
+  sleep 1
+done
+```
+
+```bash
+# Terminal 1
+POD=$(kubectl get pods -l app=shop -o jsonpath='{.items[0].metadata.name}')
+time kubectl delete pod $POD
+# real  a little over 5 s
+```
+
+For those seconds, terminal 2 shows the deleted Pod as `ready=false serving=true terminating=true`: out of rotation for new connections but still able to finish anything in flight. That is the window kube-proxy and every other reader get to catch up before nginx receives its stop signal. Then the Pod leaves the slice and its replacement appears.
+
+### 6. Clean up
+
+```bash
+kind delete cluster --name ch24
+```
+
+### From health to capacity
+
+Readiness says when one Pod can take traffic, not what to do when every Pod is busy. Chapter 25 adds autoscalers that add Pods when load rises and nodes when Pods no longer fit, built on the requests from Chapter 23.
+
+<Takeaway>
+
+Kubernetes knows only that a process exists; probes tell it the rest. Liveness restarts a container stuck for good and must check only the process. Readiness takes a Pod out of traffic without a restart and drives Services, proxies and rollouts. Startup gives a slow start a budget. Size each probe with `failureThreshold × periodSeconds`, and stop Pods in order: a short `preStop` sleep, then `SIGTERM`, a drain and an exit within the grace period.
+
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| Which Pods are not ready, or restarting | `kubectl get pods -l <selector>` (look at `READY` and `RESTARTS`) |
+| A container's probe settings | `kubectl describe pod <pod>` (the `Liveness:`, `Readiness:` and `Startup:` lines) |
+| Why a probe is failing | `kubectl describe pod <pod>` (events with reason `Unhealthy`) |
+| Probe failures across a namespace | `kubectl get events --field-selector reason=Unhealthy` |
+| Whether a liveness probe restarted it | `kubectl describe pod <pod>` (a `Killing` event saying `failed liveness probe`) |
+| The Pod's conditions | `kubectl get pod <pod> -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}'` |
+| Whether each container has started and is ready | `kubectl get pod <pod> -o jsonpath='{range .status.containerStatuses[*]}{.name} started={.started} ready={.ready}{"\n"}{end}'` |
+| Whether the Pod is in the Service's endpoints | `kubectl get endpointslices -l kubernetes.io/service-name=<svc> -o yaml` (look at `conditions`) |
+| The endpoint as the kubelet sees it | `kubectl run probe-test --rm -it --restart=Never --image=busybox:1.36 -- wget -qO- -T 2 http://<pod-ip>:<port>/<path>` |
+| What the killed container printed | `kubectl logs <pod> -c <container> --previous` |
+| How the previous container ended | `kubectl get pod <pod> -o jsonpath='{.status.containerStatuses[0].lastState.terminated}'` |
+| The API server's own health checks | `kubectl get --raw='/readyz?verbose'` and `kubectl get --raw='/livez?verbose'` |
+| How long a deletion takes | `time kubectl delete pod <pod>` (exactly the grace period suggests the signal is ignored) |
+
+### Check yourself
+
+1. `checkout-api` has a single `/healthz` that queries Postgres, used for both liveness and readiness. Postgres fails over for 20 seconds. Describe what happens to the six Pods, and how you would change the endpoints and the probes.
+2. A container's readiness probe has `periodSeconds: 10`, `failureThreshold: 3` and `timeoutSeconds: 1`. The app hangs just after a successful check. Roughly how long does it keep receiving new connections, and which fields would you change to shorten that?
+3. A service takes between 30 and 90 seconds to start, depending on the node. Why is `initialDelaySeconds: 60` on the liveness probe a bad fix, and what would you write instead? Give the numbers.
+4. An app listens on `127.0.0.1:8080`. `kubectl port-forward` to it works and returns 200, but the readiness probe fails with `connection refused`. Explain both results.
+5. During every rollout, a few clients get `connection refused` from a Service whose app handles `SIGTERM` correctly. What is happening, and which two settings fix it?
+6. Every deletion of a Pod takes exactly 30 seconds, and the container ends with exit code 137. What is the likely cause, and how do you confirm and fix it?

@@ -1,0 +1,73 @@
+<svg viewBox="0 0 720 310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Timeline of checkout-api starting, from 0 to 60 seconds. For the first 40 seconds the process is warming its caches and connecting. The startup probe runs every 5 seconds and fails each time until it passes at 40 seconds, after which it never runs again. The liveness and readiness probes do not run at all before 40 seconds, so the slow start cannot trigger a restart, and the Pod is not Ready. After 40 seconds both run normally. The startup budget is failureThreshold 12 times periodSeconds 5, which is 60 seconds">
+	<defs>
+		<linearGradient id="ch24-st-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="22" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">A 40-SECOND START, PROTECTED</text>
+
+	<!-- t = 40 marker -->
+	<line x1="520" y1="34" x2="520" y2="244" stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="4 3" />
+	<text x="526" y="44" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">t = 40 s</text>
+
+	<!-- row labels -->
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="20" y="79">checkout-api</text>
+		<text x="20" y="129">startupProbe</text>
+		<text x="20" y="179">livenessProbe</text>
+		<text x="20" y="229">readinessProbe</text>
+	</g>
+
+	<!-- process row -->
+	<rect x="160" y="58" width="356" height="32" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="338" y="78" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">warming caches, connecting to Postgres</text>
+	<rect x="524" y="58" width="176" height="32" rx="8" fill="url(#ch24-st-grad)" />
+	<text x="612" y="78" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-on-accent)">serving</text>
+
+	<!-- startup probe ticks: fail at 0..35, pass at 40 -->
+	<line x1="160" y1="124" x2="520" y2="124" stroke="var(--dg-line)" stroke-width="1.2" />
+	<g fill="var(--dg-surface)" stroke="var(--dg-warn)" stroke-width="1.6">
+		<circle cx="160" cy="124" r="5" />
+		<circle cx="205" cy="124" r="5" />
+		<circle cx="250" cy="124" r="5" />
+		<circle cx="295" cy="124" r="5" />
+		<circle cx="340" cy="124" r="5" />
+		<circle cx="385" cy="124" r="5" />
+		<circle cx="430" cy="124" r="5" />
+		<circle cx="475" cy="124" r="5" />
+	</g>
+	<circle cx="520" cy="124" r="6" fill="var(--dg-ok)" />
+	<text x="534" y="128" class="mono" font-size="10.5" fill="var(--dg-ok)">passed: never runs again</text>
+	<text x="160" y="146" class="mono" font-size="10.5" fill="var(--dg-warn)">each failure counts towards the budget below</text>
+
+	<!-- liveness row -->
+	<rect x="160" y="158" width="356" height="32" rx="8" fill="none" stroke="var(--dg-line)" stroke-dasharray="5 4" />
+	<text x="338" y="178" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">not run yet: a slow start cannot cause a restart</text>
+	<line x1="530" y1="174" x2="700" y2="174" stroke="var(--dg-line)" stroke-width="1.2" />
+	<g fill="var(--dg-ok)">
+		<circle cx="530" cy="174" r="5" />
+		<circle cx="620" cy="174" r="5" />
+	</g>
+
+	<!-- readiness row -->
+	<rect x="160" y="208" width="356" height="32" rx="8" fill="none" stroke="var(--dg-line)" stroke-dasharray="5 4" />
+	<text x="338" y="228" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">not run yet: Pod not Ready, no traffic</text>
+	<line x1="530" y1="224" x2="700" y2="224" stroke="var(--dg-line)" stroke-width="1.2" />
+	<g fill="var(--dg-ok)">
+		<circle cx="530" cy="224" r="5" />
+		<circle cx="575" cy="224" r="5" />
+		<circle cx="620" cy="224" r="5" />
+		<circle cx="665" cy="224" r="5" />
+	</g>
+
+	<!-- axis -->
+	<line x1="160" y1="252" x2="700" y2="252" stroke="var(--dg-ink-2)" stroke-width="1.2" />
+	<g text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="160" y="266">0 s</text>
+		<text x="340" y="266">20 s</text>
+		<text x="520" y="266">40 s</text>
+		<text x="686" y="266">60 s</text>
+	</g>
+
+	<!-- budget -->
+	<rect x="160" y="276" width="540" height="24" rx="6" fill="none" stroke="var(--dg-accent)" stroke-width="1.4" />
+	<text x="430" y="292" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-accent)">startup budget: failureThreshold 12 × periodSeconds 5 = 60 s</text>
+</svg>
