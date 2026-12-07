@@ -1,0 +1,88 @@
+<svg viewBox="0 0 720 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The parts of a CSI driver. The kube-apiserver holds PVCs, PVs, VolumeAttachments and CSINodes. On the controller side, a Deployment runs the driver's controller plugin next to Kubernetes sidecars: external-provisioner, external-attacher, external-resizer and csi-snapshotter. The sidecars watch the API and call the driver over gRPC on a Unix socket. On every node, a DaemonSet Pod runs the driver's node plugin with node-driver-registrar, which registers the driver's socket with the kubelet; the kubelet then calls the node plugin to stage and publish volumes. Both halves talk to the storage backend">
+	<defs>
+		<linearGradient id="ch21-csi-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch21-csi-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+	</defs>
+
+	<!-- API server -->
+	<rect x="200" y="14" width="320" height="50" rx="10" fill="var(--dg-surface)" stroke="var(--dg-ink-2)" />
+	<text x="360" y="35" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">kube-apiserver</text>
+	<text x="360" y="54" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">PVC, PV, VolumeAttachment, CSINode</text>
+
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4" stroke-dasharray="4 3" fill="none" marker-end="url(#ch21-csi-arrow)">
+		<polyline points="250,64 250,80 110,80 110,100" />
+		<polyline points="470,64 470,80 460,80 460,100" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="160" y="76">watch</text>
+		<text x="480" y="84">watch Pods</text>
+	</g>
+
+	<!-- Controller side frame -->
+	<rect x="20" y="96" width="330" height="248" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="34" y="116" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">CONTROLLER PLUGIN · a Deployment</text>
+
+	<g fill="var(--dg-bg)" stroke="var(--dg-line)">
+		<rect x="34" y="130" width="164" height="34" rx="8" />
+		<rect x="34" y="172" width="164" height="34" rx="8" />
+		<rect x="34" y="214" width="164" height="34" rx="8" />
+		<rect x="34" y="256" width="164" height="34" rx="8" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink)">
+		<text x="46" y="151">external-provisioner</text>
+		<text x="46" y="193">external-attacher</text>
+		<text x="46" y="235">external-resizer</text>
+		<text x="46" y="277">csi-snapshotter</text>
+	</g>
+
+	<rect x="226" y="130" width="110" height="160" rx="8" fill="url(#ch21-csi-grad)" />
+	<g text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="281" y="198" font-size="12.5" font-weight="700">CSI driver</text>
+		<text x="281" y="218" class="mono" font-size="10.5">Controller</text>
+		<text x="281" y="234" class="mono" font-size="10.5">+ Identity</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3" fill="none" marker-end="url(#ch21-csi-arrow)">
+		<line x1="198" y1="147" x2="222" y2="147" />
+		<line x1="198" y1="189" x2="222" y2="189" />
+		<line x1="198" y1="231" x2="222" y2="231" />
+		<line x1="198" y1="273" x2="222" y2="273" />
+	</g>
+	<text x="34" y="320" class="mono" font-size="10.5" fill="var(--dg-ink-2)">gRPC over a Unix socket</text>
+
+	<!-- Node side frame -->
+	<rect x="370" y="96" width="330" height="248" rx="10" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="384" y="116" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">EVERY NODE</text>
+
+	<rect x="384" y="130" width="170" height="52" rx="8" fill="var(--dg-bg)" stroke="var(--dg-ink-2)" />
+	<text x="469" y="152" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">kubelet</text>
+	<text x="469" y="171" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">calls Node RPCs</text>
+
+	<rect x="384" y="226" width="170" height="40" rx="8" fill="var(--dg-bg)" stroke="var(--dg-line)" />
+	<text x="469" y="250" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink)">node-driver-registrar</text>
+
+	<rect x="576" y="130" width="110" height="160" rx="8" fill="url(#ch21-csi-grad)" />
+	<g text-anchor="middle" fill="var(--dg-on-accent)">
+		<text x="631" y="198" font-size="12.5" font-weight="700">CSI driver</text>
+		<text x="631" y="218" class="mono" font-size="10.5">Node</text>
+		<text x="631" y="234" class="mono" font-size="10.5">+ Identity</text>
+	</g>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3" fill="none" marker-end="url(#ch21-csi-arrow)">
+		<line x1="554" y1="156" x2="572" y2="156" />
+		<line x1="469" y1="226" x2="469" y2="186" />
+	</g>
+	<text x="478" y="210" class="mono" font-size="10.5" fill="var(--dg-ink-2)">registers</text>
+	<text x="384" y="310" class="mono" font-size="10.5" fill="var(--dg-ink-2)">registrar + driver: a DaemonSet</text>
+	<text x="384" y="326" class="mono" font-size="10.5" fill="var(--dg-ink-2)">mounts under /var/lib/kubelet</text>
+
+	<!-- Backend -->
+	<rect x="20" y="370" width="680" height="40" rx="10" fill="var(--dg-surface)" stroke="var(--dg-ink-2)" />
+	<text x="360" y="395" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Storage backend: a cloud disk API, a SAN, Ceph, an NFS server</text>
+	<g stroke="var(--dg-ink-2)" stroke-width="1.3" fill="none" marker-end="url(#ch21-csi-arrow)">
+		<line x1="281" y1="290" x2="281" y2="366" />
+		<line x1="631" y1="290" x2="631" y2="366" />
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="289" y="358">create, attach</text>
+		<text x="560" y="358" text-anchor="end">format, mount</text>
+	</g>
+</svg>

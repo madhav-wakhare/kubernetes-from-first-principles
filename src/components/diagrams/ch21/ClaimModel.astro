@@ -1,0 +1,51 @@
+<svg viewBox="0 0 720 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="The app team writes a Pod that mounts the claim pg-data, and the claim asks for 20Gi, ReadWriteOnce, from the class fast-ssd. The platform team sets up the StorageClass fast-ssd, which names the provisioner ebs.csi.aws.com. When the claim appears, the provisioner creates a disk in the cloud and a PersistentVolume that points at it, and the PersistentVolume is bound one-to-one to the claim">
+	<defs>
+		<linearGradient id="ch21-cm-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+		<marker id="ch21-cm-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-ink-2)" /></marker>
+		<marker id="ch21-cm-arrow-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--dg-accent)" /></marker>
+	</defs>
+	<text x="20" y="24" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WRITTEN BY THE APP TEAM</text>
+	<text x="20" y="214" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">SET UP BY THE</text>
+	<text x="20" y="230" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">PLATFORM TEAM</text>
+
+	<!-- Row A -->
+	<rect x="20" y="58" width="180" height="62" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="110" y="84" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Pod pg</text>
+	<text x="110" y="104" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">claimName: pg-data</text>
+
+	<rect x="260" y="58" width="210" height="62" rx="9" fill="url(#ch21-cm-grad)" />
+	<text x="365" y="84" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-on-accent)">PersistentVolumeClaim</text>
+	<text x="365" y="104" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-on-accent)">pg-data · 20Gi · RWO</text>
+
+	<rect x="530" y="58" width="170" height="62" rx="9" fill="var(--dg-surface)" stroke="var(--dg-accent)" stroke-width="1.5" />
+	<text x="615" y="84" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">PersistentVolume</text>
+	<text x="615" y="104" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">pvc-3f9a… · Delete</text>
+
+	<!-- Row B -->
+	<rect x="260" y="190" width="210" height="62" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="365" y="216" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">StorageClass fast-ssd</text>
+	<text x="365" y="236" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">provisioner: ebs.csi.aws.com</text>
+
+	<rect x="530" y="190" width="170" height="62" rx="9" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<text x="615" y="216" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--dg-ink)">Disk in the cloud</text>
+	<text x="615" y="236" text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">vol-0a1b2c3d…</text>
+
+	<!-- Arrows -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.4" fill="none" marker-end="url(#ch21-cm-arrow)">
+		<line x1="200" y1="89" x2="256" y2="89" />
+		<line x1="470" y1="221" x2="526" y2="221" />
+		<line x1="615" y1="120" x2="615" y2="186" />
+	</g>
+	<line x1="365" y1="120" x2="365" y2="186" stroke="var(--dg-ink-2)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#ch21-cm-arrow)" />
+	<line x1="474" y1="89" x2="526" y2="89" stroke="var(--dg-accent)" stroke-width="2" marker-start="url(#ch21-cm-arrow-acc)" marker-end="url(#ch21-cm-arrow-acc)" />
+
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="228" y="81" text-anchor="middle">mounts</text>
+		<text x="500" y="81" text-anchor="middle" fill="var(--dg-accent)" font-weight="700">bound</text>
+		<text x="375" y="158">storageClassName</text>
+		<text x="498" y="213" text-anchor="middle">creates</text>
+		<text x="625" y="158">points at</text>
+	</g>
+
+	<text x="20" y="286" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Dynamic provisioning: when the claim appears, the provisioner creates the disk and the PV.</text>
+</svg>

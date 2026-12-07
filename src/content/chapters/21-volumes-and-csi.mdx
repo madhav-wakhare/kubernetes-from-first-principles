@@ -1,28 +1,972 @@
 ---
 title: "Volumes, PVs and CSI"
-summary: "Containers are disposable. Data is not."
+summary: "A first-principles walkthrough of where a container's data lives when the container itself is disposable: volumes that last as long as a Pod, PersistentVolumes and claims that outlive it, StorageClasses that create disks on demand, and the Container Storage Interface that attaches the right disk to the right node and mounts it into the right Pod. It follows one Postgres Pod from an empty claim to a mounted filesystem and back, including access modes, zones and the failures that leave Pods Pending. Written so that when a Pod waits on its storage, you know which component is stuck and where to look."
 chapter: 21
 duration: "3-4 hours"
 part: state-and-config
-status: outline
 ---
 
-## Ephemeral volumes: emptyDir, configMap, projected
+import Callout from '../../components/mdx/Callout.astro';
+import CodeTabs from '../../components/mdx/CodeTabs.astro';
+import Diagram from '../../components/mdx/Diagram.astro';
+import Steps from '../../components/mdx/Steps.astro';
+import Takeaway from '../../components/mdx/Takeaway.astro';
+import Lifetimes from '../../components/diagrams/ch21/Lifetimes.astro';
+import ClaimModel from '../../components/diagrams/ch21/ClaimModel.astro';
+import CsiComponents from '../../components/diagrams/ch21/CsiComponents.astro';
+import VolumeLife from '../../components/diagrams/ch21/VolumeLife.astro';
+import MultiAttach from '../../components/diagrams/ch21/MultiAttach.astro';
+import ZonalTopology from '../../components/diagrams/ch21/ZonalTopology.astro';
 
-_To be written._
+## Where Does the Data Live?
+
+Everything in Parts II to IV treated Pods as replaceable. That works because the Pods we have run so far kept nothing worth keeping. Now put a database in one.
+
+Here is the example we will follow through the whole chapter. You run Postgres in a Pod called `pg`. It writes its tables to `/var/lib/postgresql/data`. On Tuesday the container is OOM-killed and restarted. On Wednesday you upgrade the node, and the Pod is deleted and recreated on another node. What is left of your tables after each event?
+
+Chapter 01 gave half the answer: a container's root filesystem is read-only image layers plus one **writable layer**, and that layer dies with its container (Chapter 03, sec 5). Chapter 11 gave the other half: a restart creates a **new container** in the **same Pod**, so even a restart starts from a clean writable layer. Without help, Postgres loses everything on Tuesday.
+
+### Two kinds of "gone"
+
+Storage in Kubernetes is built around the difference between the two events.
+
+| Event | What is replaced | What stays | How often |
+|---|---|---|---|
+| **Container restart** | The container and its writable layer | The Pod: its UID, its node, its IP, its volumes | Every crash, OOM kill or failed liveness probe |
+| **Pod deletion** | The whole Pod, often on another node | Only what lives outside the Pod | Every rollout, drain, eviction and node failure |
+
+A **volume** is a directory that Kubernetes mounts into a container from somewhere other than the container's own writable layer. Volumes are declared at the **Pod** level, in `spec.volumes`, and each container picks the ones it wants with `volumeMounts`. So a volume is not torn down when a container is. Its lifetime is set by its type, and there are three useful lifetimes.
+
+<Diagram caption="Three places to write, three lifetimes">
+	<Lifetimes />
+</Diagram>
+
+- **The writable layer** lives for one run of one container.
+- **An ephemeral volume**, such as `emptyDir`, lives exactly as long as the Pod. It survives a container restart and dies with the Pod.
+- **A persistent volume** lives outside the Pod altogether. A Pod points at it through a claim, and any later Pod that names the same claim gets the same data.
+
+So the question for our Postgres Pod becomes: which lifetime does each piece of its data need? The tables need the third. Some scratch space needs only the second. Nothing should rely on the first.
+
+<Takeaway>
+
+A container's writable layer dies with the container, and a restart creates a new container. Volumes are declared per Pod, so they outlive container restarts, and their type decides whether they also outlive the Pod.
+
+</Takeaway>
+
+## Ephemeral Volumes
+
+An **ephemeral volume** is one whose lifetime is tied to a single Pod: the kubelet creates it when the Pod starts on a node and deletes it when the Pod is removed. Ephemeral does not mean useless. A lot of data only needs to outlive a crash, not a reschedule.
+
+### emptyDir
+
+An **`emptyDir`** is an empty directory that the kubelet creates when the Pod is assigned to a node. By default it lives on the node's disk, under `/var/lib/kubelet/pods/<pod-uid>/volumes/kubernetes.io~empty-dir/<name>`, and every container that mounts it sees the same files. Chapter 11 used one to let a writer container feed nginx. It is the right home for caches, spill files and files handed between containers.
+
+Two fields change its behaviour:
+
+```yaml
+volumes:
+- name: shm
+  emptyDir:
+    medium: Memory     # tmpfs, backed by RAM instead of the node's disk
+    sizeLimit: 1Gi
+```
+
+- **`medium: Memory`** mounts a `tmpfs` instead of a directory on disk. It is fast, but every byte written to it is memory, and that memory is **charged to the Pod's memory usage**. A container with a 2 GiB limit that writes 1.5 GiB into a memory-backed `emptyDir` has 0.5 GiB left for everything else.
+- **`sizeLimit`** caps the volume. For a disk-backed `emptyDir`, the kubelet measures usage periodically and **evicts the Pod** if it goes over. Disk-backed `emptyDir` also counts towards the Pod's `ephemeral-storage` usage (Chapter 23).
+
+Postgres gives a good reason to know the memory form. Containers get a small `/dev/shm` by default, commonly 64 MiB, and Postgres uses shared memory for parallel queries. The day a big query runs, it fails with an error about resizing a shared memory segment. The usual fix is the snippet above: a memory-backed `emptyDir` mounted at `/dev/shm`, with the memory limit raised to match.
+
+<Callout title="emptyDir is not a backup" kind="warn">
+
+An `emptyDir` survives a crash and nothing else. A drain, an eviction, a rollout or a node failure deletes it. If losing the directory would lose data rather than time, it needs a persistent volume.
+
+</Callout>
+
+### Volumes made from API objects
+
+Several volume types do not hold data your app writes. They project data from the Kubernetes API into files:
+
+| Type | What appears in the directory |
+|---|---|
+| **`configMap`** | One file per key of a ConfigMap |
+| **`secret`** | One file per key of a Secret, on a `tmpfs` |
+| **`downwardAPI`** | Facts about the Pod itself, such as its labels, annotations, name, or its CPU and memory limits |
+| **`projected`** | Several of the above, plus a ServiceAccount token, merged into one directory |
+
+You have already used a `projected` volume without writing one: the `kube-api-access-…` volume in every Pod holds a short-lived ServiceAccount token, the cluster's CA certificate and the namespace. These volumes are read-only and rebuilt from the API, not stored. Chapter 22 covers ConfigMaps and Secrets and how their updates reach running Pods. For now, file them under "Pod lifetime, not for data".
+
+### hostPath, and why to avoid it
+
+A **`hostPath`** volume mounts a file or directory from the node's own filesystem into the Pod:
+
+```yaml
+volumes:
+- name: node-logs
+  hostPath:
+    path: /var/log
+    type: Directory
+```
+
+It looks like a cheap persistent volume: the data stays on the node after the Pod goes. It is not one, for two reasons.
+
+- **The data belongs to a node, not to the app.** A Pod rescheduled to another node finds that node's directory, which is empty or, worse, holds someone else's data.
+- **It punches a hole in the container's isolation.** A Pod that can mount `/` from the host can read every other Pod's volumes and the kubelet's credentials, and mounting `/var/run/containerd/containerd.sock` is effectively root on the node. This is why the Baseline Pod Security Standard (Chapter 26) forbids `hostPath` entirely.
+
+`hostPath` has honest uses, all of them node agents run as DaemonSets: log shippers reading `/var/log`, CNI agents writing to `/etc/cni/net.d` (Chapter 16), and the CSI node plugins of sec 5. Rule of thumb: if the Pod is not a per-node system agent, it should not have a `hostPath`.
+
+### Generic ephemeral volumes
+
+Sometimes a Pod needs scratch space bigger or faster than the node's root disk, but only for its own lifetime. A **generic ephemeral volume** asks a storage provisioner for a real volume, owned by the Pod:
+
+```yaml
+volumes:
+- name: scratch
+  ephemeral:
+    volumeClaimTemplate:
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: fast-ssd
+        resources:
+          requests:
+            storage: 200Gi
+```
+
+Kubernetes creates a PersistentVolumeClaim called `<pod-name>-<volume-name>`, owned by the Pod, so the garbage collector deletes it with the Pod. It uses all the machinery of the next three sections, with a Pod-sized lifetime.
+
+<Takeaway>
+
+Ephemeral volumes live and die with the Pod. `emptyDir` is shared scratch space that survives container restarts; its memory form is charged to the Pod's memory. `configMap`, `secret`, `downwardAPI` and `projected` volumes put API data into files. `hostPath` ties data to a node and weakens isolation, so keep it for node agents. Generic ephemeral volumes give a Pod a real provisioned disk that is deleted with it.
+
+</Takeaway>
 
 ## PersistentVolumes and PersistentVolumeClaims
 
-_To be written._
+Postgres's tables need a volume that outlives the Pod. The obvious design is to put the disk straight into the Pod spec: "mount EBS volume `vol-0a1b2c3d` with ext4". Early Kubernetes allowed exactly that, and it has two problems. The Pod spec now holds cloud details a developer should not need to know, and somebody has to create every disk by hand before the Pod can be written.
 
-## StorageClasses and dynamic provisioning
+Kubernetes splits the job in two, along the line between **who provides storage** and **who consumes it**.
 
-_To be written._
+A **PersistentVolume** (PV) is a cluster-scoped object that represents one real piece of storage: a cloud disk, an NFS export, a LUN on a SAN. It records the storage's size, how it may be accessed, what happens to it when it is released, and how to reach it. A PV is provided, either by a cluster admin writing one by hand or, much more often, by a provisioner creating one on demand.
+
+A **PersistentVolumeClaim** (PVC) is a namespaced object that represents a **request** for storage: "I need 20 GiB that one node can read and write, from the `fast-ssd` class". A PVC is consumed: an app team writes it next to the Deployment or StatefulSet, and a Pod mounts it by name.
+
+Kubernetes **binds** a claim to a volume that satisfies it. From then on the Pod spec only says `claimName: pg-data`, and the same manifest works on AWS, on GCP and in kind.
+
+<Diagram caption="The app team writes the claim; the platform supplies the volume behind it">
+	<ClaimModel />
+</Diagram>
+
+<p class="analogy">A PVC works like a valet parking ticket. You hand over the car once and keep the ticket. Whoever turns up later with that ticket gets the same car back, without needing to know which level it is parked on. The car is still in one particular car park, though, and that detail comes back in sec 8.</p>
+
+### The two objects, field by field
+
+Here is a hand-written PV and a claim for it. Say your Postgres backups are written to an existing NFS export, and a nightly job in the cluster needs to read them.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pg-backups
+  labels:
+    purpose: pg-backups
+spec:
+  capacity:
+    storage: 500Gi
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""            # no class: only claims that also say "" can bind
+  mountOptions: ["nfsvers=4.1"]
+  nfs:
+    server: 10.0.12.5
+    path: /exports/pg-backups
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pg-backups
+  namespace: data
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: ""
+  resources:
+    requests:
+      storage: 500Gi
+  selector:
+    matchLabels:
+      purpose: pg-backups
+```
+
+| Field | On | What it means |
+|---|---|---|
+| `capacity.storage` | PV | How big the storage is |
+| `resources.requests.storage` | PVC | The minimum size the claim will accept |
+| `accessModes` | Both | How many nodes may mount it, and read-write or read-only (sec 7) |
+| `storageClassName` | Both | Which class the volume belongs to, or `""` for none (sec 4) |
+| `persistentVolumeReclaimPolicy` | PV | What happens to the storage when its claim is deleted |
+| `selector` | PVC | Only consider PVs with these labels |
+| `volumeName` | PVC | Bind to exactly this PV, by name |
+| `nfs`, `csi`, `hostPath`, … | PV | Exactly one **source**: how to reach the storage |
+| `nodeAffinity` | PV | Which nodes can use it; set for local disks and zonal cloud disks (sec 8) |
+| `claimRef` | PV | Which claim it is bound to, filled in on binding |
+
+Notice what is on which side. The PVC has no server addresses, no paths and no disk IDs. The PV has no namespace and nothing about the app.
+
+### Binding
+
+The **PersistentVolume controller** in `kube-controller-manager` (Chapter 09) runs the binding loop. For each unbound claim it looks for a PV that:
+
+- is not already bound to another claim;
+- has at least the requested capacity;
+- offers every access mode the claim asks for;
+- has the same `storageClassName`; and
+- matches the claim's `selector`, if it has one.
+
+Among the candidates it picks the smallest that fits, then writes the claim into the PV's `claimRef` and the PV's name into the claim's `volumeName`. **Binding is one-to-one and exclusive.** A 500 GiB PV bound to a 10 GiB claim belongs entirely to that claim, and the other 490 GiB is wasted.
+
+If no PV fits and the claim's class can provision, a new one is created (sec 4). If nothing can provision, the claim waits in `Pending` until an admin creates a matching PV.
+
+### Phases
+
+Both objects report a `status.phase`.
+
+| Object | Phase | Meaning |
+|---|---|---|
+| PV | **Available** | Free, not yet bound to a claim |
+| PV | **Bound** | Bound to a claim |
+| PV | **Released** | Its claim was deleted, but the storage has not been reclaimed |
+| PV | **Failed** | Automatic reclamation failed |
+| PVC | **Pending** | Not yet bound |
+| PVC | **Bound** | Bound to a PV |
+| PVC | **Lost** | Bound to a PV that no longer exists |
+
+Finalizers stop you pulling storage out from under a running app. A PVC carries `kubernetes.io/pvc-protection`, so deleting one that a Pod still uses leaves it `Terminating` until the Pod is gone; a bound PV carries `kubernetes.io/pv-protection` in the same way. A claim stuck in `Terminating` means some Pod still mounts it.
+
+### Reclaim policy
+
+When a claim is deleted, its PV becomes `Released`, and the PV's **reclaim policy** decides what happens next.
+
+| Policy | What happens | When to use it |
+|---|---|---|
+| **Delete** | The PV object **and the real storage** are deleted | Scratch or easily rebuilt data; the default for provisioned volumes |
+| **Retain** | The PV stays `Released` and the storage is kept | Anything you could not bear to lose to a mistyped `kubectl delete` |
+| Recycle | A basic `rm -rf` and reuse | Deprecated; do not use |
+
+A `Released` PV with `Retain` is **not** offered to new claims, because it still holds the old claim's data and its `claimRef`. Recovering it is a deliberate act: keep the data and remove `spec.claimRef` so the PV becomes `Available` again, or copy the data off and delete the PV and the storage yourself.
+
+<Callout title="Delete means delete" kind="warn">
+
+With `Delete`, removing a PVC destroys the cloud disk behind it within seconds, and there is no recycle bin. For production data, use a StorageClass with `reclaimPolicy: Retain`, or patch the PV's `persistentVolumeReclaimPolicy` to `Retain` after it is provisioned, and take snapshots (sec 9).
+
+</Callout>
+
+<Takeaway>
+
+A PV is a piece of real storage, cluster-scoped and provided by an admin or a provisioner. A PVC is a namespaced request for storage, written by the app team. The PV controller binds them one-to-one on capacity, access modes, class and selector. When the claim goes, the reclaim policy decides whether the storage goes too.
+
+</Takeaway>
+
+## StorageClasses and Dynamic Provisioning
+
+Static PVs still need someone to create disks ahead of time, which does not scale past a handful of databases. **Dynamic provisioning** removes the step: when a claim appears that no existing PV satisfies, a provisioner creates the storage and a PV to match, sized exactly to the claim.
+
+A **StorageClass** is the cluster-scoped object that says how to do that. It names a **provisioner** and the settings to give it. An app team chooses a class by name; the platform team decides what each name means.
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fast-ssd
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: "true"
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+```
+
+| Field | What it does |
+|---|---|
+| `provisioner` | The name of the driver that creates volumes for this class |
+| `parameters` | Opaque settings passed to the provisioner: disk type, IOPS, encryption, filesystem type. Each driver defines its own |
+| `reclaimPolicy` | Copied onto every PV this class creates. Defaults to `Delete` |
+| `allowVolumeExpansion` | Whether claims of this class may be grown later (sec 9) |
+| `volumeBindingMode` | `Immediate` or `WaitForFirstConsumer`: when to provision |
+| `mountOptions` | Mount options copied onto each PV |
+| `allowedTopologies` | Restrict where volumes may be created, such as particular zones (sec 8) |
+
+The parameters are the only part that differs between platforms. The same Postgres claim can ask for `fast-ssd` on any of them:
+
+<CodeTabs labels={['AWS EBS', 'Google PD', 'Azure Disk']}>
+
+```yaml
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: "true"
+```
+
+```yaml
+provisioner: pd.csi.storage.gke.io
+parameters:
+  type: pd-balanced
+```
+
+```yaml
+provisioner: disk.csi.azure.com
+parameters:
+  skuName: Premium_LRS
+```
+
+</CodeTabs>
+
+A StorageClass's provisioner and parameters cannot be changed after it is created. To change a class, create a new one, or delete and recreate it; existing PVs keep whatever settings they were created with.
+
+### When to provision: volumeBindingMode
+
+**`Immediate`** provisions the moment the claim is created. **`WaitForFirstConsumer`** leaves the claim `Pending` until a Pod that uses it is scheduled, then provisions storage where that Pod's node can reach it. That difference decides whether a multi-zone cluster works, and sec 8 covers it. For now: a `WaitForFirstConsumer` claim with no Pod is supposed to be `Pending`.
+
+### The default class
+
+A claim does not have to name a class:
+
+| The claim says | Result |
+|---|---|
+| `storageClassName: fast-ssd` | Provisioned by `fast-ssd`, or bound to an existing PV of that class |
+| `storageClassName` not set | The **default class** is filled in when the claim is created; if there is no default, the claim can only bind to PVs with no class |
+| `storageClassName: ""` | No class at all: only binds to pre-made PVs with no class, never provisions |
+
+The default is whichever StorageClass carries the annotation `storageclass.kubernetes.io/is-default-class: "true"`; the `DefaultStorageClass` admission plugin writes its name into new claims that leave the field out. Newer releases also fill it in later on claims left `Pending` because no default existed yet. If two classes are marked default, Kubernetes picks the most recently created one; keep exactly one. A cluster with no default is a common reason for a first PVC to sit in `Pending` with the event `no persistent volumes available for this claim and no storage class is set`.
+
+<Callout title="Name classes by what they promise" kind="ok">
+
+Call classes `fast-ssd` or `retain-ssd`, not `gp3` or `ebs`. Claims outlive platform decisions, and a name that describes the service level can later point at a different driver without editing every app.
+
+</Callout>
+
+<Takeaway>
+
+A StorageClass names a provisioner and its parameters, plus the reclaim policy, expansion and binding mode for every volume it creates. A claim that names a class gets a volume made to measure. Leave the class out to get the default; set it to `""` to opt out of provisioning.
+
+</Takeaway>
 
 ## The Container Storage Interface
 
-_To be written._
+So far a "provisioner" has been a name in a StorageClass. Something has to turn that name into API calls to EC2 or a SAN, then attach the disk to the right machine and mount it. That something is a **CSI driver**.
 
-## Access modes, binding modes and topology
+### Why storage code left Kubernetes
 
-_To be written._
+Kubernetes originally shipped its volume plugins **in-tree**: code for AWS EBS, GCE PD, Azure Disk, Cinder, vSphere, Ceph RBD and more lived inside the Kubernetes binaries. Every storage vendor had to get code merged into Kubernetes, every bug fix waited for a Kubernetes release, and every cluster carried code for every cloud.
+
+Chapter 16 told the same story for networking, and the answer has the same shape. The **Container Storage Interface (CSI)** is a specification for one contract between a **container orchestrator** and a **storage driver**. Kubernetes implements its side once; each vendor ships its driver as ordinary Pods, on its own schedule. CSI support has been generally available since Kubernetes 1.13. Through **CSI migration**, Kubernetes now sends requests for the old in-tree volume types to the matching CSI driver, and the in-tree code for the AWS, Google Cloud and Azure disks has since been removed. A PV that says `awsElasticBlockStore` still works only because the EBS CSI driver serves it.
+
+The contract differs from CNI's in one important way. A CNI plugin is a binary run once per Pod. Storage has slow, stateful work that does not belong on a node at all: creating and attaching a disk are cloud API calls. So a CSI driver is a set of long-running **gRPC services** on a Unix socket, split between a cluster-wide half and a per-node half.
+
+### Three services
+
+The CSI spec defines three gRPC services. A driver implements the parts it needs.
+
+| Service | Runs | Key calls | Job |
+|---|---|---|---|
+| **Identity** | Everywhere | `GetPluginInfo`, `GetPluginCapabilities`, `Probe` | Say who the driver is and what it supports |
+| **Controller** | Once per cluster | `CreateVolume`, `DeleteVolume`, `ControllerPublishVolume`, `ControllerUnpublishVolume`, `CreateSnapshot`, `ControllerExpandVolume` | Work that does not need to be on the node: make disks, attach and detach them, snapshot and resize them |
+| **Node** | On every node | `NodeStageVolume`, `NodePublishVolume`, their `Unstage` and `Unpublish` pairs, `NodeExpandVolume`, `NodeGetInfo` | Work that must happen on the machine: format, mount, bind-mount, report the node's ID and topology |
+
+The spec knows nothing about Kubernetes: it speaks of volumes and nodes, never PVCs or Pods, and Nomad uses the same drivers.
+
+### Who calls the driver
+
+Since the driver does not understand Kubernetes objects, something has to translate. The Kubernetes project maintains **sidecar containers** that run in the driver's Pod, watch the API, and turn object changes into CSI calls.
+
+<Diagram caption="A CSI driver is two sets of Pods: a controller with Kubernetes sidecars, and a node plugin on every node">
+	<CsiComponents />
+</Diagram>
+
+On the **controller side**, a Deployment (often two replicas with leader election) runs the driver's controller service next to:
+
+- **external-provisioner**: watches PVCs whose class names this driver, calls `CreateVolume`, and creates the PV. Calls `DeleteVolume` when a `Delete`-policy PV is released.
+- **external-attacher**: watches `VolumeAttachment` objects for this driver and calls `ControllerPublishVolume` or `ControllerUnpublishVolume`.
+- **external-resizer**: watches for claims whose requested size grew and calls `ControllerExpandVolume`.
+- **csi-snapshotter**: watches `VolumeSnapshotContent` objects and calls `CreateSnapshot` and `DeleteSnapshot`. It works with a separate, cluster-wide **snapshot-controller** (sec 9).
+
+On the **node side**, a DaemonSet runs the driver's node service with one sidecar, **node-driver-registrar**, which tells the kubelet that a driver of this name is listening on a socket under `/var/lib/kubelet/plugins/`. From then on the **kubelet itself** calls `NodeStageVolume` and `NodePublishVolume`. The node plugin runs privileged, with bidirectional mount propagation on `/var/lib/kubelet`, because the mounts it makes must be visible outside its own Pod. It is one of the legitimate `hostPath` users from sec 2.
+
+### Three API objects
+
+Three objects in `storage.k8s.io/v1` describe the drivers to the rest of the cluster:
+
+| Object | Scope | Created by | Says |
+|---|---|---|---|
+| **CSIDriver** | One per driver | The driver's installer | How Kubernetes should treat the driver: whether it needs an attach step (`attachRequired`), whether it wants Pod details on mount (`podInfoOnMount`), how to apply `fsGroup` (`fsGroupPolicy`) |
+| **CSINode** | One per node | The kubelet, after registration | Which drivers are installed on this node, the node's ID in each driver's terms, its topology keys, and how many volumes it can attach |
+| **VolumeAttachment** | One per volume per node | The attach/detach controller | "Attach this PV to this node", and whether that has happened |
+
+`attachRequired: false` is common for file storage. An NFS or EFS volume has nothing to attach; the node simply mounts a network path. For those drivers there are no `VolumeAttachment` objects, and the attach step of the next section is skipped.
+
+```bash
+$ kubectl get csidrivers
+NAME              ATTACHREQUIRED   PODINFOONMOUNT   STORAGECAPACITY   ...
+ebs.csi.aws.com   true             false            false             ...
+efs.csi.aws.com   false            false            false             ...
+```
+
+<Takeaway>
+
+CSI moved storage drivers out of Kubernetes, as CNI did for networks. A driver serves three gRPC services: Identity, Controller and Node. Sidecars turn API objects into controller calls, the kubelet makes the node calls itself, and `CSIDriver`, `CSINode` and `VolumeAttachment` describe drivers, nodes and attachments.
+
+</Takeaway>
+
+## The Life of a Volume
+
+Now we can trace our Postgres Pod from a claim that exists only in etcd to a directory Postgres can write to. Assume the `fast-ssd` class from sec 4 (EBS, `WaitForFirstConsumer`) and a Pod `pg` that mounts the claim `pg-data`.
+
+<Diagram caption="From claim to mounted filesystem: three steps in the control plane, three on the node">
+	<VolumeLife />
+</Diagram>
+
+<Steps>
+
+1. **The claim is created, and waits.** `pg-data` is `Pending`. The class says `WaitForFirstConsumer`, so nothing acts yet.
+2. **The scheduler picks a node.** When `pg` is created, the scheduler (Chapter 10) weighs the claim along with CPU, memory and affinity, picks `node-2` in zone `eu-west-1b`, and records it on the claim in the annotation `volume.kubernetes.io/selected-node`.
+3. **The disk is provisioned.** The external-provisioner sees a claim for its driver with a selected node and calls `CreateVolume` with the size, the class parameters and that node's zone. The driver calls the EC2 API and gets back a volume ID such as `vol-0a1b2c3d…`. The provisioner creates a PV with that handle, the class's reclaim policy and `nodeAffinity` for the zone. The claim binds, and the scheduler binds `pg` to `node-2`.
+4. **The disk is attached.** The **attach/detach controller** in `kube-controller-manager` sees a Pod on `node-2` that needs an attachable volume and creates a `VolumeAttachment`. The external-attacher calls `ControllerPublishVolume`, the driver calls EC2 `AttachVolume`, and a new block device appears on the machine. The attacher sets `status.attached: true`.
+5. **The kubelet stages the volume.** The kubelet on `node-2` has been waiting for the attachment. It calls `NodeStageVolume`; the driver finds the device, **formats it if it has no filesystem**, and mounts it at a global staging path under `/var/lib/kubelet/plugins/kubernetes.io/csi/`. This happens once per volume per node.
+6. **The kubelet publishes it into the Pod.** `NodePublishVolume` bind-mounts the staged filesystem to `/var/lib/kubelet/pods/<pod-uid>/volumes/kubernetes.io~csi/<pv-name>/mount`, once per Pod.
+7. **The container sees it.** The runtime starts the container with that directory mounted at `/var/lib/postgresql/data`, and Postgres sees an ordinary ext4 directory.
+
+</Steps>
+
+With `Immediate` binding, the order of steps 2 and 3 flips: the disk is created first, wherever the driver chooses, and the scheduler must then find a node that can reach it. Sec 8 shows why that order causes trouble.
+
+### Why stage and publish are separate
+
+Splitting the node work in two lets several Pods on one node share one disk. Formatting and the real mount happen once, at stage time; each Pod then gets a cheap bind mount of the same filesystem. Drivers with nothing to stage, such as many file-storage drivers, do not advertise the capability, and the kubelet goes straight to publish.
+
+### Teardown runs backwards
+
+When `pg` is deleted, the steps unwind in reverse:
+
+- The kubelet stops the containers and calls **`NodeUnpublishVolume`**, then **`NodeUnstageVolume`** once no Pod on the node uses the volume.
+- The attach/detach controller deletes the `VolumeAttachment`, and the external-attacher calls **`ControllerUnpublishVolume`** to detach the disk.
+- The claim and the PV are untouched. A new `pg` Pod on any node in `eu-west-1b` repeats steps 4 to 7 with the same disk.
+- Only if someone deletes `pg-data` is the PV `Released`. With `Delete`, the external-provisioner calls **`DeleteVolume`**.
+
+Order matters for safety. Kubernetes tries hard not to detach a disk that the kubelet still reports as mounted, because pulling a written-to block device away from a machine can corrupt the filesystem. That caution is part of why a node that vanishes without unmounting can leave its volumes attached until someone confirms it is really gone (Chapter 13, sec 7).
+
+<Takeaway>
+
+A dynamically provisioned CSI volume goes through schedule, provision, attach, stage and publish, and then the container starts. The control plane creates and attaches the disk; the kubelet formats and mounts it once per node and bind-mounts it once per Pod. Teardown reverses the steps, and deletes the disk only when the claim itself is deleted under a `Delete` policy.
+
+</Takeaway>
+
+## Access Modes and Volume Modes
+
+Every claim states an access mode, and most people misread the most common one.
+
+An **access mode** says how many **nodes** may mount a volume at the same time, and whether they may write.
+
+| Mode | Short | Means |
+|---|---|---|
+| `ReadWriteOnce` | RWO | Read-write by a **single node**. Any number of Pods on that node may use it |
+| `ReadOnlyMany` | ROX | Read-only by many nodes |
+| `ReadWriteMany` | RWX | Read-write by many nodes |
+| `ReadWriteOncePod` | RWOP | Read-write by a **single Pod** in the whole cluster. CSI volumes only |
+
+### RWO means one node, not one Pod
+
+`ReadWriteOnce` is the mode of nearly every block volume, and it is enforced at the **attach** step: the attach/detach controller will not attach the volume to a second node while it is attached to the first. It says nothing about Pods. Two Pods on the same node can both mount the same RWO claim read-write, and two Postgres servers on one data directory give you a corrupted database, not an error.
+
+If you need a hard promise that exactly one Pod writes, use **`ReadWriteOncePod`**. Kubernetes then refuses to start a second Pod that uses the claim anywhere in the cluster.
+
+### The Multi-Attach trap
+
+The node-level rule produces the most common storage error in Kubernetes. Run Postgres as a one-replica Deployment with an RWO claim and the default `RollingUpdate` strategy, then change the image.
+
+<Diagram caption="A rolling update starts the new Pod before the old one stops; if they land on different nodes, the disk cannot follow">
+	<MultiAttach />
+</Diagram>
+
+The Deployment controller creates the new Pod before deleting the old one (Chapter 12). The scheduler puts it on `node-2`. The disk is still attached to `node-1` for the old Pod, so the attach fails, and the new Pod sits in `ContainerCreating` with an event like this:
+
+```
+Warning  FailedAttachVolume  attachdetach-controller  Multi-Attach error for volume "pvc-3f9a…"
+         Volume is already used by pod(s) pg-7d9c4b6f5-x2k8q
+```
+
+With one replica, the default `maxUnavailable` of 25% rounds down to zero, so the old Pod is not removed until the new one is ready, which it never will be. The rollout is stuck. If the new Pod happens to land on `node-1`, the rollout works, which is why this bug comes and goes.
+
+The fixes, in order of preference: run the database as a **StatefulSet** (Chapter 13), which never runs two Pods with one identity; or set the Deployment's strategy to **`Recreate`**, which stops the old Pod first; or use RWX storage if the app is genuinely built for several writers.
+
+### Block and file storage
+
+Access modes are limited by what the storage underneath can do, so it helps to know the two kinds.
+
+- **Block storage** (EBS, Google PD, Azure Disk, iSCSI LUNs, Ceph RBD) presents a raw disk. One machine puts a filesystem on it, and ext4 and XFS assume nobody else writes underneath them, so block volumes are RWO. They have the lowest latency and are what databases want.
+- **File storage** (NFS, AWS EFS, Azure Files, CephFS) presents a shared filesystem over the network. The server handles locking, so many nodes can mount it at once: RWX. It is slower per operation, and some databases do not tolerate its consistency behaviour.
+
+| | Block | File |
+|---|---|---|
+| **Typical modes** | RWO, RWOP | RWX, ROX, RWO |
+| **Attach step** | Yes | Usually no (`attachRequired: false`) |
+| **Formatted by** | The CSI node plugin, at stage time | The file server; the node only mounts |
+| **Good for** | Databases, queues, one writer per volume | Shared uploads, content, datasets read by many Pods |
+| **On AWS** | EBS | EFS (Chapter 36) |
+
+### volumeMode: Filesystem or Block
+
+The PVC field **`volumeMode`** says what the Pod receives. The default, **`Filesystem`**, is everything we have described: the driver formats the device and the container sees a directory. **`Block`** skips the filesystem and hands the container the raw device:
+
+```yaml
+# in the PVC
+spec:
+  volumeMode: Block
+---
+# in the Pod: volumeDevices instead of volumeMounts
+containers:
+- name: db
+  volumeDevices:
+  - name: data
+    devicePath: /dev/xvda
+```
+
+Only software that manages its own on-disk layout wants this. If you are not sure, you want `Filesystem`.
+
+<Takeaway>
+
+Access modes count nodes, not Pods: RWO lets every Pod on one node write, and `ReadWriteOncePod` is the mode that means one Pod. Block storage is RWO and fast; file storage can be RWX. A Deployment with an RWO volume and a rolling update hits `Multi-Attach error` whenever the new Pod lands on another node, so use a StatefulSet or `Recreate`.
+
+</Takeaway>
+
+## Topology: Disks Live in Zones
+
+A **topology domain** is a group of nodes that can reach the same storage. For a local disk it is one node. For most cloud block storage it is one **availability zone**: an EBS volume created in `eu-west-1a` can only be attached to instances in `eu-west-1a`. This is the zone trap from Chapter 13, and here is where it comes from.
+
+### How a PV records where it can be used
+
+When a CSI driver registers on a node, it reports the node's topology, such as its zone, through `NodeGetInfo`. When it creates a volume, it returns the volume's topology, and the external-provisioner writes that into the PV as `nodeAffinity`:
+
+```yaml
+# part of a provisioned PV
+spec:
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: topology.kubernetes.io/zone
+          operator: In
+          values: ["eu-west-1a"]
+```
+
+The exact key depends on the driver; some use their own, such as one under `topology.ebs.csi.aws.com`. From then on the scheduler treats this as a required node affinity on every Pod that mounts the claim. That is correct: the data really is in `eu-west-1a`.
+
+### Immediate binding chooses the zone blind
+
+With `volumeBindingMode: Immediate`, the provisioner creates the disk as soon as the claim exists. No Pod exists yet, so it cannot know that the Pod needs a GPU node found only in `eu-west-1b`, or that zone `a` is full. It picks a zone anyway, and some of the time it picks wrong.
+
+<Diagram caption="Immediate fixes the disk's zone before anyone knows where the Pod fits; WaitForFirstConsumer lets the scheduler decide first">
+	<ZonalTopology />
+</Diagram>
+
+When it is wrong, the Pod stays `Pending` and the scheduler explains:
+
+```
+Warning  FailedScheduling  default-scheduler  0/6 nodes are available:
+         3 Insufficient cpu, 3 node(s) had volume node affinity conflict. ...
+```
+
+Read that line as: "the nodes that can reach the disk have no room, and the nodes with room cannot reach the disk." Nothing will change it except freeing capacity in the disk's zone, or moving the data.
+
+### WaitForFirstConsumer lets the scheduler choose
+
+With **`WaitForFirstConsumer`**, provisioning waits for the scheduler (sec 6, step 2). The scheduler weighs CPU, memory, affinities and taints, picks a node, and only then is the disk created in that node's zone. The zone is right by construction. Use it for any zonal or node-local storage; most cloud default classes already do. The cost is a claim that looks `Pending` until a Pod exists, which surprises people the first time.
+
+It only helps with the **first** placement. Once the disk exists, its zone is fixed, and every later Pod for that claim must go there. Keep spare capacity in each zone that holds volumes, spread replicas across zones (Chapter 10), and make sure the node autoscaler can add nodes in the zone a pending Pod needs. Chapter 37 shows how Karpenter reads a Pod's volume topology when it launches a node.
+
+### allowedTopologies
+
+A StorageClass can also restrict where volumes may be created, for example to the zones where you run nodes:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fast-ssd-ab
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+volumeBindingMode: WaitForFirstConsumer
+allowedTopologies:
+- matchLabelExpressions:
+  - key: topology.kubernetes.io/zone
+    values: ["eu-west-1a", "eu-west-1b"]
+```
+
+Use the topology key your driver documents, and keep `allowedTopologies` for real constraints such as data residency. Every zone you remove is one fewer place a Pod can go.
+
+<Callout title="Storage that crosses zones" kind="info">
+
+Regional and file storage changes the picture. EFS can be mounted from every zone in a region, and Google offers regional persistent disks replicated across two zones. Their PVs have wider node affinity or none, so a Pod can move between zones and keep its data. The price is latency and cost. Chapter 36 compares EBS and EFS on EKS.
+
+</Callout>
+
+<Takeaway>
+
+Most block storage lives in one zone, and its PV records that as node affinity. `Immediate` binding picks the zone before the Pod is scheduled and can strand the Pod with a volume node affinity conflict. `WaitForFirstConsumer` lets the scheduler pick the node first, but only for the first placement; after that, the claim pins every future Pod to the disk's zone.
+
+</Takeaway>
+
+## Day-2: Growing, Snapshotting and Owning Volumes
+
+Running Postgres on a volume for a year raises three more questions: the disk is full, you want a copy, and the files have the wrong owner.
+
+### Growing a volume
+
+If the claim's class has `allowVolumeExpansion: true`, you grow a volume by editing the claim:
+
+```bash
+kubectl patch pvc pg-data -p '{"spec":{"resources":{"requests":{"storage":"50Gi"}}}}'
+kubectl get pvc pg-data -w
+```
+
+The external-resizer sees the larger request and calls `ControllerExpandVolume`, which grows the disk in the cloud. Then the kubelet calls `NodeExpandVolume` on the node where the volume is mounted, and the driver grows the filesystem, the equivalent of `resize2fs` or `xfs_growfs`. Most CSI block drivers can do this while the Pod runs. Until the second half is done, the claim shows the condition `FileSystemResizePending`.
+
+Two limits. You **cannot shrink** a claim. And cloud providers limit how often one disk can be modified, so you cannot resize it several times in quick succession. Leave room, and alert well before the disk is full.
+
+### Snapshots
+
+A **VolumeSnapshot** is a point-in-time copy of a volume, taken by the storage system. It is API-driven, so a backup tool or an operator can create one without knowing the cloud. The objects live in `snapshot.storage.k8s.io/v1` and follow the same split as claims and volumes:
+
+| Object | Plays the part of | Written by |
+|---|---|---|
+| **VolumeSnapshotClass** | StorageClass | The platform team: names the driver and a `deletionPolicy` |
+| **VolumeSnapshot** | PVC | The app team: "snapshot the claim `pg-data`" |
+| **VolumeSnapshotContent** | PV | The snapshot controller: the real snapshot's handle |
+
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: ebs-snapshots
+driver: ebs.csi.aws.com
+deletionPolicy: Retain
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: pg-data-before-upgrade
+spec:
+  volumeSnapshotClassName: ebs-snapshots
+  source:
+    persistentVolumeClaimName: pg-data
+```
+
+To restore, create a new claim with the snapshot as its `dataSource`:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pg-data-restored
+spec:
+  storageClassName: fast-ssd
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 50Gi
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: pg-data-before-upgrade
+```
+
+The snapshot CRDs and the snapshot-controller are not part of core Kubernetes. Many managed platforms offer them as an add-on; otherwise you install them from the `kubernetes-csi/external-snapshotter` project. A snapshot of a running database is also only **crash-consistent**, as if the power had been cut. Postgres recovers from that by replaying its write-ahead log, but a tool that understands the database, such as `pg_basebackup` or an operator's backups (Chapter 29), is still the better primary backup.
+
+### Who owns the files
+
+The official Postgres image starts as root, fixes the ownership of the data directory, and then drops to the `postgres` user. Many images cannot do that: they start as a non-root user, find a freshly formatted volume owned by `root`, and fail with `permission denied`.
+
+The Pod's **`securityContext.fsGroup`** asks the kubelet to fix this at mount time. It changes the group of the volume's files to the given GID and makes them group-writable, and every container process gets that GID as a supplementary group.
+
+```yaml
+spec:
+  securityContext:
+    runAsUser: 999
+    runAsGroup: 999
+    fsGroup: 999
+    fsGroupChangePolicy: OnRootMismatch
+```
+
+The change is **recursive**, so on a volume with millions of files it can delay every Pod start by minutes. `fsGroupChangePolicy: OnRootMismatch` skips the walk when the volume's root already has the right owner. For CSI volumes the driver's `fsGroupPolicy` decides whether `fsGroup` applies at all; NFS-style volumes usually ignore it.
+
+One more Postgres trap belongs here. A freshly formatted ext4 volume contains a `lost+found` directory, and `initdb` refuses to initialise a data directory that is not empty. Point `PGDATA` at a subdirectory, such as `/var/lib/postgresql/data/pgdata`, and the problem goes away. You will do exactly that in sec 11.
+
+<Takeaway>
+
+Grow a volume by raising the claim's request, if its class allows expansion; it cannot shrink. VolumeSnapshots give API-driven, crash-consistent copies, restored through a claim's `dataSource`, but need the snapshot CRDs and controller installed. `fsGroup` fixes ownership on mount; use `OnRootMismatch` so large volumes do not slow every start.
+
+</Takeaway>
+
+## Debugging Storage
+
+Storage problems show up as a Pod stuck in `Pending`, meaning the scheduler could not place it because of a claim or topology problem, or stuck in `ContainerCreating`, meaning the attach or mount failed. The life of a volume from sec 6 tells you which component to ask.
+
+<Steps>
+
+1. **Read the Pod's events** with `kubectl describe pod pg`. `pod has unbound immediate PersistentVolumeClaims` or `volume node affinity conflict` point at the claim or the topology, `FailedAttachVolume` at the attach step, and `FailedMount` at the node.
+2. **Check the claim** with `kubectl describe pvc pg-data`. `WaitForFirstConsumer` with no scheduled Pod is normal. An `ExternalProvisioning` event that never moves on means no provisioner is handling the class. `ProvisioningFailed` carries the driver's own error, often quotas, permissions or bad parameters.
+3. **Check the volume** with `kubectl describe pv <name>`. Is it bound to the claim you expect? Compare its `nodeAffinity` with the zones of the nodes that have room: `kubectl get nodes -L topology.kubernetes.io/zone`.
+4. **Check the attachment** with `kubectl get volumeattachment`. `ATTACHED false` for more than a minute or two means the attach is failing, and `kubectl describe volumeattachment <name>` shows the cloud's error. An attachment to the **old** node means a Multi-Attach problem (sec 7).
+5. **Check the driver.** `kubectl get csidriver` shows whether it is installed, and `kubectl get csinode <node> -o yaml` whether it is registered **on that node**. Then read the sidecar that owns the failing step, such as `kubectl logs -n <ns> <controller-pod> -c csi-provisioner`.
+6. **Check the node.** For mount failures, read the kubelet's log (`journalctl -u kubelet`) and the node plugin's log, and search for the volume ID.
+
+</Steps>
+
+A few failures come up again and again:
+
+| Symptom | Usual cause | Fix |
+|---|---|---|
+| PVC `Pending`, `no storage class is set` | No default StorageClass | Mark one class as default, or set `storageClassName` |
+| PVC `Pending`, `waiting for first consumer` | `WaitForFirstConsumer`, no Pod yet | Nothing; create the Pod |
+| PVC `Pending`, `ExternalProvisioning` for ever | Driver not installed, or its controller Pod is down | Install or fix the CSI controller |
+| Pod `Pending`, `volume node affinity conflict` | Disk in a zone with no free nodes | Add capacity in that zone |
+| Pod `ContainerCreating`, `Multi-Attach error` | RWO volume still attached to another node | StatefulSet or `Recreate`; wait for the old Pod to go |
+| Pod `ContainerCreating`, `FailedMount` timeouts | Node plugin missing on that node, or the attach failed | Check `CSINode` and the `VolumeAttachment` |
+| PVC stuck `Terminating` | `pvc-protection` finalizer: a Pod still uses it | Delete the Pod first |
+| App fails with `permission denied` on its data path | Volume owned by root, app runs as non-root | `fsGroup`, or fix ownership in an init container |
+
+One limit is easy to miss. Each machine type can attach only so many block volumes, and the driver reports that number in `CSINode`. The scheduler counts it, so a node full of volumes looks full to any Pod that needs one, even with CPU to spare.
+
+<Takeaway>
+
+`Pending` is a claim or topology problem; `ContainerCreating` is an attach or mount problem. Walk the life of the volume in order: Pod events, claim, PV, VolumeAttachment, driver, node. The component that owns the failing step has the real error in its events or logs.
+
+</Takeaway>
+
+## Hands-On: Data That Outlives a Pod in kind
+
+You need `kind` and `kubectl`. A single-node cluster is enough.
+
+```bash
+kind create cluster --name ch21
+kubectl get storageclass
+# NAME                 PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+# standard (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  1m
+```
+
+kind ships a default StorageClass, `standard`, backed by Rancher's **local-path provisioner**: each PV is a directory on the node's disk, pinned to that node with node affinity. If your output differs, use whichever class `kubectl get storageclass` marks as `(default)`. Local-path is an external provisioner but **not** a CSI driver, so there is no attach step and no `VolumeAttachment`. You will see the provisioning half of sec 6 here; Chapter 36 shows the attach and mount half on a real cloud.
+
+### 1. emptyDir survives a restart, not a deletion
+
+Save this as `scratch.yaml`. The container loops until a file appears in `/tmp`, then exits, which lets us trigger a restart on demand.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: scratch
+spec:
+  volumes:
+  - name: cache
+    emptyDir: {}
+  containers:
+  - name: app
+    image: busybox:1.36
+    command: ["sh", "-c", "while [ ! -f /tmp/stop ]; do sleep 1; done"]
+    volumeMounts:
+    - name: cache
+      mountPath: /cache
+```
+
+```bash
+kubectl apply -f scratch.yaml
+kubectl wait --for=condition=Ready pod/scratch
+
+# One file in the emptyDir, one in the writable layer, then make the container exit.
+kubectl exec scratch -- sh -c 'echo kept > /cache/a; echo lost > /tmp/b; touch /tmp/stop'
+
+kubectl get pod scratch        # repeat until RESTARTS shows 1 and STATUS is Running
+kubectl exec scratch -- ls /cache /tmp
+# /cache:
+# a
+#
+# /tmp:
+```
+
+The restarted container got a fresh writable layer, so `/tmp/b` and `/tmp/stop` are gone and the loop runs again. The `emptyDir` belongs to the Pod, so `/cache/a` is still there. Now delete the Pod and create it again:
+
+```bash
+kubectl delete pod scratch
+kubectl apply -f scratch.yaml
+kubectl wait --for=condition=Ready pod/scratch
+kubectl exec scratch -- ls /cache
+# (no output: the directory is empty)
+```
+
+A new Pod, a new UID, a new `emptyDir`. That is the middle row of the diagram in sec 1.
+
+### 2. A claim waits for its first consumer
+
+Save the claim as `pg-data.yaml`. It names no class, so it gets the default.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pg-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+```bash
+kubectl apply -f pg-data.yaml
+kubectl get pvc pg-data
+# NAME      STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS   ...
+# pg-data   Pending                                      standard       ...
+
+kubectl describe pvc pg-data | tail -3
+#   Type    Reason                Age   From                         Message
+#   ----    ------                ----  ----                         -------
+#   Normal  WaitForFirstConsumer  5s    persistentvolume-controller  waiting for first consumer to be created before binding
+
+kubectl get pv
+# No resources found
+```
+
+No Pod, no PV. The admission plugin filled in `standard` for us, and the claim waits, exactly as sec 4 described.
+
+### 3. Postgres writes to the claim
+
+Save this as `pg.yaml`. The readiness probe checks over TCP, because during first-time setup the image runs a temporary server that only listens on a Unix socket.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pg
+spec:
+  containers:
+  - name: postgres
+    image: postgres:16
+    env:
+    - name: POSTGRES_PASSWORD
+      value: notasecret                         # Chapter 22 moves this into a Secret
+    - name: PGDATA
+      value: /var/lib/postgresql/data/pgdata    # a subdirectory of the mount (sec 9)
+    readinessProbe:
+      exec:
+        command: ["pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      periodSeconds: 2
+    volumeMounts:
+    - name: data
+      mountPath: /var/lib/postgresql/data
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: pg-data
+```
+
+```bash
+kubectl apply -f pg.yaml
+kubectl wait --for=condition=Ready pod/pg --timeout=180s
+
+kubectl get pvc pg-data
+# NAME      STATUS   VOLUME             CAPACITY   ACCESS MODES   STORAGECLASS   ...
+# pg-data   Bound    pvc-3f9a5c1e-...   1Gi        RWO            standard       ...
+
+kubectl describe pvc pg-data | grep -E 'selected-node|Provision'
+# The volume.kubernetes.io/selected-node annotation, then the
+# ExternalProvisioning, Provisioning and ProvisioningSucceeded events.
+```
+
+The Pod unlocked the claim: the scheduler chose the node, the provisioner created a directory and a PV, and the claim bound. Now write something:
+
+```bash
+kubectl exec pg -- psql -U postgres \
+  -c "CREATE TABLE notes (body text)" \
+  -c "INSERT INTO notes VALUES ('survived a Pod deletion')"
+# CREATE TABLE
+# INSERT 0 1
+```
+
+### 4. Delete the Pod, keep the data
+
+```bash
+kubectl delete pod pg
+kubectl get pvc,pv                 # both still Bound: deleting a Pod never touches its claim
+
+kubectl apply -f pg.yaml
+kubectl wait --for=condition=Ready pod/pg --timeout=180s
+kubectl exec pg -- psql -U postgres -tAc "SELECT body FROM notes"
+# survived a Pod deletion
+```
+
+A different Pod, the same table; the entrypoint found an existing database and skipped initialisation. Now look at where the data lives:
+
+```bash
+PV=$(kubectl get pvc pg-data -o jsonpath='{.spec.volumeName}')
+kubectl get pv "$PV" -o jsonpath='{.spec.hostPath.path}{"\n"}{.spec.nodeAffinity}{"\n"}'
+# /var/local-path-provisioner/pvc-3f9a5c1e-..._default_pg-data
+# {"required":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["ch21-control-plane"]}]}]}}
+
+docker exec ch21-control-plane ls /var/local-path-provisioner/
+kubectl get volumeattachment
+# No resources found
+```
+
+The PV is a `hostPath` directory, pinned by node affinity to one node: the one-node version of a zone, and the trap Chapter 13, sec 7 made you watch. There is no `VolumeAttachment`, because a directory has nothing to attach.
+
+### 5. Delete the claim, lose the data
+
+```bash
+kubectl delete pod pg
+kubectl delete pvc pg-data
+kubectl get pv                     # gone within a few seconds: the reclaim policy was Delete
+docker exec ch21-control-plane ls /var/local-path-provisioner/
+```
+
+The directory is removed with the PV: the `Delete` policy from sec 3, doing exactly what it says. Clean up with `kind delete cluster --name ch21`.
+
+### The start of Part V
+
+Part IV moved packets between Pods that could be thrown away. This chapter gave those Pods somewhere to keep what matters. Chapter 22 turns to the other thing a Pod needs from outside its image, its configuration and its secrets, which arrive through some of the volume types from sec 2.
+
+<Takeaway>
+
+Containers are disposable, so data lives in volumes, and a volume's type sets its lifetime: `emptyDir` for one Pod, a PersistentVolume for as long as its claim exists. App teams write claims; StorageClasses and their provisioners turn claims into real disks. CSI drivers do the work in two halves, creating and attaching disks in the control plane and formatting and mounting them on the node. Access modes count nodes, zonal disks pin Pods to zones, and `WaitForFirstConsumer` lets the scheduler choose the zone before the disk does. When a Pod waits on storage, follow the volume's life in order until you find the step that stopped.
+
+</Takeaway>
+
+## Debugging Cheat-Sheet
+
+| You want to know | Run this |
+|---|---|
+| The classes, and which is the default | `kubectl get storageclass` |
+| Whether a claim is bound, and to what | `kubectl get pvc -n <ns>` |
+| Why a claim is `Pending` | `kubectl describe pvc <name>` (read the events) |
+| Every volume, its claim and reclaim policy | `kubectl get pv` |
+| Where a volume may be used | `kubectl get pv <name> -o jsonpath='{.spec.nodeAffinity}'` |
+| Which zone each node is in | `kubectl get nodes -L topology.kubernetes.io/zone` |
+| Which node the scheduler picked for a claim | `kubectl get pvc <name> -o yaml \| grep selected-node` |
+| Why a Pod is `Pending` or `ContainerCreating` | `kubectl describe pod <pod>` (look for `FailedScheduling`, `FailedAttachVolume`, `FailedMount`) |
+| Whether a volume is attached, and where | `kubectl get volumeattachment` |
+| Why an attach is failing | `kubectl describe volumeattachment <name>` |
+| Which CSI drivers are installed | `kubectl get csidriver` |
+| Whether a driver is registered on a node, and its attach limit | `kubectl get csinode <node> -o yaml` |
+| What the provisioner or attacher did | `kubectl logs -n <ns> <csi-controller-pod> -c csi-provisioner` (or `-c csi-attacher`) |
+| Mount errors on the node | `journalctl -u kubelet \| grep -iE 'mount\|NodeStage\|NodePublish'` on the node |
+| Why a claim will not delete | `kubectl get pvc <name> -o jsonpath='{.metadata.finalizers}'`, then find the Pod using it |
+| Grow a claim | `kubectl patch pvc <name> -p '{"spec":{"resources":{"requests":{"storage":"50Gi"}}}}'` |
+| Keep a provisioned disk when its claim goes | `kubectl patch pv <name> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'` |
+
+### Check yourself
+
+1. Postgres keeps its data in the container's own filesystem. What survives an OOM kill and restart, and what survives a node drain? What changes if the data directory is an `emptyDir`, and what if it is a PVC?
+2. A PVC shows `Pending` and has no events except `WaitForFirstConsumer`. Is anything wrong? What would make it bind, and why does the class wait at all?
+3. Trace a CSI volume from a new claim to a directory inside a container. Which component causes each of `CreateVolume`, `ControllerPublishVolume`, `NodeStageVolume` and `NodePublishVolume`, and which of them run on the node?
+4. A one-replica Deployment with an RWO claim sometimes rolls out fine and sometimes hangs with `Multi-Attach error`. Explain both outcomes, and give two fixes.
+5. A Pod is `Pending` with `volume node affinity conflict`, while nodes in another zone sit idle. What happened when its disk was created, which StorageClass setting would have prevented it, and what can you do now?
+6. A colleague deletes and recreates a PVC to "reset" it. With the class's default settings, what happens to the PV and the disk behind it? How would you protect a production database from this?

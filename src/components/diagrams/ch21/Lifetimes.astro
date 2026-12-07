@@ -1,0 +1,54 @@
+<svg viewBox="0 0 720 290" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Three storage locations on one timeline. The container's writable layer lasts one container run: after a container restart the new run starts empty. An emptyDir lasts as long as the Pod: it keeps its contents across the container restart but is deleted with the Pod, and the replacement Pod gets a new, empty one. A PersistentVolume reached through a claim keeps the same data across the restart, the Pod deletion and the replacement Pod">
+	<defs>
+		<linearGradient id="ch21-lt-grad" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="var(--dg-accent)" /><stop offset="1" stop-color="var(--dg-accent-2)" /></linearGradient>
+	</defs>
+	<text x="20" y="20" class="mono" font-size="11" font-weight="700" fill="var(--dg-ink-2)" letter-spacing="1.2">WHAT SURVIVES WHAT</text>
+
+	<!-- Event lines -->
+	<g stroke="var(--dg-ink-2)" stroke-width="1.2" stroke-dasharray="4 3">
+		<line x1="300" y1="36" x2="300" y2="226" />
+		<line x1="470" y1="36" x2="470" y2="226" />
+		<line x1="600" y1="36" x2="600" y2="226" />
+	</g>
+	<g text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-ink-2)">
+		<text x="300" y="244">container restart</text>
+		<text x="470" y="244">Pod deleted</text>
+		<text x="600" y="244">replacement Pod</text>
+	</g>
+
+	<!-- Row labels -->
+	<g font-size="12.5" font-weight="700" fill="var(--dg-ink)">
+		<text x="20" y="66">Writable layer</text>
+		<text x="20" y="126">emptyDir</text>
+		<text x="20" y="186">PV, via a claim</text>
+	</g>
+	<g class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="20" y="82">lives: one run</text>
+		<text x="20" y="142">lives: one Pod</text>
+		<text x="20" y="202">lives: the claim</text>
+	</g>
+
+	<!-- Row 1: writable layer -->
+	<rect x="180" y="52" width="116" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="304" y="52" width="162" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<rect x="604" y="52" width="96" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g text-anchor="middle" class="mono" font-size="10.5" fill="var(--dg-ink-2)">
+		<text x="238" y="74">run 1</text>
+		<text x="385" y="74" fill="var(--dg-warn)">run 2: starts empty</text>
+		<text x="652" y="74" fill="var(--dg-warn)">starts empty</text>
+	</g>
+
+	<!-- Row 2: emptyDir -->
+	<rect x="180" y="112" width="286" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-ok)" />
+	<rect x="604" y="112" width="96" height="36" rx="8" fill="var(--dg-surface)" stroke="var(--dg-line)" />
+	<g text-anchor="middle" class="mono" font-size="10.5">
+		<text x="323" y="134" fill="var(--dg-ok)">kept across the restart</text>
+		<text x="652" y="134" fill="var(--dg-warn)">new, empty</text>
+	</g>
+
+	<!-- Row 3: PV -->
+	<rect x="180" y="172" width="520" height="36" rx="8" fill="url(#ch21-lt-grad)" />
+	<text x="440" y="194" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="var(--dg-on-accent)">same data for any Pod that mounts the claim</text>
+
+	<text x="20" y="276" class="mono" font-size="10.5" fill="var(--dg-ink-2)">Time runs left to right. Between "Pod deleted" and "replacement Pod" no Pod exists.</text>
+</svg>
